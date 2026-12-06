@@ -1,0 +1,78 @@
+/**
+ * 统一的子进程最小环境变量构造（供 ACP server 与只读 agy CLI 共用）。
+ *
+ * 合并原 isolated-home.ts、agent-link.ts(officialAgentEnv) 与 agy-cli.ts(cliEnv)：
+ * - DSH subprocess 会 scrub 父环境，这里只白名单转发系统必需键，不透传 DSH_* 内部键；
+ * - 隔离账号覆盖 HOME / GEMINI_CLI_HOME / USERPROFILE 等变量（不碰 DBUS_SESSION_BUS_ADDRESS）；
+ * - 出网代理最后合并：显式配置优先，留空继承宿主代理，始终确保 loopback 绕过。
+ */
+import { delimiter, join } from 'node:path';
+import { ambientProxyEnv, buildProxyEnv } from './proxy.js';
+const FORWARD_SYSTEM_KEYS = [
+    'SystemRoot', 'SYSTEMROOT', 'SystemDrive', 'windir', 'WINDIR',
+    'COMSPEC', 'ComSpec', 'PATHEXT', 'PATH',
+    'USERPROFILE', 'HOME', 'HOMEDRIVE', 'HOMEPATH',
+    'USERNAME', 'USER', 'USERDOMAIN',
+    'LOCALAPPDATA', 'APPDATA',
+    'TEMP', 'TMP', 'TMPDIR',
+];
+export function isolatedHomeEnv(homeDir, platform = process.platform) {
+    const geminiDir = join(homeDir, '.gemini');
+    const env = {
+        HOME: homeDir,
+        GEMINI_CLI_HOME: geminiDir,
+        ANTIGRAVITY_GEMINI_DIR: geminiDir,
+        ANTIGRAVITY_APP_DATA_DIR: join(geminiDir, 'antigravity-cli'),
+        AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
+    };
+    if (platform === 'win32') {
+        env.USERPROFILE = homeDir;
+        const match = /^([A-Za-z]:)(.*)$/.exec(homeDir);
+        if (match) {
+            env.HOMEDRIVE = match[1];
+            env.HOMEPATH = match[2];
+        }
+    }
+    return env;
+}
+export function buildSubprocessEnv(options = {}) {
+    const parent = options.parent ?? process.env;
+    const platform = options.platform ?? process.platform;
+    const env = {};
+    for (const key of FORWARD_SYSTEM_KEYS) {
+        const value = parent[key];
+        if (value !== undefined && value !== '')
+            env[key] = value;
+    }
+    if (options.binaryDir) {
+        const pathPrefix = `${options.binaryDir}${delimiter}`;
+        const parentPath = env.PATH ?? '';
+        env.PATH = parentPath.startsWith(pathPrefix) ? parentPath : `${pathPrefix}${parentPath}`;
+    }
+    if (options.tmpDir) {
+        env.TEMP = options.tmpDir;
+        env.TMP = options.tmpDir;
+        env.TMPDIR = options.tmpDir;
+    }
+    if (!env.SystemRoot && platform === 'win32') {
+        env.SystemRoot = 'C:\\Windows';
+    }
+    if (options.homeDir) {
+        Object.assign(env, isolatedHomeEnv(options.homeDir, platform));
+    }
+    if (options.forceFileTokenStorage) {
+        env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = '1';
+    }
+    if (options.disableAutoUpdate && platform === 'win32') {
+        env.AGY_CLI_DISABLE_AUTO_UPDATE = 'true';
+    }
+    const proxyEnv = options.proxy ? buildProxyEnv(options.proxy) : ambientProxyEnv(parent);
+    if (proxyEnv) {
+        for (const [key, value] of Object.entries(proxyEnv)) {
+            if (typeof value === 'string' && value !== '')
+                env[key] = value;
+        }
+    }
+    return env;
+}
+//# sourceMappingURL=process-env.js.map

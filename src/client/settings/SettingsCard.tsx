@@ -1,5 +1,5 @@
 /**
- * Antigravity ACP 设置卡片（账号 / 模型 / 连接与高级 三分页）。
+ * Antigravity ACP 设置卡片（模型 / 连接与高级 两分页；账号由团队「模型账号」页统一管理）。
  *
  * - 兼容带前缀的设置命名空间（如 `include:llm-antigravity-acp` 与 `llm-antigravity-acp`）；
  * - 切账号后自动联动刷新模型目录；隐藏账号分页时停止后台额度请求；
@@ -14,7 +14,6 @@ import { useClientTranslator } from '../i18n.js'
 import type { ClientLocaleServiceLike } from '../i18n.js'
 import { unwrapEnvelope } from '../remote.js'
 import type { AntigravityClientApi, ClientContextLike } from '../remote.js'
-import { AccountsTab } from './AccountsTab.js'
 import {
   AdvancedTab,
   extractAdvancedSettings,
@@ -50,7 +49,11 @@ export function AntigravitySettingsCard({
   locale?: ClientLocaleServiceLike
 }) {
   const t = useClientTranslator(locale)
-  const [tab, setTab] = React.useState<'account' | 'models' | 'advanced'>('account')
+  // [dsh-antigravity-acp team 2026-12-06 +08:00] The team's Model accounts page owns Antigravity
+  // account scheduling, so this card keeps only models and advanced settings. Verified against the
+  // shipped DSH settings nav: it lists every registered settings.section row, so another plugin
+  // cannot hide this tab by registration; the change has to live in the card itself.
+  const [tab, setTab] = React.useState<'models' | 'advanced'>('models')
   const [models, setModels] = React.useState<ModelRowView[]>([])
   const [refreshingModels, setRefreshingModels] = React.useState(false)
   const [matchedNs, setMatchedNs] = React.useState<string | null>(null)
@@ -316,12 +319,6 @@ export function AntigravitySettingsCard({
       onTabChange={setTab}
       tablistAriaLabel={t('settings.tablist')}
       tabs={[
-        {
-          id: 'account',
-          label: t('settings.tab.account'),
-          keepMounted: true,
-          content: <AccountsTab api={api} active={tab === 'account'} t={t} />,
-        },
         {
           id: 'models',
           label: t('settings.tab.models'),

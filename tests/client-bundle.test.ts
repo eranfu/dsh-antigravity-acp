@@ -176,6 +176,29 @@ describe('dist/client.js bundled TSX client', () => {
     expect(slots.has('antigravity-quota')).toBe(true)
   })
 
+  // [dsh-antigravity-acp team 2026-12-06 +08:00] The team's Model accounts page owns Antigravity
+  // accounts; the shipped card must offer only models and advanced settings, opening on models.
+  it('settings card has no account tab and opens on models (team fork)', async () => {
+    const { slots } = loadClientBundleWithService(undefined, {
+      face: {
+        listModels: async () => ({ ok: true, value: { status: 'ok', models: [] } }),
+        listAccounts: async () => { throw new Error('account tab must not query accounts') },
+      },
+    })
+    const card = slots.get('antigravity-acp')!
+    let tree!: TestRenderer.ReactTestRenderer
+    await act(async () => {
+      tree = TestRenderer.create(React.createElement(card.component, card.row.inject!()))
+      await new Promise((r) => setTimeout(r, 50))
+    })
+    const tabs = tree.root.findAll((node) => node.props?.role === 'tab')
+    expect(tabs.map((node) => node.props['aria-selected'])).toEqual([true, false])
+    const text = JSON.stringify(tree.toJSON())
+    expect(text).not.toMatch(/"(账号|Accounts)"/)
+    expect(text).toMatch(/模型|Models/)
+    tree.unmount()
+  })
+
   it.skipIf(!REAL_TESTS_ENABLED || REAL_CLI_TOKEN_ACCOUNTS.length === 0)(
     'passes strict DSH gateway arity/codecs and renders pill + settings card using real host service & credentials',
     async () => {

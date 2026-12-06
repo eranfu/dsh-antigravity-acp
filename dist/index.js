@@ -1,0 +1,281 @@
+/**
+ * Cordis 插件入口（v1.0 纯装配根 Composition Root）。
+ *
+ * 只负责依赖装配、宿主事件接入与生命周期清理闭环：
+ * - 单一 `AcpRuntimeManager`（方案 A：按账号共享常驻 ACP 进程，切账号优雅排空）
+ * - 单一 `CatalogStore`（全局模型目录与按模型隔离的思考档位元数据）
+ * - 单一 `AntigravityAcpAdapter`（多对话并发复用、取消宽限等待、会话恢复、MCP 桥）
+ * - 单一 `AntigravityRemoteService`（`remote.antigravity` 统一 RPC 网关）
+ */
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { LlmError } from '@deepseek-ai/dsh-llm';
+import { createAgyAuthDriver } from './accounts/agy-auth-driver.js';
+import { AccountsManager } from './accounts/manager.js';
+import { resolveAccountsDir } from './accounts/paths.js';
+import { AntigravityRemoteService, registerAntigravityRemote } from './remote/service.js';
+import { AcpRuntimeManager } from './runtime/acp-runtime.js';
+import { installAgyCli } from './runtime/agy-cli-install.js';
+import { agyCliCandidates, cleanAgyConversationIds, createSubprocessCliRun, fetchAgyModels } from './runtime/agy-cli.js';
+import { resolveCacheDir } from './runtime/binary.js';
+import { createLiveProxiedFetch, resolveHttpsProxy } from './runtime/proxy.js';
+import { redactSensitiveText } from './runtime/redact.js';
+import { AntigravityAcpAdapter, AGY_PROVIDER_ID } from './session/adapter.js';
+import { CatalogStore } from './session/catalog-store.js';
+import { createFileSessionStore } from './session/session-store.js';
+import { liveHostConfig } from './settings.js';
+export { AGY_PROVIDER_ID } from './session/adapter.js';
+export { Config } from './settings.js';
+export const name = 'llm-antigravity-acp';
+export const inject = ['llm', 'subprocess'];
+function openExternalUrl(subprocess, url) {
+    const argv = process.platform === 'darwin'
+        ? ['open', url]
+        : process.platform === 'win32'
+            ? ['cmd', '/c', 'start', '', url]
+            : ['xdg-open', url];
+    return new Promise((resolve) => {
+        try {
+            const handle = subprocess.spawn({
+                argv,
+                cwd: homedir(),
+                stdio: { stdin: 'ignore', stdout: { maxBytes: 1024 }, stderr: { maxBytes: 1024 } },
+                graceMs: 2_000,
+                signal: AbortSignal.timeout(5_000),
+            });
+            void handle.done.then((outcome) => resolve(outcome.exitCode === 0), () => resolve(false));
+        }
+        catch {
+            resolve(false);
+        }
+    });
+}
+export function apply(ctx, rawConfig = {}) {
+    const config = liveHostConfig(rawConfig);
+    const cacheDir = resolveCacheDir();
+    const log = {
+        info: (message) => ctx.logger?.info?.(message),
+        warn: (message, error) => {
+            const detail = error ? `: ${error instanceof Error ? error.message : String(error)}` : '';
+            ctx.logger?.warn?.(redactSensitiveText(`${message}${detail}`));
+        },
+    };
+    const pluginFetch = createLiveProxiedFetch(() => resolveHttpsProxy(config.proxyUrl ? { url: config.proxyUrl } : undefined));
+    const findCli = () => agyCliCandidates(process.env, homedir(), config.agyCliPath).find((candidate) => existsSync(candidate));
+    const cliRun = createSubprocessCliRun(ctx.subprocess, () => (config.proxyUrl ? { url: config.proxyUrl } : undefined));
+    const notifyCatalogChanged = () => {
+        try {
+            ctx.emit('llm/models-updated', AGY_PROVIDER_ID);
+        }
+        catch {
+            // 无监听方时忽略。
+        }
+    };
+    let runtimeRef;
+    let catalogRef;
+    let adapterRef;
+    const authDriver = createAgyAuthDriver({
+        subprocess: ctx.subprocess,
+        resolveCliPath: findCli,
+        readProxy: () => (config.proxyUrl ? { url: config.proxyUrl } : undefined),
+        log,
+    });
+    const accounts = new AccountsManager({
+        baseDir: resolveAccountsDir(),
+        authDriver,
+        openBrowser: (url) => openExternalUrl(ctx.subprocess, url),
+        onChange: () => {
+            catalogRef?.clearCliModels();
+            notifyCatalogChanged();
+            void runtimeRef?.retireIfAccountChanged().catch(() => undefined);
+        },
+        log,
+    });
+    let attachmentStore;
+    const catalog = new CatalogStore({
+        cacheDir,
+        readHiddenModels: () => config.hiddenModels,
+        canReadImages: () => attachmentStore !== undefined,
+        loadCliModels: async () => {
+            const cliPath = findCli();
+            if (!cliPath)
+                return [];
+            const account = accounts.active();
+            return fetchAgyModels(cliRun, cliPath, account.dir);
+        },
+        onCatalogChanged: notifyCatalogChanged,
+    });
+    catalogRef = catalog;
+    const sessionStore = createFileSessionStore(cacheDir, () => {
+        log.warn('antigravity-acp: 会话映射读写失败（恢复能力已降级）');
+    });
+    const runtime = new AcpRuntimeManager({
+        subprocess: ctx.subprocess,
+        readConfig: () => config,
+        resolveAccount: () => accounts.active(),
+        isLinkBusy: (link) => adapterRef?.isLinkBusy(link) ?? false,
+        log,
+    });
+    runtimeRef = runtime;
+    const adapter = new AntigravityAcpAdapter({
+        catalog,
+        getLink: (handlers, signal) => runtime.getLink(handlers, signal),
+        recycleLink: (link) => runtime.recycle(link),
+        resolveAccount: () => accounts.active(),
+        isSeededSession: (dshSessionId) => {
+            const sessions = ctx.get('sessions');
+            return sessions?.get?.(dshSessionId)?.header?.isSeeded === true;
+        },
+        resolveParentSessionId: (dshSessionId) => {
+            const sessions = ctx.get('sessions');
+            const header = sessions?.get?.(dshSessionId)?.header;
+            if (header?.isSeeded !== true || !header.parentSession)
+                return undefined;
+            return String(header.parentSession);
+        },
+        onEphemeralSessionClosed: (ephemeralSessionId, acc) => {
+            const cliPath = findCli();
+            if (!cliPath)
+                return;
+            const homeDir = acc?.dir;
+            void cleanAgyConversationIds(cliRun, cliPath, [ephemeralSessionId], homeDir).catch(() => undefined);
+        },
+        onLinkIdle: () => {
+            void runtime.drainRetired().catch(() => undefined);
+        },
+        sessionStore,
+        readSettings: () => ({
+            resumeSessions: config.resumeSessions,
+            cancelGraceMs: config.cancelGraceMs,
+            idleRecycleMs: config.idleRecycleMs,
+            promptTimeoutMs: config.promptTimeoutMs,
+            bridgeParkSettleMs: config.bridgeParkSettleMs,
+        }),
+        canReadImages: () => attachmentStore !== undefined,
+        readImage: (ref, signal) => {
+            if (!attachmentStore)
+                throw new LlmError('宿主附件服务不可用，无法读取图片', 'AGY_IMAGE_UNAVAILABLE');
+            return attachmentStore.readImage(ref, signal);
+        },
+        log,
+    });
+    adapterRef = adapter;
+    // 弱依赖附件服务：动态感知图像输入能力。
+    ctx.inject(['attachments'], (scope) => {
+        const store = scope.attachments;
+        attachmentStore = store;
+        notifyCatalogChanged();
+        scope.effect(() => () => {
+            if (attachmentStore === store) {
+                attachmentStore = undefined;
+                notifyCatalogChanged();
+            }
+        });
+    });
+    // 响应隐藏模型、CLI 路径、代理地址与空闲回收时长等即时设置变更。
+    ctx.on('loader/volatile-update', (paths) => {
+        if (paths.some((path) => path[0] === 'hiddenModels')) {
+            notifyCatalogChanged();
+        }
+        if (paths.some((path) => path[0] === 'agyCliPath')) {
+            catalog.clearCliModels();
+            notifyCatalogChanged();
+        }
+        if (paths.some((path) => path[0] === 'proxyUrl')) {
+            void runtime.retireIfProxyChanged().catch(() => undefined);
+        }
+        if (paths.some((path) => path[0] === 'idleRecycleMs')) {
+            adapter.refreshIdleTimer();
+        }
+    });
+    // 宿主卸载内存活会话（含进程关闭/重启与 live → cold 切换）时仅释放内存句柄、MCP 作用域与
+    // ACP 进程侧活跃会话，保留 sessions.json 持久化映射以便重新打开或重启后 session/resume。
+    const sessionEvents = ctx;
+    sessionEvents.on('session/disposed', (session) => {
+        try {
+            adapter.releaseConversation(String(session.id));
+        }
+        catch (error) {
+            log.warn('antigravity-acp: 释放已卸载会话失败', error);
+        }
+    });
+    const unregisterAdapter = ctx.llm.registerAdapter([AGY_PROVIDER_ID], adapter);
+    // 注册唯一 RPC 网关：`remote.antigravity`。
+    registerAntigravityRemote(ctx);
+    ctx.plugin(AntigravityRemoteService, {
+        accounts,
+        resolveCli: () => {
+            const cliPath = findCli();
+            return cliPath ? { run: cliRun, cliPath } : undefined;
+        },
+        listModels: async (force) => {
+            try {
+                if (findCli())
+                    await catalog.refreshCliModels(force);
+                else if (force)
+                    await adapter.discoverModels();
+                const models = await catalog.listAllModels(AGY_PROVIDER_ID);
+                return {
+                    status: 'ok',
+                    models: models.map(({ id, name: modelName }) => ({
+                        id,
+                        name: modelName,
+                    })),
+                };
+            }
+            catch (error) {
+                return {
+                    status: 'error',
+                    models: [],
+                    message: redactSensitiveText(error instanceof Error ? error.message : String(error)),
+                };
+            }
+        },
+        installCli: async () => {
+            const existing = findCli();
+            if (existing)
+                return { installed: false, message: `官方 CLI 已存在：${existing}` };
+            const outcome = await installAgyCli({
+                targetDir: join(homedir(), '.local', 'bin'),
+                fetchImpl: pluginFetch,
+            });
+            log.info(`antigravity-acp: 已安装官方 CLI ${outcome.version} → ${outcome.path}`);
+            return { installed: true, message: `已安装官方 CLI ${outcome.version}（${outcome.path}）` };
+        },
+        log,
+    });
+    // 抑制自动表单生成，由自定义客户端卡片接管设置页。
+    ctx.inject(['settings'], (settingsCtx) => {
+        const settings = settingsCtx.get('settings');
+        settingsCtx.effect(() => settings.configure({ auto: false }, ctx.fiber), 'antigravity-acp: custom settings card');
+    });
+    // 卸载清理闭环（逆序释放）。
+    ctx.effect(function* () {
+        yield () => unregisterAdapter();
+        yield async () => {
+            try {
+                await adapter.dispose();
+            }
+            finally {
+                try {
+                    await runtime.dispose();
+                }
+                finally {
+                    try {
+                        await accounts.dispose();
+                    }
+                    finally {
+                        try {
+                            await sessionStore.close();
+                        }
+                        finally {
+                            await pluginFetch.close();
+                        }
+                    }
+                }
+            }
+        };
+    }, 'antigravity-acp: lifecycle teardown');
+}
+//# sourceMappingURL=index.js.map

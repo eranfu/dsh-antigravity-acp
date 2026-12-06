@@ -1,0 +1,78 @@
+import { LlmAdapter } from '@deepseek-ai/dsh-llm';
+import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, PreparedAdapterCall, StreamChunk } from '@deepseek-ai/dsh-llm';
+import type { AgentLink, AgentLinkHandlers } from '../protocol/agent-link.js';
+import type { CatalogStore } from './catalog-store.js';
+import type { TurnDeliveryOutcome } from './session-coordinator.js';
+import type { SessionStore } from './session-store.js';
+import type { ImageReader } from './transcript.js';
+export declare const AGY_PROVIDER_ID = "antigravity-acp";
+export declare const AGY_ADAPTER_ERROR: {
+    readonly SESSION_UNRECOVERABLE: "AGY_SESSION_UNRECOVERABLE";
+};
+export interface AdapterLog {
+    info(message: string): void;
+    warn(message: string, error?: unknown): void;
+}
+export interface AdapterAccountRef {
+    id: string;
+    revision?: number;
+    home?: string;
+    dir?: string;
+}
+export interface AntigravityAdapterOptions {
+    catalog: CatalogStore;
+    getLink: (handlers: AgentLinkHandlers, signal?: AbortSignal) => Promise<AgentLink>;
+    recycleLink: (link: AgentLink) => Promise<void>;
+    resolveAccount?: () => AdapterAccountRef;
+    /** 查询指定 DSH 会话是否为分叉/种子会话（`session.header.isSeeded === true`），用于首轮允许平滑 `reset-fresh`。 */
+    isSeededSession?: (dshSessionId: string) => boolean;
+    /** 查询分叉/种子会话的父会话 ID（`session.header.parentSession`），用于首轮尝试标准 ACP `session/fork` 免冷重放。 */
+    resolveParentSessionId?: (dshSessionId: string) => string | undefined;
+    /** 一次性辅助会话（`purpose !== undefined`）关闭后的磁盘清理回调（异步执行 `agy conversations clean --yes <id>`）。 */
+    onEphemeralSessionClosed?: (sessionId: string, account?: AdapterAccountRef) => void;
+    onLinkIdle?: (link: AgentLink) => void;
+    sessionStore?: SessionStore;
+    cwd?: string;
+    readSettings: () => {
+        resumeSessions?: boolean;
+        cancelGraceMs?: number;
+        idleRecycleMs?: number;
+        promptTimeoutMs?: number;
+        bridgeParkSettleMs?: number;
+    };
+    readImage?: ImageReader;
+    canReadImages?: () => boolean;
+    log?: AdapterLog;
+}
+export declare class AntigravityAcpAdapter extends LlmAdapter {
+    #private;
+    constructor(options: AntigravityAdapterOptions);
+    get busy(): boolean;
+    /** 指定 `AgentLink` 上是否仍有活跃流、挂起工具续轮或未确认取消。 */
+    isLinkBusy(link: AgentLink): boolean;
+    providerInfo(provider: string): LlmProviderInfo;
+    listModels(provider: string): Promise<readonly LlmModelInfo[]>;
+    resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo>;
+    prepareCall(provider: string, model: string, signal?: AbortSignal): Promise<PreparedAdapterCall>;
+    /** 热更新 `idleRecycleMs` 时重排空闲回收计时器。 */
+    refreshIdleTimer(): void;
+    /** 显式拉取 ACP 模型目录（不发任何聊天 prompt）。 */
+    discoverModels(signal?: AbortSignal): Promise<readonly LlmModelInfo[]>;
+    /**
+     * 宿主卸载内存活会话（如 `session/disposed`：进程关闭/重启或 live → cold 切换）时调用。
+     *
+     * 默认仅清理内存句柄、MCP 作用域并关闭 ACP 进程侧活跃会话，保留磁盘持久化映射以便
+     * 重新打开或重启后通过 `session/resume` 接回；仅当显式传入 `deletePersisted: true` 时才删磁盘映射。
+     */
+    releaseConversation(dshSessionId: string, options?: {
+        deletePersisted?: boolean;
+    }): void;
+    stream(options: GenerateOptions): AsyncIterable<StreamChunk>;
+    dispose(): Promise<void>;
+}
+export declare function classifyTurnOutcome(kind: Extract<StreamChunk, {
+    type: 'finish';
+}>['reason']['kind'], promptSettled: boolean, context?: {
+    reused?: boolean;
+    consecutiveErrors?: number;
+}): TurnDeliveryOutcome;

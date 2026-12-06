@@ -31,6 +31,8 @@ dsh plugin --profile <profile> add dsh-bundle-antigravity-acp@rc
 
 > 如需从源码本地安装，先克隆仓库并执行 `npm ci && npm run build`，再以 `dsh plugin --profile <profile> add file:/path/to/dsh-antigravity-acp` 安装（仓库不提交 `dist/`，不支持直接通过 `github:` 安装）。
 
+> **本分支（`1.3.9-team.1`）**：只从设置卡片里去掉「账号」分页，卡片直接打开「模型」。账号的登录、切换与额度由团队「模型账号」页统一管理；宿主端、额度药丸、模型与高级设置保持上游原样。分支提交了 `dist/`，安装方直接打包已审产物，不在本机重新构建。
+
 安装后重载 DSH 服务，在「设置 → Antigravity ACP」里完成账号登录或使用本机 CLI 登录态即可开始对话。
 
 ## 使用
