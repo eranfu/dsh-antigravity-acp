@@ -3,7 +3,7 @@
  *
  * 合并原 isolated-home.ts、agent-link.ts(officialAgentEnv) 与 agy-cli.ts(cliEnv)：
  * - DSH subprocess 会 scrub 父环境，这里只白名单转发系统必需键，不透传 DSH_* 内部键；
- * - 隔离账号覆盖 HOME / GEMINI_CLI_HOME / USERPROFILE 等变量（不碰 DBUS_SESSION_BUS_ADDRESS）；
+ * - 隔离账号覆盖 HOME / ANTIGRAVITY_GEMINI_DIR / ANTIGRAVITY_APP_DATA_DIR / USERPROFILE 等变量（不碰 DBUS_SESSION_BUS_ADDRESS）；
  * - 出网代理最后合并：显式配置优先，留空继承宿主代理，始终确保 loopback 绕过。
  */
 import { delimiter, join } from 'node:path';
@@ -20,7 +20,6 @@ export function isolatedHomeEnv(homeDir, platform = process.platform) {
     const geminiDir = join(homeDir, '.gemini');
     const env = {
         HOME: homeDir,
-        GEMINI_CLI_HOME: geminiDir,
         ANTIGRAVITY_GEMINI_DIR: geminiDir,
         ANTIGRAVITY_APP_DATA_DIR: join(geminiDir, 'antigravity-cli'),
         AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
@@ -63,9 +62,11 @@ export function buildSubprocessEnv(options = {}) {
     if (options.forceFileTokenStorage) {
         env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = '1';
     }
-    if (options.disableAutoUpdate && platform === 'win32') {
+    if (options.disableAutoUpdate) {
         env.AGY_CLI_DISABLE_AUTO_UPDATE = 'true';
     }
+    // DSH 集成禁用 agy 原生工具（搜索统一走 DSH MCP 工具），关闭内嵌 ripgrep 解压以减少冷启动 I/O。
+    env.ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP = 'true';
     const proxyEnv = options.proxy ? buildProxyEnv(options.proxy) : ambientProxyEnv(parent);
     if (proxyEnv) {
         for (const [key, value] of Object.entries(proxyEnv)) {

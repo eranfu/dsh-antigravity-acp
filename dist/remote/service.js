@@ -246,7 +246,11 @@ export class AntigravityRemoteService extends TypertRemoteService {
         if (requestedId === undefined && this._options.accounts.active().id !== accountId) {
             return this.readQuota(request);
         }
-        return request?.model ? { ...result, requestedModel: request.model } : result;
+        const plan = result.status === 'ok' && !result.plan
+            ? this._options.readPlanName?.(accountId)
+            : undefined;
+        const withPlan = plan ? { ...result, plan } : result;
+        return request?.model ? { ...withPlan, requestedModel: request.model } : withPlan;
     }
     async fetchQuotaForAccount(account, entry, force) {
         const cli = this._options.resolveCli?.();

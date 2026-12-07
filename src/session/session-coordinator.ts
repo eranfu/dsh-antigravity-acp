@@ -165,8 +165,26 @@ export function evaluateRecordContinuity(
     }
     return { ok: false, kind: 'unrecoverable', reason: '上一轮输出已变化或来自其他会话' }
   }
+  // [dsh-antigravity-acp 2026-12-07 -06:00] 迟到的工具结果按增量消息续接，不再判死对话。
+  // 现象：`ask_user_question` 等需要人回答的工具超过 agy 对单次 MCP tools/call 的 3 分钟硬上限
+  // （agy transcript：`MCP tool call to server "dsh-tools_…" timed out after 3m0s`），agy 判该调用失败后
+  // 继续并结束了 prompt；DSH 随后送来真实工具结果时旧回合已 settled，只能走新回合，于是这里报
+  // `AGY_SESSION_UNRECOVERABLE（新增消息包含未匹配的工具结果）`，用户点「重试」也同样失败。
+  // 选择：仅当每条工具结果都对应本记录刚校验过（outputMatches）的那段输出里的工具调用时，才把它们作为
+  // 增量消息发回同一 ACP 会话；来源不明的工具结果仍判 unrecoverable，避免把别处的结果混入会话。
+  // 验证：本次在 fork 内以 evaluateRecordContinuity 单测覆盖「迟到结果续接 / 陌生结果仍拒绝」两种输入。
   if (record.cancelled !== true && fresh.some((message) => message.role === 'tool')) {
-    return { ok: false, kind: 'unrecoverable', reason: '新增消息包含未匹配的工具结果' }
+    const emittedCallIds = new Set<string>()
+    for (const message of fresh) {
+      if (message.role !== 'assistant') continue
+      for (const block of message.content) {
+        if (block.type === 'tool-call') emittedCallIds.add(String(block.id))
+      }
+    }
+    const allLate = fresh.every((message) => message.role !== 'tool' || emittedCallIds.has(String(message.toolCallId)))
+    if (!allLate) {
+      return { ok: false, kind: 'unrecoverable', reason: '新增消息包含未匹配的工具结果' }
+    }
   }
   if (incrementalMessages(options.messages, deltaStartIndex, { skipToolResults: record.cancelled === true }).length === 0) {
     return { ok: false, kind: 'unrecoverable', reason: '没有可发送的增量消息' }

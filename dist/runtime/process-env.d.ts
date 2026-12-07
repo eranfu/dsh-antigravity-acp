@@ -9,7 +9,7 @@ export interface SubprocessEnvOptions {
     homeDir?: string;
     /** 可选：显式强制文件凭据存储（用于配合 `--gemini-dir` 隔离而不改 HOME）。 */
     forceFileTokenStorage?: boolean;
-    /** 可选：在 Windows 上关闭 CLI 后台自动更新器弹窗。 */
+    /** 可选：关闭官方 CLI 后台自动更新检查（全平台生效）。 */
     disableAutoUpdate?: boolean;
     /** 可选：显式代理配置；未传时继承 parent 中的代理环境。 */
     proxy?: ProxySettings | undefined;

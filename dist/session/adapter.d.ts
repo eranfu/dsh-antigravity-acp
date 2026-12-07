@@ -30,6 +30,8 @@ export interface AntigravityAdapterOptions {
     resolveParentSessionId?: (dshSessionId: string) => string | undefined;
     /** 一次性辅助会话（`purpose !== undefined`）关闭后的磁盘清理回调（异步执行 `agy conversations clean --yes <id>`）。 */
     onEphemeralSessionClosed?: (sessionId: string, account?: AdapterAccountRef) => void;
+    /** 从 `session/new` 响应的 `_meta.antigravity.tier.name` 观察到当前账号订阅套餐名时的回调。 */
+    onTierObserved?: (tierName: string, account?: AdapterAccountRef) => void;
     onLinkIdle?: (link: AgentLink) => void;
     sessionStore?: SessionStore;
     cwd?: string;
@@ -70,6 +72,8 @@ export declare class AntigravityAcpAdapter extends LlmAdapter {
     stream(options: GenerateOptions): AsyncIterable<StreamChunk>;
     dispose(): Promise<void>;
 }
+/** 提取 `agy 1.5.25+` `session/new` 响应中 `_meta.antigravity.tier.name` 套餐名。 */
+export declare function extractAntigravityTierName(meta: unknown): string | undefined;
 export declare function classifyTurnOutcome(kind: Extract<StreamChunk, {
     type: 'finish';
 }>['reason']['kind'], promptSettled: boolean, context?: {

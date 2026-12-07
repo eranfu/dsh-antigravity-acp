@@ -17,6 +17,8 @@ export interface AntigravityRemoteOptions {
         run: CliRun;
         cliPath: string;
     } | undefined;
+    /** 从活跃 ACP `session/new` 的 `_meta.antigravity.tier.name` 补齐 `agy usage --json` 缺失的套餐名。 */
+    readPlanName?: (accountId: string) => string | undefined;
     log?: {
         info(message: string): void;
         warn(message: string, error?: unknown): void;

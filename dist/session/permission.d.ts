@@ -29,24 +29,7 @@ export declare function describePermissionRequest(request: RequestPermissionRequ
     serverName: string;
     toolNames: readonly string[];
 }): {
-    mcpMeta: {
-        marked: boolean;
-        serverMatches: boolean;
-        toolAdvertised: boolean;
-    };
-    input: {
-        shape: string;
-        fields: ("name" | "parameters" | "input" | "arguments" | "args" | "ServerName" | "ToolName" | "Arguments" | "tool_name" | "toolName" | "server_name" | "serverName" | "tool_input" | "toolInput")[];
-        serverMatches: boolean;
-        toolAdvertised: boolean;
-    };
-    nested: {
-        shape: string;
-        fields: ("name" | "parameters" | "input" | "arguments" | "args" | "ServerName" | "ToolName" | "Arguments" | "tool_name" | "toolName" | "server_name" | "serverName" | "tool_input" | "toolInput")[];
-        serverMatches: boolean;
-        toolAdvertised: boolean;
-        field: string;
-    }[];
+    inputShape: string;
     options: ("allow_once" | "allow_always" | "reject_once" | "reject_always")[];
     autoReview?: AutoReviewDiagnostic | undefined;
     sessionMatches: boolean;

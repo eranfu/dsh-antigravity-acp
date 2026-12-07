@@ -2,13 +2,12 @@ export const PACKAGE_NAME = 'dsh-bundle-antigravity-acp';
 export const REMOTE_SERVICE_NAME = 'antigravity';
 export const PROVIDER_ID = 'antigravity-acp';
 export const SETTINGS_ENTRY_ID = 'llm-antigravity-acp';
-/** 兼容精确 `llm-antigravity-acp`、带前缀 `include:llm-antigravity-acp` 及元信息匹配。 */
+/** 兼容精确 `llm-antigravity-acp` 与带前缀 `include:llm-antigravity-acp`。 */
 export function matchSettingsNamespace(namespaces) {
     if (!namespaces?.length)
         return undefined;
     return (namespaces.find((item) => item?.ns === SETTINGS_ENTRY_ID)
-        ?? namespaces.find((item) => typeof item?.ns === 'string' && item.ns.endsWith(`:${SETTINGS_ENTRY_ID}`))
-        ?? namespaces.find((item) => item?.patchId === SETTINGS_ENTRY_ID || item?.plugin === PACKAGE_NAME || item?.name === PACKAGE_NAME));
+        ?? namespaces.find((item) => typeof item?.ns === 'string' && item.ns.endsWith(`:${SETTINGS_ENTRY_ID}`)));
 }
 /* ── 运行时严格校验（Host 与 Client 共用，杜绝漂移） ──────────────── */
 function isRecord(value) {

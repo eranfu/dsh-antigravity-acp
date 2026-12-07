@@ -1399,10 +1399,10 @@ function registerComposerQuotaSlot(ctx, options, component) {
 const PACKAGE_NAME = "dsh-bundle-antigravity-acp";
 const REMOTE_SERVICE_NAME = "antigravity";
 const PROVIDER_ID = "antigravity-acp";
-/** 兼容精确 `llm-antigravity-acp`、带前缀 `include:llm-antigravity-acp` 及元信息匹配。 */
+/** 兼容精确 `llm-antigravity-acp` 与带前缀 `include:llm-antigravity-acp`。 */
 function matchSettingsNamespace(namespaces) {
 	if (!namespaces?.length) return void 0;
-	return namespaces.find((item) => item?.ns === "llm-antigravity-acp") ?? namespaces.find((item) => typeof item?.ns === "string" && item.ns.endsWith(`:llm-antigravity-acp`)) ?? namespaces.find((item) => item?.patchId === "llm-antigravity-acp" || item?.plugin === "dsh-bundle-antigravity-acp" || item?.name === "dsh-bundle-antigravity-acp");
+	return namespaces.find((item) => item?.ns === "llm-antigravity-acp") ?? namespaces.find((item) => typeof item?.ns === "string" && item.ns.endsWith(`:llm-antigravity-acp`));
 }
 function isRecord(value) {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -1774,40 +1774,36 @@ function createStaticTranslator(lang = "zh") {
 	return (key, params) => formatTemplate(dict[key] ?? CLIENT_LOCALE_ZH[key] ?? key, params);
 }
 function registerClientLocales(locale) {
-	if (!locale || typeof locale.register !== "function") return () => void 0;
+	if (!locale) return () => void 0;
 	const disposers = [];
-	try {
-		disposers.push(locale.register(CLIENT_LOCALE_NS, "zh", CLIENT_LOCALE_ZH));
-	} catch {}
-	try {
-		disposers.push(locale.register(CLIENT_LOCALE_NS, "en", CLIENT_LOCALE_EN));
+	for (const [lang, dict] of [["zh", CLIENT_LOCALE_ZH], ["en", CLIENT_LOCALE_EN]]) try {
+		disposers.push(locale.register(CLIENT_LOCALE_NS, lang, dict));
 	} catch {}
 	return () => {
-		for (const dispose of disposers) try {
-			dispose();
-		} catch {}
+		for (const dispose of disposers) dispose();
 	};
 }
 function resolveLangFromService(locale) {
-	const active = locale?.getSnapshot?.()?.active ?? locale?.getLocale?.()?.active;
+	const active = locale?.getSnapshot().active;
 	if (!active) return "zh";
 	return active.toLowerCase().startsWith("en") ? "en" : "zh";
 }
 function useClientTranslator(locale) {
-	const subscribe = react.default.useCallback((onStoreChange) => typeof locale?.subscribe === "function" ? locale.subscribe(onStoreChange) : () => void 0, [locale]);
+	const subscribe = react.default.useCallback((onStoreChange) => locale ? locale.subscribe(onStoreChange) : () => void 0, [locale]);
 	const getSnapshot = react.default.useCallback(() => {
-		const snap = locale?.getSnapshot?.() ?? locale?.getLocale?.();
-		return `${snap?.active ?? "zh"}:${snap?.revision ?? 0}`;
+		if (!locale) return "zh:0";
+		const snap = locale.getSnapshot();
+		return `${snap.active}:${snap.revision}`;
 	}, [locale]);
 	react.default.useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 	return react.default.useMemo(() => {
 		const fallback = createStaticTranslator(resolveLangFromService(locale));
-		const bound = typeof locale?.bind === "function" ? locale.bind(CLIENT_LOCALE_NS) : void 0;
+		const bound = locale?.bind(CLIENT_LOCALE_NS);
 		return (key, params) => {
-			if (bound) try {
+			if (bound) {
 				const translated = bound(key, params);
 				if (translated && translated !== key) return formatTemplate(translated, params);
-			} catch {}
+			}
 			return fallback(key, params);
 		};
 	}, [locale, getSnapshot()]);
@@ -2138,9 +2134,11 @@ function AgYQuotaPill({ store, api, locale }) {
 	react.default.useEffect(() => {
 		if (!isAcp) return;
 		let alive = true;
+		let lastAttemptAt = 0;
 		const cached = api.getCachedCurrentQuota();
 		if (cached) setData(cached);
 		const load = async (force) => {
+			lastAttemptAt = Date.now();
 			if (alive && force) setRefreshing(true);
 			try {
 				const value = await api.readCurrentQuota({ force });
@@ -2162,6 +2160,7 @@ function AgYQuotaPill({ store, api, locale }) {
 				if (alive && force) setRefreshing(false);
 			}
 		};
+		const isPageHidden = () => typeof document !== "undefined" && document.visibilityState === "hidden";
 		loadRef.current = load;
 		load(false);
 		const offQuota = api.subscribeCurrentQuota((next) => {
@@ -2172,14 +2171,19 @@ function AgYQuotaPill({ store, api, locale }) {
 			load(false);
 		});
 		const timer = setInterval(() => {
-			load(false);
+			if (!isPageHidden()) load(false);
 		}, POLL_INTERVAL_MS);
+		const onVisibilityChange = () => {
+			if (!isPageHidden() && Date.now() - lastAttemptAt >= POLL_INTERVAL_MS) load(false);
+		};
+		if (typeof document !== "undefined" && typeof document.addEventListener === "function") document.addEventListener("visibilitychange", onVisibilityChange);
 		return () => {
 			alive = false;
 			loadRef.current = void 0;
 			offQuota();
 			offAccount();
 			clearInterval(timer);
+			if (typeof document !== "undefined" && typeof document.removeEventListener === "function") document.removeEventListener("visibilitychange", onVisibilityChange);
 		};
 	}, [api, isAcp]);
 	if (!isAcp) return null;

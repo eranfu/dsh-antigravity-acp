@@ -40,6 +40,7 @@ export interface McpToolBridgeOptions {
     port?: number;
     token?: string;
     onToolsListed?: (diag: ToolsListedDiagnostic) => void;
+    onError?: (context: string, error: unknown) => void;
 }
 export declare class McpToolBridge {
     #private;

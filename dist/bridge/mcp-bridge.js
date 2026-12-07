@@ -53,6 +53,7 @@ function fingerprintTools(tools) {
 export class McpToolBridge {
     #requestedPort;
     #onToolsListed;
+    #onError;
     #scopes = new Map();
     #callOwners = new Map();
     #http;
@@ -64,6 +65,7 @@ export class McpToolBridge {
     constructor(options = {}) {
         this.#requestedPort = options.port ?? 0;
         this.#onToolsListed = options.onToolsListed;
+        this.#onError = options.onError;
         this.#getOrCreateScope(DEFAULT_SCOPE_OWNER, options.token);
     }
     get url() { return this.#address; }
@@ -223,7 +225,8 @@ export class McpToolBridge {
             return this.#starting;
         const run = (async () => {
             const http = createServer((req, res) => {
-                this.#handleHttp(req, res).catch(() => {
+                this.#handleHttp(req, res).catch((error) => {
+                    this.#onError?.('HTTP 请求处理异常', error);
                     if (!res.headersSent)
                         res.statusCode = 500;
                     if (!res.writableEnded)
@@ -290,8 +293,7 @@ export class McpToolBridge {
             scope.tools = [];
             scope.exposedPlan = EMPTY_PLAN;
         }
-        await Promise.all(channels.map((channel) => channel.transport.close().catch(() => undefined)));
-        await Promise.all(channels.map((channel) => channel.server.close().catch(() => undefined)));
+        await Promise.all(channels.map((channel) => this.#closeChannelQuietly(channel)));
         this.#address = undefined;
         this.#bound = false;
     }
@@ -346,12 +348,17 @@ export class McpToolBridge {
             this.#scopes.delete(victim.owner);
         }
     }
+    #closeChannelQuietly(channel) {
+        return Promise.all([
+            channel.transport.close().catch(() => undefined),
+            channel.server.close().catch(() => undefined),
+        ]).then(() => undefined);
+    }
     #closeScopeChannels(scope) {
         const channels = [...scope.sessions.values()];
         scope.sessions.clear();
         for (const channel of channels) {
-            void channel.transport.close().catch(() => undefined);
-            void channel.server.close().catch(() => undefined);
+            void this.#closeChannelQuietly(channel);
         }
     }
     #resolveScopeByAuth(header) {
@@ -391,7 +398,8 @@ export class McpToolBridge {
         try {
             await channel.transport.handleRequest(req, res);
         }
-        catch {
+        catch (error) {
+            this.#onError?.('MCP transport 处理失败', error);
             if (!res.headersSent) {
                 res.statusCode = 500;
                 res.end();

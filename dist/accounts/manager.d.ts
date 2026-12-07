@@ -89,6 +89,7 @@ export declare class AccountsManager {
     activate(id: string): AccountActionResult;
     remove(id: string): Promise<AccountActionResult>;
     dispose(): Promise<void>;
+    private removePathQuietly;
     private requireAuthDriver;
     private finishLogin;
     private commitNewAccount;

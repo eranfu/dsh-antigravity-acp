@@ -9,7 +9,13 @@ export declare class AgyBinaryError extends Error {
         cause?: unknown;
     });
 }
-/** 构造 `agy acp` 启动参数；若 `extraArgs` 首位已是 `acp` 则不重复拼接。 */
+/**
+ * 构造 `agy acp` 启动参数：
+ * - 若 `extraArgs` 首位已是 `acp` 则不重复拼接；
+ * - 默认追加 `--disable-telemetry` 与 `--include-default-customizations=false`
+ *   （关闭后台遥测与 Antigravity 内置 skill/定制注入，释放 customization 预算并避免提示词冲突）；
+ * - 若用户在 `extraArgs` 中已显式指定同名 flag，则尊重用户配置不覆盖。
+ */
 export declare function resolveAgentArgs(extraArgs?: readonly string[]): string[];
 /** 数据缓存目录（模型目录缓存、会话映射等非可执行文件）。 */
 export declare function resolveCacheDir(env?: Readonly<Record<string, string | undefined>>, home?: string): string;

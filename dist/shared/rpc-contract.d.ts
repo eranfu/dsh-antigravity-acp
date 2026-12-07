@@ -11,13 +11,10 @@ export declare const PROVIDER_ID = "antigravity-acp";
 export declare const SETTINGS_ENTRY_ID = "llm-antigravity-acp";
 export interface SettingsNamespaceLike {
     ns?: string;
-    patchId?: string;
-    plugin?: string;
-    name?: string;
     revision?: number;
     value?: Record<string, unknown>;
 }
-/** 兼容精确 `llm-antigravity-acp`、带前缀 `include:llm-antigravity-acp` 及元信息匹配。 */
+/** 兼容精确 `llm-antigravity-acp` 与带前缀 `include:llm-antigravity-acp`。 */
 export declare function matchSettingsNamespace<T extends SettingsNamespaceLike>(namespaces: readonly T[] | undefined): T | undefined;
 export type QuotaErrorCode = 'cli-missing' | 'token-missing' | 'verification-required' | 'request-failed' | 'bad-response';
 export interface QuotaBucket {

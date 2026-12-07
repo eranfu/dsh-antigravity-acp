@@ -18,8 +18,8 @@ export declare function isIsolationUnverified(accountDir: string): boolean;
 export declare function markIsolationUnverified(accountDir: string): void;
 export declare function clearIsolationUnverified(accountDir: string): void;
 /**
- * 仅通过目录元数据（`readdirSync` + `lstatSync`，绝不打开或读取文件内容）
- * 快照 `<accountDir>/.gemini/antigravity-cli` 下由 `agy` 写入的非空凭据存储文件。
+ * 仅通过文件元数据（`lstatSync`，绝不打开或读取文件内容）
+ * 快照 `<accountDir>/.gemini/antigravity-cli/antigravity-oauth-token` 的非空状态。
  */
 export declare function snapshotIsolatedStoreFiles(accountDir: string): Map<string, StoreFileStat>;
 export declare function hasIsolatedStoreFile(accountDir: string): boolean;

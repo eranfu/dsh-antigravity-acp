@@ -65,12 +65,8 @@ export function apply(ctx, rawConfig = {}) {
     const findCli = () => agyCliCandidates(process.env, homedir(), config.agyCliPath).find((candidate) => existsSync(candidate));
     const cliRun = createSubprocessCliRun(ctx.subprocess, () => (config.proxyUrl ? { url: config.proxyUrl } : undefined));
     const notifyCatalogChanged = () => {
-        try {
-            ctx.emit('llm/models-updated', AGY_PROVIDER_ID);
-        }
-        catch {
-            // 无监听方时忽略。
-        }
+        ;
+        ctx.emit('llm/models-updated', AGY_PROVIDER_ID);
     };
     let runtimeRef;
     let catalogRef;
@@ -118,11 +114,21 @@ export function apply(ctx, rawConfig = {}) {
         log,
     });
     runtimeRef = runtime;
+    const accountTierNames = new Map();
+    const unsubAccountTiers = accounts.subscribe((event) => {
+        if (event.kind === 'remove' || event.kind === 'login') {
+            accountTierNames.delete(event.accountId);
+        }
+    });
     const adapter = new AntigravityAcpAdapter({
         catalog,
         getLink: (handlers, signal) => runtime.getLink(handlers, signal),
         recycleLink: (link) => runtime.recycle(link),
         resolveAccount: () => accounts.active(),
+        onTierObserved: (tierName, acc) => {
+            if (acc?.id)
+                accountTierNames.set(acc.id, tierName);
+        },
         isSeededSession: (dshSessionId) => {
             const sessions = ctx.get('sessions');
             return sessions?.get?.(dshSessionId)?.header?.isSeeded === true;
@@ -205,6 +211,7 @@ export function apply(ctx, rawConfig = {}) {
     registerAntigravityRemote(ctx);
     ctx.plugin(AntigravityRemoteService, {
         accounts,
+        readPlanName: (accountId) => accountTierNames.get(accountId),
         resolveCli: () => {
             const cliPath = findCli();
             return cliPath ? { run: cliRun, cliPath } : undefined;
@@ -252,7 +259,11 @@ export function apply(ctx, rawConfig = {}) {
     });
     // 卸载清理闭环（逆序释放）。
     ctx.effect(function* () {
-        yield () => unregisterAdapter();
+        yield () => {
+            unsubAccountTiers();
+            accountTierNames.clear();
+            unregisterAdapter();
+        };
         yield async () => {
             try {
                 await adapter.dispose();
