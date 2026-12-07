@@ -2,6 +2,7 @@ import { LlmAdapter } from '@deepseek-ai/dsh-llm';
 import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, PreparedAdapterCall, StreamChunk } from '@deepseek-ai/dsh-llm';
 import type { AgentLink, AgentLinkHandlers } from '../protocol/agent-link.js';
 import type { CatalogStore } from './catalog-store.js';
+import type { ResolvedAccount } from '../accounts/types.js';
 import type { TurnDeliveryOutcome } from './session-coordinator.js';
 import type { SessionStore } from './session-store.js';
 import type { ImageReader } from './transcript.js';
@@ -21,9 +22,22 @@ export interface AdapterAccountRef {
 }
 export interface AntigravityAdapterOptions {
     catalog: CatalogStore;
-    getLink: (handlers: AgentLinkHandlers, signal?: AbortSignal) => Promise<AgentLink>;
+    /** 取指定账号（省略=当前活动账号）的共享链路。 */
+    getLink: (handlers: AgentLinkHandlers, signal?: AbortSignal, account?: ResolvedAccount) => Promise<AgentLink>;
     recycleLink: (link: AgentLink) => Promise<void>;
     resolveAccount?: () => AdapterAccountRef;
+    /**
+     * [antigravity-acp team 2026-12-07 -06:00] 宿主是否已注册 `agy-*` 账号 provider。
+     *
+     * 现象：团队账号插件为每个 Google 账号注册一个 `agy-<slug>` provider（选择器分组
+     * 「Antigravity · <email>」），而本桥仍以 `antigravity-acp` 列出同一批模型，用户在选择器里
+     * 看到两个重复的 Antigravity 分组。证据：账号插件 `antigravity-adapter.js` 的
+     * `AGY_SUBSCRIPTION_PREFIX = 'agy-'` 与按账号发布的 route。为什么需要：模型只能由真实
+     * 提供者列一次，否则同一个模型有两个入口，选错就会绕过账号调度。选择：宿主真有一项
+     * `agy-*` provider 时本桥的选择器清单返回空，但 `resolveModel`/`prepareCall` 照常工作
+     * （已有会话选择与账号插件的委派都还要能解析）。验证：`tests/account-routing.test.ts`。
+     */
+    hasAccountProviders?: () => boolean;
     /** 查询指定 DSH 会话是否为分叉/种子会话（`session.header.isSeeded === true`），用于首轮允许平滑 `reset-fresh`。 */
     isSeededSession?: (dshSessionId: string) => boolean;
     /** 查询分叉/种子会话的父会话 ID（`session.header.parentSession`），用于首轮尝试标准 ACP `session/fork` 免冷重放。 */
@@ -74,6 +88,17 @@ export declare class AntigravityAcpAdapter extends LlmAdapter {
 }
 /** 提取 `agy 1.5.25+` `session/new` 响应中 `_meta.antigravity.tier.name` 套餐名。 */
 export declare function extractAntigravityTierName(meta: unknown): string | undefined;
+/**
+ * [antigravity-acp team 2026-12-07 -06:00] agy 内置 Orchestrator 条目不是可选模型。
+ *
+ * 现象：模型选择器里`gemini-pro-orchestrator`（及带后缀的同类 id）与真实模型平起平坐，
+ * 用户选中后得到的是一个内部编排入口。证据：上游 `docs/claims.md` #10 与
+ * `catalog-store.ts` 的 `#buildReasoningInfo` 已把该家族当作「无档位」特例子。为什么需要：
+ * 团队要求选择器不列 Orchestrator，但仍要能解析——已有会话的旧选择与账号插件的委派会按
+ * id 直接 `resolveModel`。选择：只在 `listModels()` 过滤，解析路径完全不动。
+ * 验证：`tests/account-routing.test.ts` 的「Orchestrator id 不出现在选择器」用例。
+ */
+export declare function isOrchestratorModelId(modelId: string): boolean;
 export declare function classifyTurnOutcome(kind: Extract<StreamChunk, {
     type: 'finish';
 }>['reason']['kind'], promptSettled: boolean, context?: {
