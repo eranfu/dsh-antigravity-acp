@@ -5,3 +5,5 @@ dist/
 *.tsbuildinfo
 *.log
 *.tgz
+
+*.tar.gz
