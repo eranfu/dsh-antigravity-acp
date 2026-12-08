@@ -31,7 +31,9 @@ import type { BridgeToolResult } from '../bridge/mcp-bridge.js'
 import { PROVIDER_ID } from '../shared/rpc-contract.js'
 import { throwIfAborted, withAbort } from '../runtime/abort.js'
 import type { CatalogStore } from './catalog-store.js'
+import type { ResolvedAccount } from '../accounts/types.js'
 import { AGY_ROUTING_ERROR, applySessionSelection, enforceDefaultAgentMode, selectionNeedsUpdate } from './model-router.js'
+import { assertRequestedAccountReady, readRequestedAccount, readRequestedRoute, resolveRequestedAccount } from './request-account.js'
 import { SessionCoordinator } from './session-coordinator.js'
 import type { EvaluatedRecord, LiveSession, TurnDeliveryOutcome } from './session-coordinator.js'
 import {
@@ -43,6 +45,7 @@ import {
   routeBaseFingerprint,
   routeFingerprint,
   routeSystemFingerprint,
+  shouldSkipToolResultsForRecord,
   systemMessagesDigest,
 } from './session-reuse.js'
 import type { SessionStore } from './session-store.js'
@@ -56,7 +59,7 @@ import {
   lastAssistantFromOtherProvider,
 } from './transcript.js'
 import type { ImageReader } from './transcript.js'
-import { AGY_TURN_ERROR, isModelNotFoundErrorText, PromptTurn } from './turn-runner.js'
+import { AGY_TURN_ERROR, AGY_TURN_UNEXPECTED, isModelNotFoundErrorText, PromptTurn } from './turn-runner.js'
 import type { PromptContent } from './turn-runner.js'
 
 export const AGY_PROVIDER_ID = PROVIDER_ID
@@ -79,9 +82,22 @@ export interface AdapterAccountRef {
 
 export interface AntigravityAdapterOptions {
   catalog: CatalogStore
-  getLink: (handlers: AgentLinkHandlers, signal?: AbortSignal) => Promise<AgentLink>
+  /** 取指定账号（省略=当前活动账号）的共享链路。 */
+  getLink: (handlers: AgentLinkHandlers, signal?: AbortSignal, account?: ResolvedAccount) => Promise<AgentLink>
   recycleLink: (link: AgentLink) => Promise<void>
   resolveAccount?: () => AdapterAccountRef
+  /**
+   * [antigravity-acp team 2026-12-07 -06:00] 宿主是否已注册 `agy-*` 账号 provider。
+   *
+   * 现象：团队账号插件为每个 Google 账号注册一个 `agy-<slug>` provider（选择器分组
+   * 「Antigravity · <email>」），而本桥仍以 `antigravity-acp` 列出同一批模型，用户在选择器里
+   * 看到两个重复的 Antigravity 分组。证据：账号插件 `antigravity-adapter.js` 的
+   * `AGY_SUBSCRIPTION_PREFIX = 'agy-'` 与按账号发布的 route。为什么需要：模型只能由真实
+   * 提供者列一次，否则同一个模型有两个入口，选错就会绕过账号调度。选择：宿主真有一项
+   * `agy-*` provider 时本桥的选择器清单返回空，但 `resolveModel`/`prepareCall` 照常工作
+   * （已有会话选择与账号插件的委派都还要能解析）。验证：`tests/account-routing.test.ts`。
+   */
+  hasAccountProviders?: () => boolean
   /** 查询指定 DSH 会话是否为分叉/种子会话（`session.header.isSeeded === true`），用于首轮允许平滑 `reset-fresh`。 */
   isSeededSession?: (dshSessionId: string) => boolean
   /** 查询分叉/种子会话的父会话 ID（`session.header.parentSession`），用于首轮尝试标准 ACP `session/fork` 免冷重放。 */
@@ -110,7 +126,20 @@ interface ActiveConversation {
   link: AgentLink
   continuation: ContinuationState
   routeModel: string
+  accountId?: string
   unsubBridge: () => void
+}
+
+/**
+ * 一轮请求的账号解析结果。
+ *
+ * `account` 用于会话连续性（`currentAccountId`）、持久化与临时会话清理；
+ * `explicit` 仅在本次请求真的点名了账号时存在，取链路时传给运行时管理器，
+ * 让它按该账号单独跑一条进程（不参与「活动账号切换即回收」）。
+ */
+interface RoundAccount {
+  readonly account: AdapterAccountRef
+  readonly explicit?: ResolvedAccount
 }
 
 interface PendingCancel {
@@ -138,7 +167,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   readonly #pendingCancels = new Map<string, PendingCancel>()
   /** 按链路统计正在运行的流数量，精确告知 AcpRuntimeManager 某条链路是否繁忙。 */
   readonly #streamsByLink = new Map<AgentLink, number>()
-  #currentLink: AgentLink | undefined
+  /** 已交由本 adapter 观测的共享链路集合（空闲回收按集合处理，避免多账号链路泄漏）。 */
+  readonly #links = new Set<AgentLink>()
   #idleTimer: ReturnType<typeof setTimeout> | undefined
   #activeStreams = 0
   #disposed = false
@@ -189,7 +219,11 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   }
 
   override async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
-    return this.#catalog.listVisibleModels(provider)
+    // 账号插件已把每个 Google 账号作为独立 provider 列出时，本桥不再重复列同一批模型。
+    if (this.#options.hasAccountProviders?.() === true) return []
+    const models = await this.#catalog.listVisibleModels(provider)
+    // agy 内置 Orchestrator 条目只是 CLI 的编排入口，不是可选模型；仍可被 resolveModel 解析。
+    return models.filter((model) => !isOrchestratorModelId(model.id))
   }
 
   override async resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
@@ -275,6 +309,32 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       return
     }
 
+    // 每请求账号必须在产出任何输出之前确定：未完成官方登录的隔离目录直接以 AUTH 拒绝，
+    // 让调用方（账号插件）立刻换下一条账号，而不是发起一次注定失败的握手。
+    //
+    // [antigravity-acp team 2026-12-07 -06:00] 拒绝必须作为 `finish` 错误块产出，不能 throw。
+    // 现象：把 `LlmError(AUTH)` 抛出异步生成器，调用方（账号插件的编排器）看到的是流异常，
+    // 而不是一条带错误码的 finish；它的换号逻辑只认 finish 的 `failure.code`，于是这一轮直接
+    // 整轮失败，不会换下一条 Google 账号。证据：`orchestrator.js` 的 `LANE_REJECTION_CODES`
+    // 含 `AUTH`，`orchestrator-adapter.js` 的 `relay()` 只在 finish 上判定 retry；本文件
+    // 其它所有失败路径也都是产出 finish。选择：在这里收敛成 finish，保持「未产出任何可见
+    // 输出」这一前提（此时尚未取链路、未开回合）。验证：临时回归用例「未完成官方登录的隔离
+    // 目录在产出任何输出前以 AUTH 拒绝」断言 finishKind=error、code=AUTH、零输出、零进程。
+    let round: RoundAccount
+    try {
+      round = this.#resolveRoundAccount(options)
+    } catch (error) {
+      if (options.signal?.aborted) throw error
+      yield {
+        type: 'finish',
+        reason: { kind: 'error', failure: {
+          code: (error as { code?: string } | undefined)?.code ?? AGY_TURN_UNEXPECTED,
+          message: error instanceof Error ? error.message : String(error),
+        } },
+      }
+      return
+    }
+
     const lockKey = reusableSessionKey(options) ?? `ephemeral:${randomUUID()}`
     const releaseLock = await this.#acquireConversationLock(lockKey, options.signal)
     this.#activeStreams += 1
@@ -282,7 +342,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
 
     let handedOff = false
     try {
-      for await (const chunk of this.#streamSerialized(lockKey, options)) {
+      for await (const chunk of this.#streamSerialized(lockKey, options, round)) {
         if (chunk.type === 'finish') handedOff = true
         yield chunk
       }
@@ -314,20 +374,41 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     this.#turnsBySession.clear()
     this.#turnsByKey.clear()
     this.#streamsByLink.clear()
+    this.#links.clear()
     this.#coordinator.clearMemory()
     await this.#bridge.close()
   }
 
+  /**
+   * [antigravity-acp team 2026-12-07 -06:00] 把请求上的账号字段变成这一轮的账号。
+   *
+   * 现象：桥只看 `accounts.active()`，于是同时打开的两个会话无法各自用一个 Google 账号。
+   * 证据：旧 `#runNewRound` 只读 `this.#options.resolveAccount?.()`。为什么需要：账号插件按
+   * 请求选账号，并把「这条通道拒绝服务」表达为 `AUTH`。选择：有合法请求账号就用它（并先做隔离
+   * 登录校验），没有就保持完全原有的活动账号行为；两条路都返回同一个 `AdapterAccountRef` 形状，
+   * 保证 `currentAccountId` / 持久化 / 临时会话清理一致。验证：`tests/account-routing.test.ts`。
+   */
+  #resolveRoundAccount(options: GenerateOptions): RoundAccount {
+    const requested = readRequestedAccount(options)
+    if (!requested) {
+      return { account: this.#options.resolveAccount?.() ?? { id: 'primary' } }
+    }
+    const account = resolveRequestedAccount(requested)
+    assertRequestedAccountReady(account)
+    return { account, explicit: account }
+  }
+
   /* ── 核心回合编排 ────────────────────────────────────────────────── */
 
-  async *#streamSerialized(lockKey: string, options: GenerateOptions): AsyncGenerator<StreamChunk> {
+  async *#streamSerialized(lockKey: string, options: GenerateOptions, round: RoundAccount): AsyncGenerator<StreamChunk> {
     if (this.#disposed) throw new LlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
 
-    // 1. 检查是否是正在等待工具回喂的续轮
+    // 1. 检查是否是正在等待工具回喂的续轮（跨账号切换时即便模型名相同也不得沿用旧账号的挂起回合）
     const existing = this.#turnsByKey.get(lockKey)
     if (existing && !existing.turn.terminated && !existing.turn.promptSettled) {
       const tail = trailingToolResults(options.messages, existing.continuation)
-      if (matchesParkedCalls(existing.turn, tail, this.#bridge) && existing.continuation.accepts(options, tail.length)) {
+      const sameAccount = existing.accountId === round.account?.id
+      if (sameAccount && matchesParkedCalls(existing.turn, tail, this.#bridge) && existing.continuation.accepts(options, tail.length)) {
         // 必须在 rotateContinuation 刷新 #knownIds 前提取步间新增的宿主消息，避免被静默吞掉（Issue #10）。
         const midTurnHostMessages = existing.continuation.collectMidTurnHostMessages(options, tail.length)
         rotateContinuation(existing, options)
@@ -340,17 +421,24 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     }
 
     // 2. 走新回合（可能复用内存会话 / 跨进程 resume / 新开会话）
-    yield* this.#runNewRound(lockKey, options)
+    yield* this.#runNewRound(lockKey, options, round)
   }
 
-  async *#runNewRound(lockKey: string, options: GenerateOptions): AsyncGenerator<StreamChunk> {
+  async *#runNewRound(lockKey: string, options: GenerateOptions, round: RoundAccount): AsyncGenerator<StreamChunk> {
     const settings = this.#options.readSettings()
-    const account = this.#options.resolveAccount?.()
+    const account = round.account
+    // 取链路时带上本轮账号：有请求级账号时它单独一条进程，否则就是活动账号那条。
+    const getLink = (handlers: AgentLinkHandlers, signal?: AbortSignal): Promise<AgentLink> =>
+      this.#options.getLink(handlers, signal, round.explicit)
     const chatKey = reusableSessionKey(options)
     const bridgeOwner = chatKey ?? lockKey
     const tools = options.tools ?? []
+    const requestedRoute = readRequestedRoute(options)
+    const ownedProviders: string | readonly string[] = requestedRoute && requestedRoute !== options.provider
+      ? [options.provider, requestedRoute]
+      : options.provider
     const priorHistory = options.purpose === undefined && hasPriorConversation(options.messages)
-    const priorProviderHistory = options.purpose === undefined && hasPriorProviderConversation(options.messages, options.provider)
+    const priorProviderHistory = options.purpose === undefined && hasPriorProviderConversation(options.messages, ownedProviders)
     const isSeededSession = options.purpose === undefined && options.sessionId !== undefined
       ? this.#options.isSeededSession?.(String(options.sessionId)) === true
       : false
@@ -382,7 +470,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         hasPriorHistory: priorProviderHistory,
         isSeededSession,
         ...(parentKey ? { parentKey } : {}),
-        lastAssistantForeign: options.purpose === undefined && lastAssistantFromOtherProvider(options.messages, options.provider),
+        lastAssistantForeign: options.purpose === undefined && lastAssistantFromOtherProvider(options.messages, ownedProviders),
         resumeEnabled: settings.resumeSessions !== false,
         hasValidBridgeScope: (k) => this.#bridge.hasScope(k),
         currentAccountId: account?.id,
@@ -446,11 +534,15 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           else this.#bridge.resetPending('已切换 ACP 回合', bridgeOwner)
         }
       } else if (decision.kind === 'resume') {
-        live = await this.#resumeSession(chatKey, bridgeOwner, decision.entry, options, settings, account, decision.needsConfigUpdate)
+        live = await this.#resumeSession(
+          chatKey, bridgeOwner, decision.entry, options, settings, account, decision.needsConfigUpdate, round.explicit,
+        )
         reused = true
         deltaStartIndex = decision.deltaStartIndex
       } else if (decision.kind === 'fork') {
-        live = await this.#forkSession(chatKey, bridgeOwner, decision.parentEntry, options, settings, account, decision.needsConfigUpdate)
+        live = await this.#forkSession(
+          chatKey, bridgeOwner, decision.parentEntry, options, settings, account, decision.needsConfigUpdate, round.explicit,
+        )
         reused = live !== undefined
         if (reused) deltaStartIndex = decision.deltaStartIndex
         else if (priorHistory) {
@@ -470,7 +562,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       sessionId = live.sessionId
       systemViaMeta = live.systemViaMeta
     } else {
-      const prepared = await this.#openNewSession(bridgeOwner, options, settings, account)
+      const prepared = await this.#openNewSession(bridgeOwner, options, settings, round)
       link = prepared.link
       sessionId = prepared.sessionId
       systemViaMeta = prepared.systemViaMeta
@@ -572,7 +664,14 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     })
 
     const unsubBridge = this.#bridge.onParked(bridgeOwner, (call) => turn.handleParkedCall(call))
-    const active: ActiveConversation = { turn, link, continuation, routeModel: options.model, unsubBridge }
+    const active: ActiveConversation = {
+      turn,
+      link,
+      continuation,
+      routeModel: options.model,
+      ...(account?.id === undefined ? {} : { accountId: account.id }),
+      unsubBridge,
+    }
     this.#turnsBySession.set(sessionId, active)
     this.#turnsByKey.set(lockKey, active)
 
@@ -580,7 +679,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     try {
       const imageOpts = this.#imageOptions(options.signal)
       if (reused && live) {
-        const delta = incrementalMessages(options.messages, deltaStartIndex ?? live.sentCount, { skipToolResults: live.cancelled === true })
+        const baseOffset = deltaStartIndex ?? live.sentCount
+        const skipToolResults = shouldSkipToolResultsForRecord(options.messages, baseOffset, live.cancelled)
+        const delta = incrementalMessages(options.messages, baseOffset, { skipToolResults })
         promptContent = await buildDeltaPrompt(delta, imageOpts)
       } else {
         const systemBlock = systemViaMeta ? undefined : options.system
@@ -865,14 +966,14 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     bridgeOwner: string,
     options: GenerateOptions,
     _settings: ReturnType<AntigravityAdapterOptions['readSettings']>,
-    account: AdapterAccountRef | undefined,
+    round: RoundAccount,
   ): Promise<{
     link: AgentLink
     sessionId: string
     systemViaMeta: boolean
     configOptions?: readonly SessionConfigOption[]
   }> {
-    const link = await this.#options.getLink(this.#handlers, options.signal)
+    const link = await this.#options.getLink(this.#handlers, options.signal, round.explicit)
     this.#observeLink(link)
     throwIfAborted(options.signal)
 
@@ -895,7 +996,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         },
       }, { signal: options.signal })
       sessionId = session.sessionId
-      this.#observeSessionTier(session._meta, account)
+      this.#observeSessionTier(session._meta, round.account)
       throwIfAborted(options.signal)
 
       const configOptions = await this.#syncOpenedSession({
@@ -924,8 +1025,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     settings: ReturnType<AntigravityAdapterOptions['readSettings']>,
     account: AdapterAccountRef | undefined,
     needsConfigUpdate = false,
+    explicit?: ResolvedAccount,
   ): Promise<LiveSession> {
-    const link = await this.#options.getLink(this.#handlers, options.signal)
+    const link = await this.#options.getLink(this.#handlers, options.signal, explicit)
     this.#observeLink(link)
 
     const tools = options.tools ?? []
@@ -998,8 +1100,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     settings: ReturnType<AntigravityAdapterOptions['readSettings']>,
     account: AdapterAccountRef | undefined,
     needsConfigUpdate = false,
+    explicit?: ResolvedAccount,
   ): Promise<LiveSession | undefined> {
-    const link = await this.#options.getLink(this.#handlers, options.signal)
+    const link = await this.#options.getLink(this.#handlers, options.signal, explicit)
     this.#observeLink(link)
 
     const tools = options.tools ?? []
@@ -1097,7 +1200,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   /* ── 并发锁、空闲回收与清理 ──────────────────────────────────────── */
 
   #observeLink(link: AgentLink): void {
-    this.#currentLink = link
+    this.#links.add(link)
     const imageSupported = link.initializeResponse?.agentCapabilities?.promptCapabilities?.image === true
     this.#catalog.setImageSupported(imageSupported)
   }
@@ -1183,17 +1286,34 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     }
   }
 
+  /**
+   * [antigravity-acp team 2026-12-07 -06:00] 空闲回收从「只回收最后一条」改成逐条回收。
+   *
+   * 现象：多个 Google 账号各自一条常驻进程后，旧实现只记得最后一次 `#observeLink` 的链路，
+   * 其余账号的进程永远不会被空闲回收——账号一多就会一直占着多条 `agy acp` 进程与临时目录。
+   * 证据：旧 `#scheduleIdleTimer()` 只比对 `this.#currentLink`。为什么需要：不泄漏进程是本次
+   * 多链路改造的硬要求。选择：用已观测链路集合代替单槽；全部对话空闲时一次回收仅剩的空闲链路，
+   * 回收后从集合移除。验证：`tests/account-routing.test.ts` 的「空闲回收覆盖每个账号链路」用例。
+   */
   #scheduleIdleTimer(): void {
     this.#clearIdleTimer()
-    if (this.#disposed || this.busy || !this.#currentLink || this.#currentLink.closed) return
+    if (this.#disposed || this.busy) return
+    const idleLinks = [...this.#links].filter((link) => !link.closed)
+    for (const link of this.#links) {
+      if (link.closed) this.#links.delete(link)
+    }
+    if (idleLinks.length === 0) return
     const idleMs = this.#options.readSettings().idleRecycleMs ?? 0
     if (idleMs <= 0) return
-    const link = this.#currentLink
     this.#idleTimer = setTimeout(() => {
       this.#idleTimer = undefined
-      if (this.#disposed || this.busy || this.#currentLink !== link) return
-      this.#coordinator.evictForLink(link)
-      void this.#recycleLinkQuietly(link)
+      if (this.#disposed || this.busy) return
+      for (const link of idleLinks) {
+        if (this.#links.has(link) === false || this.isLinkBusy(link)) continue
+        this.#links.delete(link)
+        this.#coordinator.evictForLink(link)
+        void this.#recycleLinkQuietly(link)
+      }
     }, idleMs)
     this.#idleTimer.unref?.()
   }
@@ -1216,6 +1336,20 @@ async function* drainTurn(turn: PromptTurn): AsyncGenerator<StreamChunk> {
     if (chunk === undefined) return
     yield chunk
   }
+}
+
+/**
+ * [antigravity-acp team 2026-12-07 -06:00] agy 内置 Orchestrator 条目不是可选模型。
+ *
+ * 现象：模型选择器里`gemini-pro-orchestrator`（及带后缀的同类 id）与真实模型平起平坐，
+ * 用户选中后得到的是一个内部编排入口。证据：上游 `docs/claims.md` #10 与
+ * `catalog-store.ts` 的 `#buildReasoningInfo` 已把该家族当作「无档位」特例子。为什么需要：
+ * 团队要求选择器不列 Orchestrator，但仍要能解析——已有会话的旧选择与账号插件的委派会按
+ * id 直接 `resolveModel`。选择：只在 `listModels()` 过滤，解析路径完全不动。
+ * 验证：`tests/account-routing.test.ts` 的「Orchestrator id 不出现在选择器」用例。
+ */
+export function isOrchestratorModelId(modelId: string): boolean {
+  return /^gemini-pro-orchestrator(?:-[a-z0-9_-]+)*$/i.test(modelId)
 }
 
 export function classifyTurnOutcome(

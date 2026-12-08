@@ -169,34 +169,12 @@ describe('dist/client.js bundled TSX client', () => {
       ANTIGRAVITY_REMOTE_INVOCATIONS.map((d) => d.id),
     )
 
-    expect(injectDecls[0]).toEqual(expect.arrayContaining(['slots', 'remote', 'remote.settings']))
+    expect(injectDecls[0]).toEqual(expect.arrayContaining(['slots', 'remote']))
+    expect(injectDecls[0]).not.toContain('remote.settings')
     expect(injectDecls[0]).not.toContain('remote.llm')
     expect(injectDecls.some((deps) => deps.includes('remote.antigravity'))).toBe(false)
-    expect(slots.has('antigravity-acp')).toBe(true)
+    expect(slots.has('antigravity-acp')).toBe(false)
     expect(slots.has('antigravity-quota')).toBe(true)
-  })
-
-  // [dsh-antigravity-acp team 2026-12-06 +08:00] The team's Model accounts page owns Antigravity
-  // accounts; the shipped card must offer only models and advanced settings, opening on models.
-  it('settings card has no account tab and opens on models (team fork)', async () => {
-    const { slots } = loadClientBundleWithService(undefined, {
-      face: {
-        listModels: async () => ({ ok: true, value: { status: 'ok', models: [] } }),
-        listAccounts: async () => { throw new Error('account tab must not query accounts') },
-      },
-    })
-    const card = slots.get('antigravity-acp')!
-    let tree!: TestRenderer.ReactTestRenderer
-    await act(async () => {
-      tree = TestRenderer.create(React.createElement(card.component, card.row.inject!()))
-      await new Promise((r) => setTimeout(r, 50))
-    })
-    const tabs = tree.root.findAll((node) => node.props?.role === 'tab')
-    expect(tabs.map((node) => node.props['aria-selected'])).toEqual([true, false])
-    const text = JSON.stringify(tree.toJSON())
-    expect(text).not.toMatch(/"(账号|Accounts)"/)
-    expect(text).toMatch(/模型|Models/)
-    tree.unmount()
   })
 
   it.skipIf(!REAL_TESTS_ENABLED || REAL_CLI_TOKEN_ACCOUNTS.length === 0)(
@@ -272,19 +250,8 @@ describe('dist/client.js bundled TSX client', () => {
         expect(pillText).not.toContain('读取失败')
         pillTree.unmount()
 
-        // 3. 渲染真实设置卡片（账号页 + 模型页）：零报错，真实展示账号与模型
-        const settingsSlot = slots.get('antigravity-acp')!
-        const settingsProps = settingsSlot.row.inject!()
-        let settingsTree!: TestRenderer.ReactTestRenderer
-        await act(async () => {
-          settingsTree = TestRenderer.create(React.createElement(settingsSlot.component, settingsProps))
-          await new Promise((r) => setTimeout(r, 250))
-        })
-        const settingsText = JSON.stringify(settingsTree.toJSON())
-        expect(settingsText).toContain('主账号（系统登录）')
-        expect(settingsText).toContain('Gemini 4 Neon')
-        expect(settingsText).not.toContain('expected 1 argument')
-        settingsTree.unmount()
+        // 3. 客户端产物不再注册设置页槽位
+        expect(slots.get('antigravity-acp')).toBeUndefined()
       } finally {
         killAll()
         await accounts.dispose()
@@ -376,40 +343,11 @@ describe('dist/client.js bundled TSX client', () => {
     expect(api.getCachedCurrentQuota()).toBeNull()
     expect(api.getCachedAccountQuota('acc_b')).toBeNull()
 
-    // 2. 通过真实构建产物 dist/client.js 验证：
-    //    (a) 药丸刷新失败保留旧额度百分比不闪烁归零；
-    //    (b) 设置页模型开关无需保存按钮、点击即刻乐观更新并串行防竞态持久化
-    let serverHidden: string[] = []
-    let serverRevision = 1
-    const mutations: Array<{ hidden: string[]; revision: number }> = []
+    // 2. 通过真实构建产物 dist/client.js 验证药丸首次读取与无设置槽位注册
     const { slots } = loadClientBundleWithService(undefined, {
       face: fakeFace,
-      settings: {
-        describe: async () => ({
-          ok: true,
-          value: {
-            writable: true,
-            namespaces: [{ ns: 'llm-antigravity-acp', revision: serverRevision, value: { hiddenModels: serverHidden } }],
-          },
-        }),
-        mutate: async (_ns, ops, rev) => {
-          await new Promise((r) => setTimeout(r, 15))
-          expect(rev).toBe(serverRevision)
-          const hiddenOp = ops.find((op) => op.path[0] === 'hiddenModels')
-          if (hiddenOp && Array.isArray(hiddenOp.value)) {
-            serverHidden = [...(hiddenOp.value as string[])]
-            serverRevision += 1
-            mutations.push({ hidden: [...serverHidden], revision: rev })
-          }
-          return { ok: true, value: { revision: serverRevision } }
-        },
-      },
     })
 
-    const textOf = (node: TestRenderer.ReactTestInstance | string): string =>
-      typeof node === 'string' ? node : node.children.map(textOf).join('')
-
-    // 2a. 药丸首次拿到 88%，随后一次强制刷新失败时依然保留 88% 且不闪「读取失败」
     const pillSlot = slots.get('antigravity-quota')!
     let pillTree!: TestRenderer.ReactTestRenderer
     await act(async () => {
@@ -419,38 +357,7 @@ describe('dist/client.js bundled TSX client', () => {
     expect(JSON.stringify(pillTree.toJSON())).toContain('88%')
     pillTree.unmount()
 
-    // 2b. 设置卡片模型页：无「保存模型列表」按钮，连点开关与「全部显示」即时生效
-    const settingsSlot = slots.get('antigravity-acp')!
-    let tree!: TestRenderer.ReactTestRenderer
-    await act(async () => {
-      tree = TestRenderer.create(React.createElement(settingsSlot.component, settingsSlot.row.inject!()))
-      await new Promise((r) => setTimeout(r, 60))
-    })
-
-    const modelTabBtn = tree.root.findAllByType('button').find((btn) => textOf(btn).includes('模型'))
-    expect(modelTabBtn).toBeDefined()
-    await act(async () => { modelTabBtn!.props.onClick() })
-    expect(JSON.stringify(tree.toJSON())).not.toContain('保存模型列表')
-
-    const switches = tree.root.findAll((node) => node.type === 'button' && node.props.role === 'switch')
-    expect(switches.length).toBeGreaterThanOrEqual(2)
-    await act(async () => {
-      switches[0]!.props.onClick()
-      switches[1]!.props.onClick()
-      await new Promise((r) => setTimeout(r, 100))
-    })
-    expect(serverHidden).toEqual(['claude-opus-5-5', 'gemini-4-neon'])
-    expect(mutations.at(-1)?.hidden).toEqual(['claude-opus-5-5', 'gemini-4-neon'])
-
-    const selectAllBtn = tree.root.findAllByType('button').find((btn) => textOf(btn).includes('全部显示'))
-    expect(selectAllBtn).toBeDefined()
-    await act(async () => {
-      selectAllBtn!.props.onClick()
-      await new Promise((r) => setTimeout(r, 80))
-    })
-    expect(serverHidden).toEqual([])
-
-    tree.unmount()
+    expect(slots.get('antigravity-acp')).toBeUndefined()
   })
 
   it('handles async $mount failures cleanly, retries client HMR conflict, and clears stale quota when switching to uncached account', async () => {

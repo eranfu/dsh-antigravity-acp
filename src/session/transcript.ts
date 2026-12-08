@@ -46,6 +46,11 @@ export const CURRENT_REQUEST_NOTICE_TEXT = [
   '请直接回应它；只有它明确要求继续时，才续做历史里未完成的工作。',
 ].join('\n')
 
+export const MID_TURN_CURRENT_REQUEST_NOTICE_TEXT = [
+  '当前需要完成的最新用户请求如下；上文该条用户消息之后已包含本轮前序步骤完成的工具调用与结果。',
+  '请直接基于本轮已有的工具结果继续完成当前请求，不要重复执行已经成功的工具调用。',
+].join('\n')
+
 export type ImageReader = (ref: ImageAttachmentRef, signal?: AbortSignal) => Promise<StoredImageAttachment>
 
 export interface ImageContentOptions {
@@ -62,23 +67,28 @@ export function hasPriorConversation(messages: readonly RequestMessage[]): boole
   return messages.some((message) => message.role === 'assistant' || message.role === 'tool')
 }
 
+function matchesOwnedProvider(candidate: unknown, provider: string | readonly string[]): boolean {
+  if (typeof candidate !== 'string' || candidate === '') return false
+  return Array.isArray(provider) ? provider.includes(candidate) : candidate === provider
+}
+
 /**
- * 判断消息历史里是否存在归属当前 provider 的已交付回复。
+ * 判断消息历史里是否存在归属当前 provider（或同一账号关联的 `antigravityRoute`，如 `agy-<slug>`）的已交付回复。
  *
- * - 若老会话此前全部回复都来自其它 provider（例如 DeepSeek / Qwenwork），首次切入
- *   Antigravity ACP 时本地不可能存在 ACP 映射，应返回 `false` 让协调器平滑 `reset-fresh`；
- * - 若已有当前 provider 的回复（或无 provider 标注的历史/测试消息），返回 `true` 继续走映射恢复校验。
+ * - 若老会话此前全部回复都来自其它 provider（例如 DeepSeek / Qwenwork 或另一条 `agy-*` 账号路由），首次切入
+ *   当前 Antigravity 路由时本地不可能存在匹配的 ACP 映射，应返回 `false` 让协调器平滑 `reset-fresh`；
+ * - 若已有当前 provider/route 的回复（或无 provider 标注的历史/测试消息），返回 `true` 继续走映射恢复校验。
  */
 export function hasPriorProviderConversation(
   messages: readonly RequestMessage[],
-  provider: string,
+  provider: string | readonly string[],
 ): boolean {
   let hasAssistant = false
   for (const message of messages) {
     if (message.role !== 'assistant') continue
     hasAssistant = true
     const src = (message as { readonly source?: { readonly provider?: unknown } }).source
-    if (typeof src?.provider !== 'string' || src.provider === '' || src.provider === provider) {
+    if (typeof src?.provider !== 'string' || src.provider === '' || matchesOwnedProvider(src.provider, provider)) {
       return true
     }
   }
@@ -86,20 +96,20 @@ export function hasPriorProviderConversation(
 }
 
 /**
- * 最近一条 assistant 回复是否**明确**来自其它 provider（`source.provider` 为非空字符串且不等于当前 provider）。
+ * 最近一条 assistant 回复是否**明确**来自其它 provider（`source.provider` 为非空字符串且不属于当前 provider/route）。
  *
  * 用于 Gemini → 其它 provider → Gemini 的切回：期间 ACP 会话从未看到外部回复，即使映射缺失也可以安全
  * `reset-fresh` 冷重放。来源不明（无 source / 空 provider）一律返回 `false`，保留原有不可恢复保护。
  */
 export function lastAssistantFromOtherProvider(
   messages: readonly RequestMessage[],
-  provider: string,
+  provider: string | readonly string[],
 ): boolean {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]
     if (!message || message.role !== 'assistant') continue
     const src = (message as { readonly source?: { readonly provider?: unknown } }).source
-    return typeof src?.provider === 'string' && src.provider !== '' && src.provider !== provider
+    return typeof src?.provider === 'string' && src.provider !== '' && !matchesOwnedProvider(src.provider, provider)
   }
   return false
 }
@@ -139,6 +149,9 @@ export function latestUserRequest(messages: readonly RequestMessage[]): RequestM
 export function currentRequestBlock(messages: readonly RequestMessage[]): ContentBlock | undefined {
   const latest = latestUserRequest(messages)
   if (!latest) return undefined
+  const latestIdx = messages.lastIndexOf(latest)
+  const hasInProgressSteps = latestIdx >= 0
+    && messages.slice(latestIdx + 1).some((message) => message.role === 'assistant' || message.role === 'tool')
   const parts: string[] = []
   for (const block of latest.content) {
     if (block.type === 'text') parts.push(block.text)
@@ -148,7 +161,7 @@ export function currentRequestBlock(messages: readonly RequestMessage[]): Conten
   const body = parts.join('\n').trim()
   return textBlock([
     CURRENT_REQUEST_OPEN,
-    CURRENT_REQUEST_NOTICE_TEXT,
+    hasInProgressSteps ? MID_TURN_CURRENT_REQUEST_NOTICE_TEXT : CURRENT_REQUEST_NOTICE_TEXT,
     body === '' ? '（本条消息没有文本内容）' : body,
     CURRENT_REQUEST_CLOSE,
   ].join('\n'))

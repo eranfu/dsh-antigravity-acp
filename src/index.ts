@@ -94,6 +94,32 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     ;(ctx as unknown as { emit(event: string, ...args: unknown[]): void }).emit('llm/models-updated', AGY_PROVIDER_ID)
   }
 
+  /**
+   * [antigravity-acp team 2026-12-07 -06:00] 宿主上是否已有 `agy-*` 账号 provider。
+   *
+   * 现象：团队账号插件把每个 Google 账号注册成独立 provider（`agy-<slug>`），并把它们分组
+   * 显示为「Antigravity · <email>」；本桥再加一个「Antigravity (ACP)」分组就是同一批模型的
+   * 第二个入口。证据：已安装的 `@deepseek-ai/dsh-llm` 运行时确实提供
+   * `listProviders(): LlmProviderInfo[]`（`lib/types/index.d.ts` 第 281 行、`lib/index.js` 的
+   * `listProviders()`），并会在注册表变化时发送 `llm/adapters-updated`。为什么需要：重复分组
+   * 不只是难看，选错入口就会绕过账号调度。选择：真实查询宿主注册表，而不靠配置开关或环境变量；
+   * 任何异常都当成「没有账号 provider」，保证选择器不会因为一个探测失败而变空。
+   * 验证：`tests/account-routing.test.ts` 的 picker 用例。
+   */
+  const ACCOUNT_PROVIDER_PATTERN = /^agy-[a-z0-9]+$/
+  const hasAccountProviders = (): boolean => {
+    try {
+      const registry = ctx.get('llm') as { listProviders?(): Array<{ id?: unknown }> } | undefined
+      const providers = registry?.listProviders?.()
+      if (!Array.isArray(providers)) return false
+      return providers.some((entry) => typeof entry?.id === 'string'
+        && entry.id !== AGY_PROVIDER_ID
+        && ACCOUNT_PROVIDER_PATTERN.test(entry.id))
+    } catch {
+      return false
+    }
+  }
+
   let runtimeRef: AcpRuntimeManager | undefined
   let catalogRef: CatalogStore | undefined
   let adapterRef: AntigravityAcpAdapter | undefined
@@ -155,12 +181,13 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
 
   const adapter = new AntigravityAcpAdapter({
     catalog,
-    getLink: (handlers, signal) => runtime.getLink(handlers, signal),
+    getLink: (handlers, signal, account) => runtime.getLink(handlers, signal, account),
     recycleLink: (link) => runtime.recycle(link),
     resolveAccount: () => accounts.active(),
     onTierObserved: (tierName, acc) => {
       if (acc?.id) accountTierNames.set(acc.id, tierName)
     },
+    hasAccountProviders,
     isSeededSession: (dshSessionId) => {
       const sessions = ctx.get('sessions') as { get?(id: string): { header?: { isSeeded?: boolean } } | undefined } | undefined
       return sessions?.get?.(dshSessionId)?.header?.isSeeded === true
@@ -227,6 +254,15 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     }
   })
 
+  // [antigravity-acp team 2026-12-07 -06:00] 账号 provider 增删后重新公告本桥模型清单。
+  // 现象：本桥的可见模型列表现在取决于宿主上有没有 `agy-*` provider；若不在注册表变化时重新
+  // 公告，先开着的选择器会继续显式本桥那一组，直到页面重载。证据：`@deepseek-ai/dsh-llm` 在每次
+  // 注册表提交点（含注册撤销）发送 `llm/adapters-updated`，文档建议消费者重读 `listModels()`。
+  // 验证：`tests/account-routing.test.ts` 同时覆盖「有账号 provider → 空」与「没有 → 照常」。
+  ctx.on('llm/adapters-updated', () => {
+    notifyCatalogChanged()
+  })
+
   // 宿主卸载内存活会话（含进程关闭/重启与 live → cold 切换）时仅释放内存句柄、MCP 作用域与
   // ACP 进程侧活跃会话，保留 sessions.json 持久化映射以便重新打开或重启后 session/resume。
   const sessionEvents = ctx as unknown as {
@@ -281,7 +317,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     log,
   })
 
-  // 抑制自动表单生成，由自定义客户端卡片接管设置页。
+  // [dsh-bundle-antigravity-acp 2026-12-07 -06:00] 保持 auto: false 抑制宿主自动生成 Schema 设置标签页；客户端亦不再注册 settings.section，避免在设置侧栏出现冗余的「Antigravity ACP」标签位（验证：dist/index.js 保留 configure({ auto: false }) 且 dist/client.js 零 settings.section 注册）。
   ctx.inject(['settings'], (settingsCtx) => {
     const settings = settingsCtx.get('settings') as {
       configure: (opts: { auto: boolean }, fiber: unknown) => () => void
