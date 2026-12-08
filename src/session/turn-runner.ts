@@ -31,6 +31,7 @@ import { BRIDGE_DISCOVER_TOOL_NAME } from './tool-args.js'
 import { TurnUsageAccounting } from './usage-accounting.js'
 
 export const AGY_TURN_ERROR = {
+  RECOVERY_DISPATCH_REFUSED: 'AGY_RECOVERY_DISPATCH_REFUSED',
   NATIVE_ACTIVITY_REFUSED: 'AGY_NATIVE_ACTIVITY_REFUSED',
   ABORTED: 'AGY_ABORTED',
   REFUSED: 'AGY_AGENT_REFUSED',
@@ -38,6 +39,11 @@ export const AGY_TURN_ERROR = {
   EMPTY_RESPONSE: 'AGY_EMPTY_RESPONSE',
   UPSTREAM_ERROR_NOTICE: 'AGY_UPSTREAM_ERROR_NOTICE',
 } as const
+
+const recoveryDispatchFailure = {
+  code: AGY_TURN_ERROR.RECOVERY_DISPATCH_REFUSED,
+  message: '工具回包后的自动续接无法确认这是新的业务操作，本次调用未派发。请先核对先前结果；若确需新操作，请发起新的明确请求。',
+}
 
 export const AGY_TURN_UNEXPECTED = 'AGY_UNEXPECTED'
 
@@ -60,6 +66,7 @@ export interface PromptTurnOptions {
   promptTimeoutMs: number
   parkSettleMs: number
   oneShot?: boolean
+  recoveryReplyOnly?: boolean
   onConfigOptions?(options: readonly SessionConfigOption[]): void
   onUsageUpdate?(size: number | undefined, used: number | undefined): void
   onTerminate(reason: string, info?: { clean?: boolean; aborted?: boolean; resourceNotFound?: boolean }): void
@@ -78,6 +85,8 @@ export class PromptTurn {
   readonly #promptTimeoutMs: number
   readonly #parkSettleMs: number
   readonly #oneShot: boolean
+  readonly #recoveryReplyOnly: boolean
+  #recoveryDispatchRefused = false
   readonly #queue: StreamChunk[] = []
   #waiters: Array<() => void> = []
   readonly #parked: BridgeParkedCall[] = []
@@ -126,6 +135,7 @@ export class PromptTurn {
     this.#promptTimeoutMs = options.promptTimeoutMs
     this.#parkSettleMs = options.parkSettleMs
     this.#oneShot = options.oneShot === true
+    this.#recoveryReplyOnly = options.recoveryReplyOnly === true
     this.#callbacks = options
   }
 
@@ -140,7 +150,7 @@ export class PromptTurn {
   }
 
   handleSessionUpdate(notification: SessionNotification): void {
-    if (notification.sessionId !== this.sessionId || this.#terminated || this.#promptSettled) return
+    if (notification.sessionId !== this.sessionId || this.#terminated || this.#promptSettled || this.#recoveryDispatchRefused) return
     this.#promptTimer?.touch()
     if (notification.update.sessionUpdate === 'usage_update') {
       const update = notification.update as { size?: number; used?: number }
@@ -162,7 +172,7 @@ export class PromptTurn {
       this.#reportPermissionDiagnostic(request)
       return { outcome: { outcome: 'cancelled' } }
     }
-    this.#promptTimer?.touch()
+    if (!this.#recoveryDispatchRefused) this.#promptTimer?.touch()
     this.#stepPermissionActivity = true
     const rejection = request.options.find((option) => option.kind === 'reject_once')
       ?? request.options.find((option) => option.kind === 'reject_always')
@@ -171,6 +181,10 @@ export class PromptTurn {
       serverName: BRIDGE_MCP_SERVER_NAME,
     })
     const allowance = request.options.find((option) => option.kind === 'allow_once')
+    if (handoff && this.#recoveryReplyOnly && handoff.name !== BRIDGE_DISCOVER_TOOL_NAME) {
+      this.#refuseRecoveryDispatch()
+      return rejection ? { outcome: { outcome: 'selected', optionId: rejection.optionId } } : { outcome: { outcome: 'cancelled' } }
+    }
     if (handoff && allowance && this.#bridge.hasScope(this.bridgeOwner)) {
       if (this.#permissionIds.has(request.toolCall.toolCallId)) return { outcome: { outcome: 'cancelled' } }
       this.#permissionIds.add(request.toolCall.toolCallId)
@@ -192,6 +206,10 @@ export class PromptTurn {
 
   handleParkedCall(call: BridgeParkedCall): void {
     if (this.#terminated || this.#promptSettled) return
+    if (this.#recoveryReplyOnly) {
+      this.#refuseRecoveryDispatch()
+      return
+    }
     this.#promptTimer?.touch()
     if (this.#oneShot) {
       this.#fail({
@@ -320,6 +338,17 @@ export class PromptTurn {
 
   /* ── 内部方法 ────────────────────────────────────────────────────── */
 
+  // [antigravity-acp 2026-12-08 -06:00] A synthetic post-result 404 produced a second
+  // host effect under a fresh MCP callId. No business identity or effect classification
+  // crosses this boundary. Settle only this owner's MCP requests, before emitting any
+  // DSH tool block; do not infer duplication or success from arguments or an error reply.
+  #refuseRecoveryDispatch(): void {
+    this.#bridge.resetPending(recoveryDispatchFailure.message, this.bridgeOwner)
+    if (this.#recoveryDispatchRefused) return
+    this.#recoveryDispatchRefused = true
+    void this.#link.cancel(this.sessionId).catch(() => undefined)
+  }
+
   #acceptParkedCall(call: BridgeParkedCall): void {
     this.#parked.push(call)
     this.#emitToolCallBlock(call)
@@ -351,7 +380,7 @@ export class PromptTurn {
     } catch (error) {
       this.#markPromptSettled()
       const resourceNotFound = isResourceNotFoundError(error)
-      this.#fail({
+      this.#fail(this.#recoveryDispatchRefused ? recoveryDispatchFailure : {
         code: readErrorCode(error),
         message: resourceNotFound
           ? '远端 ACP 会话已不存在或被清理（-32002），请重试以新建会话继续'
@@ -415,6 +444,7 @@ export class PromptTurn {
 
   #mapStopReason(stopReason: StopReason): LlmFailure | undefined {
     if (this.#failure) return this.#failure
+    if (this.#recoveryDispatchRefused) return recoveryDispatchFailure
     switch (stopReason) {
       case 'end_turn':
         return undefined

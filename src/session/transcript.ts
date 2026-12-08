@@ -147,6 +147,16 @@ export function latestUserRequest(messages: readonly RequestMessage[]): RequestM
   return undefined
 }
 
+// A tool-call block is enough: a missing result is not evidence that nothing happened.
+export function currentRequestHasToolActivity(messages: readonly RequestMessage[]): boolean {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!
+    if (m.role === 'tool' || (m.role === 'assistant' && m.content.some(b => b.type === 'tool-call'))) return true
+    if (m.role === 'user' && (!m.source || m.source.kind === 'user')) break
+  }
+  return false
+}
+
 export function currentRequestBlock(messages: readonly RequestMessage[]): ContentBlock | undefined {
   const latest = latestUserRequest(messages)
   if (!latest) return undefined
@@ -389,8 +399,11 @@ export async function buildDeltaPrompt(
  * 选择：以 `<dsh-transient-retry>` 显式包裹最小指令，明确禁止提及瞬态错误与重复执行已成功工具。
  * 验证：离线 ACP/MCP 回归验证工具续轮与复用首步在同一会话恢复。
  */
-export function buildTransientRetryPrompt(): ContentBlock[] {
-  return [textBlock(`${TRANSIENT_RETRY_OPEN}\n${TRANSIENT_RETRY_NOTICE_TEXT}\n${TRANSIENT_RETRY_CLOSE}`)]
+export function buildTransientRetryPrompt(afterTools = false): ContentBlock[] {
+  const notice = afterTools
+    ? '这是工具回包后的自动续接。只按现有证据答复；结果可能仍未确定。可查询工具目录，但不要派发宿主工具。如果确实需要新操作，说明下一步，不要声称已经执行。'
+    : TRANSIENT_RETRY_NOTICE_TEXT
+  return [textBlock(`${TRANSIENT_RETRY_OPEN}\n${notice}\n${TRANSIENT_RETRY_CLOSE}`)]
 }
 
 export async function buildToolResultContent(

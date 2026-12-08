@@ -55,6 +55,7 @@ import {
   buildMidTurnHostContent,
   buildToolResultContent,
   buildTransientRetryPrompt,
+  currentRequestHasToolActivity,
   hasPriorConversation,
   hasPriorProviderConversation,
   lastAssistantFromOtherProvider,
@@ -707,10 +708,11 @@ export class AntigravityAcpAdapter extends LlmAdapter {
                 account,
                 initialFailureChunk: chunk,
                 failureLabel: '回合',
+                afterTools: currentRequestHasToolActivity(options.messages),
               })
               return
             }
-            if (canRetry && !reused && freshAttempt < retryDelays.length) {
+            if (canRetry && !reused && freshAttempt < retryDelays.length && !currentRequestHasToolActivity(options.messages)) {
               // 全新会话（含 one-shot）：尚无缓存，直接关闭未生效会话并重建干净 session/new 重发原始 prompt。
               retryWithFreshSession = true
               deferredFinish = chunk
@@ -796,6 +798,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     options: GenerateOptions
     settings: ReturnType<AntigravityAdapterOptions['readSettings']>
     account: AdapterAccountRef
+    recoveryReplyOnly?: boolean
   }): ActiveConversation {
     const { lockKey, chatKey, bridgeOwner, link, sessionId, live, options, settings, account } = input
     const continuation = new ContinuationState(options)
@@ -806,6 +809,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       promptTimeoutMs: purposeTimeoutMs(options.purpose, settings.promptTimeoutMs ?? 1_800_000),
       parkSettleMs: settings.bridgeParkSettleMs ?? 50,
       oneShot: options.purpose !== undefined,
+      recoveryReplyOnly: input.recoveryReplyOnly === true,
       // 回合中收到的 `config_option_update` 反映的是当前会话所选档位（可能被用户覆写或由后台任务触发），
       // 仅用于同步该会话内存快照与模型选项表，绝不覆盖其它对话共享的全局默认思考档位。
       onConfigOptions: (opts) => {
@@ -940,7 +944,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
    * 现象：复用会话的首步增量或工具续轮步遭遇 daily-cloudcode-pa.googleapis.com 瞬态 HTTP 404 / 5xx 时，
    * agy 可以在收到输入后以 end_turn 结束 prompt 并保留会话。观察与验证边界见 docs/claims.md。
    * 选择：仅在尚未向 DSH 产出任何可见块（!turn.hasEmittedChunks）且错误属于瞬态白名单时，按有限退避在原
-   * sessionId 发起新 PromptTurn 并发送 buildTransientRetryPrompt()；若重试产出工具调用则自然停泊等待后续续轮。
+   * sessionId 发起新 PromptTurn 并发送 buildTransientRetryPrompt()；若本轮已有工具活动，续接仅可答复或本地发现，不再授权宿主工具派发。
    * 验证：离线 ACP/MCP 回归覆盖工具续轮、复用首步与重试耗尽；未强制触发线上 404。
    */
   async *#runTransientRetryOnSession(input: {
@@ -955,6 +959,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     account: AdapterAccountRef
     initialFailureChunk: Extract<StreamChunk, { type: 'finish' }>
     failureLabel: string
+    afterTools: boolean
   }): AsyncGenerator<StreamChunk> {
     const delays = this.#transientRetryDelays()
     let lastFinishChunk = input.initialFailureChunk
@@ -996,12 +1001,13 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         options: input.options,
         settings: input.settings,
         account: input.account,
+        recoveryReplyOnly: input.afterTools,
       })
       const { turn: retryTurn, continuation: retryContinuation } = retryActive
       let retryAgain = false
 
       try {
-        retryTurn.startPrompt(buildTransientRetryPrompt(), input.options.signal)
+        retryTurn.startPrompt(buildTransientRetryPrompt(input.afterTools), input.options.signal)
         const retryEmitted: ContentBlock[] = []
         for await (const chunk of drainTurn(retryTurn)) {
           if (chunk.type === 'block-end') {
@@ -1142,6 +1148,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
               account: round.account,
               initialFailureChunk: chunk,
               failureLabel: '工具续轮',
+              afterTools: true,
             })
             return
           }
