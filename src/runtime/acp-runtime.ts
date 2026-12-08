@@ -13,6 +13,7 @@
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { hasVerifiedIsolatedSignIn, isolationArgsForAccount } from '../accounts/isolation.js'
+import type { OtelBridgeConfig } from '../bridge/otel-receiver.js'
 import {
   AgentLink,
   agentStreamFromSubprocess,
@@ -53,6 +54,8 @@ export interface AcpRuntimeManagerOptions {
   resolveAccount: () => ResolvedAccount
   /** 判断指定链路是否仍有在途对话；切账号时用于保护旧链路优雅排空。 */
   isLinkBusy?: (link: AgentLink) => boolean
+  /** 启动受管 ACP 进程前准备本地 loopback OTel `/v1/traces` 接收端点（失败时降级省略，不阻塞启动）。 */
+  resolveOtelConfig?: () => Promise<OtelBridgeConfig | undefined>
   log?: AcpRuntimeLog
   /** 仅测试覆写：检查 Windows Low 完整性。 */
   checkLowIntegrity?: (executable: string) => Promise<boolean>
@@ -244,6 +247,29 @@ export class AcpRuntimeManager {
     await this.drainRetired()
   }
 
+  /**
+   * 优雅退位指定链路（如检测到常驻 ACP 进程模型目录残缺时）：
+   * - 仅当 `link` 仍是当前 `#links` 中的活跃链路时将其移出活动表并转入 `#retired`，
+   *   不中断同一进程上其它在途并发对话，也不触碰其它账号的独立链路；
+   * - 对同一污染链路的并发调用天然幂等，后续 `getLink()` 共享单飞冷启新进程；
+   * - 空闲时立即经 `drainRetired()` 回收，繁忙时待其它回合结束由 `onLinkIdle` 回收。
+   */
+  async retireLink(link: AgentLink): Promise<boolean> {
+    let matchedKey: string | undefined
+    let matched: ManagedRuntime | undefined
+    for (const [key, held] of this.#links) {
+      if (held.link !== link) continue
+      matchedKey = key
+      matched = held
+      break
+    }
+    if (!matched || matchedKey === undefined) return false
+    this.#links.delete(matchedKey)
+    this.#retire(matched)
+    await this.drainRetired()
+    return true
+  }
+
   /** 排空已退位且不再繁忙的旧链路（在回合结束或切账号时触发）。 */
   async drainRetired(): Promise<void> {
     const targets: ManagedRuntime[] = []
@@ -383,6 +409,8 @@ export class AcpRuntimeManager {
       }
 
       launchSignal.throwIfAborted()
+      const otel = await this.#options.resolveOtelConfig?.().catch(() => undefined)
+      launchSignal.throwIfAborted()
       directory = await createRuntimeDirectory()
       let bridgeAgent: string | undefined
       if (!hasAgentFlag(config.extraArgs)) {
@@ -401,6 +429,7 @@ export class AcpRuntimeManager {
         extraArgs,
         tmpDir: directory.tmpDir,
         proxy,
+        ...(otel ? { otel } : {}),
         ...(account.dir ? { homeDir: account.dir, forceFileTokenStorage: true } : {}),
         signal: launchSignal,
       })

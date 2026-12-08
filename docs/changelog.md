@@ -4,6 +4,30 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.13 · 2026-12-08（适配 `agy 1.5.26` 默认 MCP 懒加载与修复 #15 模型目录收缩自愈及映射保护）
+
+- **适配：`agy 1.5.26` 默认 MCP 懒加载与 `mcpCapabilities.http` 协议门禁统一**（[src/session/adapter.ts](../src/session/adapter.ts)、[src/protocol/agent-link.ts](../src/protocol/agent-link.ts)、[docs/claims.md](../docs/claims.md)）：
+  - 新增 `buildSessionMeta()`，在 `session/new` / `session/resume` / `session/fork` 挂载 DSH 私有 MCP 桥工具时统一注入 `_meta.antigravity.eagerMcpServers: ['dsh-tools']`，与 `tools/list` 上的 `_meta['antigravity/alwaysLoad']: true` 构成双保险，避免 `agy 1.5.26+` 退回内置 `call_mcp_tool` 懒加载触发权限拒收（同时实测向后兼容 `agy 1.5.25`）；
+  - 抽取 `AgentLink.#assertMcpCapabilities()` 统一覆盖 `newSession` / `resumeSession` / `forkSession` 的 HTTP/SSE MCP 能力校验，并登记 [docs/claims.md](../docs/claims.md) #13 与 #50 实测台账。
+- **修复：上游常驻 ACP 进程模型目录瞬时收缩打穿选型重试并永久破坏 `sessions.json` 与 `catalog.json`（#15）**（[src/runtime/acp-runtime.ts](../src/runtime/acp-runtime.ts)、[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/catalog-store.ts](../src/session/catalog-store.ts)、[src/index.ts](../src/index.ts)）：
+  - `AcpRuntimeManager` 新增幂等优雅退位 `retireLink(link)`：退位污染进程至 `#retired` 队列，不中断同一进程上其它并发在途对话，后续 `getLink()` 单飞冷启新进程；
+  - `#openNewSession` / `#resumeSession` / `#forkSession` 拿到 `configOptions` 后、写入 `CatalogStore` 前前置检测目标模型缺失（及 `set_config_option` / `reuse` / `onTerminate` 命中 `Unknown model ID`），跳过脏目录入库并自动退位旧进程重试 1 次（活会话 `reuse` 通过 `snapshotEntry` + `session/resume` 免重放无缝接续）；配套 60s `(account, model)` 防风暴冷却与同链并发兄弟共享重试，选型成功后立即清冷却；
+  - 收窄 `#resumeSession` 删盘条件：**仅远端明确返回 `-32002`（会话不存在）时**删除 `sessions.json` 映射，`Unknown model ID`、超时、断链等一律保留持久化映射；
+  - `CatalogStore` 对被动 ACP 目录观测加防收缩保护（拒绝残缺观测覆盖整表写盘 `catalog.json` 并输出 `warn`），启动加载时自动识别旧版已受损 `catalog.json` 并促使 `listAllModels` 拉一次 `agy models` 补齐；用户显式强制刷新（`force: true`）拿到非空官方 CLI 清单时权威收敛已退役模型。
+- **验证**：[tests/agent-link.test.ts](../tests/agent-link.test.ts) 与 [tests/session-core.test.ts](../tests/session-core.test.ts) 补齐 `eagerMcpServers` / `mcpCapabilities.http` 与 #15 全套回归单测；`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 152/152）、`tests/real-session-core.test.ts`（7/7）、`tests/integration-real-agent.test.ts`（8/8）及 `tests/real-usage-accounting.test.ts`（2/2）均在本机 `agy 1.5.26` 全绿通过。
+
+## 1.3.12 · 2026-12-08（OTel `/v1/traces` 异步用量校准、跨 Turn/跨进程前缀缓存基线与冷启动续轮容错）
+
+- **新增：本地 Loopback OTel `/v1/traces` 接收器与环境变量注入**（[src/bridge/otel-receiver.ts](../src/bridge/otel-receiver.ts)、[src/bridge/mcp-bridge.ts](../src/bridge/mcp-bridge.ts)、[src/runtime/process-env.ts](../src/runtime/process-env.ts)、[src/protocol/agent-link.ts](../src/protocol/agent-link.ts)、[src/runtime/acp-runtime.ts](../src/runtime/acp-runtime.ts)、[src/index.ts](../src/index.ts)）：
+  - 在既有 `McpToolBridge` loopback HTTP 服务上挂载带随机 `x-agy-otel-token` 恒时鉴权与 2 MiB 请求体上限的 `POST /v1/traces` 路由（兼容明文 JSON 与 `gzip` 压缩，畸形帧静默忽略不干扰主对话与 `/mcp`）；
+  - 启动受管 `agy acp` 进程前自动确保桥已监听并注入 `ANTIGRAVITY_OTEL_*` 环境变量（关闭 OTel logs 导出、仅启用本机 `http/json` traces），实时接收每次模型调用的 `antigravity.gen_ai.usage` 六桶明细（含 `cache_creation`、`thinking_output_tokens` 与 `execution_id` / `generator.index`）。
+- **优化：套叠守恒异步校准与跨 Turn / 跨进程前缀缓存基线**（[src/session/usage-accounting.ts](../src/session/usage-accounting.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/session-store.ts](../src/session/session-store.ts)、[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)）：
+  - 彻底消除多步工具回合中间步 `cacheReadTokens` 长期报 `0%` 的失真：未等 OTel 到达时不阻塞工具结算，采用跨 Turn 连续前缀增量法即时估算分桶，并在异步 OTel 真值到达后通过套叠守恒公式实时纠偏累计误差（缓存过期或 Claude `cache_creation` 场景一步自愈，同时严格锚定上下文水位与末步 `PromptResponse.usage` 总账）；
+  - 新增 `SessionUsageMemory` 按 `sessionId` 记忆上下文前缀水位与历史 `executionId`（隔离上一回合晚到 span 串台），并在 `sessions.json` 持久化 `lastContextTokens`（跨进程 `session/resume` / `session/fork` 在 10 分钟热缓存窗内自动延续热基线；切换模型或思考档位时自动归零按冷启动估算）。
+- **修复：冷启动空 `catalog.json` 步间 `reasoningEffort` 漂移触发 `AGY_SESSION_UNRECOVERABLE`**（[src/session/session-reuse.ts](../src/session/session-reuse.ts)）：
+  - `ContinuationState` 改用去掉思考档位的 `routeBaseFingerprint`（`provider / model / system`）校验工具续轮，避免首次冷启动期间目录刷新导致 `reasoningEffort` 从默认 `medium` 漂移为 `high` 时误杀在途 ACP 工具回合；新档位在下一轮复用时由 `session/set_config_option` 原位同步，中途切模型或改系统提示仍严格拒绝。
+- **验证**：新增 [tests/usage-accounting-otel.test.ts](../tests/usage-accounting-otel.test.ts)（10 项专项单测）；`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 148/148）、`tests/real-usage-accounting.test.ts`（2/2）、`tests/real-session-core.test.ts`（7/7）、真机 OTLP `/v1/traces` 鉴权探针及真实 DSH Headless + 外部 MCP Server 端到端验证全部通过。
+
 ## 1.3.11 · 2026-12-08（全面单飞与并发竞态加固：消除 `agy` 进程风暴、链路引用泄漏与客户端失效脏写回）
 
 - **修复：`CatalogStore.refreshCliModels()` 单飞与 `clearCliModels()` 世代守卫（#14）**（[src/session/catalog-store.ts](../src/session/catalog-store.ts)）：

@@ -169,6 +169,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       return fetchAgyModels(cliRun, cliPath, account.dir)
     },
     onCatalogChanged: notifyCatalogChanged,
+    log,
   })
   catalogRef = catalog
 
@@ -177,6 +178,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     readConfig: () => config,
     resolveAccount: () => accounts.active(),
     isLinkBusy: (link) => adapterRef?.isLinkBusy(link) ?? false,
+    resolveOtelConfig: () => adapterRef?.ensureOtelConfig() ?? Promise.resolve(undefined),
     log,
   })
   runtimeRef = runtime
@@ -192,6 +194,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     catalog,
     getLink: (handlers, signal, account) => runtime.getLink(handlers, signal, account),
     recycleLink: (link) => runtime.recycle(link),
+    retireLink: (link) => runtime.retireLink(link),
     resolveAccount: () => accounts.active(),
     onTierObserved: (tierName, acc) => {
       if (acc?.id) accountTierNames.set(acc.id, tierName)

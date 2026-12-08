@@ -12,12 +12,22 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { gunzipSync } from 'node:zlib'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js'
 import type { McpServer as AcpMcpServer } from '@agentclientprotocol/sdk'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
+import {
+  matchesOtelToken,
+  OTEL_AUTH_HEADER,
+  OTEL_MAX_BODY_BYTES,
+  OTEL_TRACES_PATH,
+  parseOtlpTracesPayload,
+} from './otel-receiver.js'
+import type { OtelBridgeConfig, OtelUsageSample } from './otel-receiver.js'
+export type { OtelBridgeConfig, OtelUsageSample }
 import {
   BRIDGE_CALL_TOOL_NAME,
   BRIDGE_DISCOVER_TOOL_NAME,
@@ -125,11 +135,14 @@ export class McpToolBridge {
   readonly #onError: ((context: string, error: unknown) => void) | undefined
   readonly #scopes = new Map<string, BridgeScope>()
   readonly #callOwners = new Map<string, string>()
+  readonly #otelToken = randomBytes(32).toString('hex')
+  readonly #otelListeners = new Set<(sample: OtelUsageSample) => void>()
   #http: Server | undefined
   #starting: Promise<void> | undefined
   #bound = false
   #closed = false
   #address: string | undefined
+  #otelEndpoint: string | undefined
   #callSeq = 0
   /** 本实例专属的调用号前缀：实例重建即换新，调用号因此不会跨实例相撞。 */
   readonly #callIdNamespace = newCallIdNamespace()
@@ -143,6 +156,15 @@ export class McpToolBridge {
 
   get url(): string | undefined { return this.#address }
   get listening(): boolean { return this.#bound }
+  get otelConfig(): OtelBridgeConfig | undefined {
+    return this.#otelEndpoint ? { endpoint: this.#otelEndpoint, token: this.#otelToken } : undefined
+  }
+
+  /** 订阅通过 `/v1/traces` 接收到的 `antigravity.gen_ai.usage` 实时用量样本；返回退订函数。 */
+  onOtelUsage(listener: (sample: OtelUsageSample) => void): () => void {
+    this.#otelListeners.add(listener)
+    return () => { this.#otelListeners.delete(listener) }
+  }
 
   tokenFor(owner = DEFAULT_SCOPE_OWNER): string {
     return this.#getOrCreateScope(owner).token
@@ -303,7 +325,9 @@ export class McpToolBridge {
       }
       this.#http = http
       const address = http.address() as AddressInfo | null
-      this.#address = `http://127.0.0.1:${address?.port ?? this.#requestedPort}/mcp`
+      const port = address?.port ?? this.#requestedPort
+      this.#otelEndpoint = `http://127.0.0.1:${port}`
+      this.#address = `${this.#otelEndpoint}/mcp`
       this.#bound = true
     })()
     this.#starting = run
@@ -337,6 +361,8 @@ export class McpToolBridge {
       scope.tools = []
     }
     await Promise.all(channels.map((channel) => this.#closeChannelQuietly(channel)))
+    this.#otelListeners.clear()
+    this.#otelEndpoint = undefined
     this.#address = undefined
     this.#bound = false
   }
@@ -411,6 +437,11 @@ export class McpToolBridge {
   }
 
   async #handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const pathname = (req.url ?? '').split('?')[0] ?? ''
+    if (pathname === OTEL_TRACES_PATH) {
+      await this.#handleOtelTraces(req, res)
+      return
+    }
     const scope = this.#resolveScopeByAuth(req.headers[BRIDGE_AUTH_HEADER])
     if (!scope) {
       res.statusCode = 401
@@ -448,6 +479,64 @@ export class McpToolBridge {
         await channel.transport.close().catch(() => undefined)
       }
     }
+  }
+
+  async #handleOtelTraces(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (req.method !== 'POST') {
+      res.statusCode = 405
+      res.end()
+      return
+    }
+    if (!matchesOtelToken(req.headers[OTEL_AUTH_HEADER], this.#otelToken)) {
+      res.statusCode = 401
+      res.setHeader('content-type', 'application/json')
+      res.end(JSON.stringify({ error: AGY_BRIDGE_ERROR.UNAUTHORIZED }))
+      return
+    }
+
+    const chunks: Buffer[] = []
+    let totalBytes = 0
+    let tooLarge = false
+    for await (const rawChunk of req) {
+      const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk)
+      totalBytes += buf.length
+      if (totalBytes > OTEL_MAX_BODY_BYTES) {
+        tooLarge = true
+        break
+      }
+      chunks.push(buf)
+    }
+    if (tooLarge) {
+      res.statusCode = 413
+      res.end()
+      return
+    }
+
+    if (chunks.length > 0 && this.#otelListeners.size > 0) {
+      try {
+        let body: Buffer = Buffer.concat(chunks)
+        const encoding = typeof req.headers['content-encoding'] === 'string'
+          ? req.headers['content-encoding'].trim().toLowerCase()
+          : ''
+        if (encoding === 'gzip') body = gunzipSync(body)
+        const parsed = JSON.parse(body.toString('utf8')) as unknown
+        for (const sample of parseOtlpTracesPayload(parsed)) {
+          for (const listener of this.#otelListeners) {
+            try {
+              listener(sample)
+            } catch (error) {
+              this.#onError?.('OTel 用量回调执行异常', error)
+            }
+          }
+        }
+      } catch {
+        // 畸形或非 JSON 追踪帧静默忽略，绝不因观测链路影响主对话与 MCP 桥。
+      }
+    }
+
+    res.statusCode = 200
+    res.setHeader('content-type', 'application/json')
+    res.end('{}')
   }
 
   async #createHttpChannel(scope: BridgeScope): Promise<HttpChannel> {

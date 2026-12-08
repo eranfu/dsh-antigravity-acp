@@ -26,13 +26,13 @@ import type {
 import type { AnyRequest, McpServer as AcpMcpServer, RequestPermissionRequest, SessionConfigOption, SessionNotification } from '@agentclientprotocol/sdk'
 import { AGY_LINK_ERROR, AgentLinkError, isResourceNotFoundError } from '../protocol/agent-link.js'
 import type { AgentLink, AgentLinkHandlers } from '../protocol/agent-link.js'
-import { McpToolBridge } from '../bridge/mcp-bridge.js'
-import type { BridgeToolResult } from '../bridge/mcp-bridge.js'
+import { BRIDGE_MCP_SERVER_NAME, McpToolBridge } from '../bridge/mcp-bridge.js'
+import type { BridgeToolResult, OtelBridgeConfig, OtelUsageSample } from '../bridge/mcp-bridge.js'
 import { PROVIDER_ID } from '../shared/rpc-contract.js'
 import { throwIfAborted, withAbort } from '../runtime/abort.js'
 import type { CatalogStore } from './catalog-store.js'
 import type { ResolvedAccount } from '../accounts/types.js'
-import { AGY_ROUTING_ERROR, applySessionSelection, enforceDefaultAgentMode, selectionNeedsUpdate } from './model-router.js'
+import { AGY_ROUTING_ERROR, applySessionSelection, enforceDefaultAgentMode, findModelSelector, selectionNeedsUpdate } from './model-router.js'
 import { assertRequestedAccountReady, readRequestedAccount, readRequestedRoute, resolveRequestedAccount } from './request-account.js'
 import { evaluateRecordContinuity, SessionCoordinator } from './session-coordinator.js'
 import type { EvaluatedRecord, LiveSession, TurnDeliveryOutcome } from './session-coordinator.js'
@@ -65,6 +65,7 @@ import {
 import type { ImageContentOptions, ImageReader } from './transcript.js'
 import { AGY_TURN_ERROR, AGY_TURN_UNEXPECTED, isModelNotFoundErrorText, PromptTurn } from './turn-runner.js'
 import type { PromptContent } from './turn-runner.js'
+import { SessionUsageMemory } from './usage-accounting.js'
 
 export const AGY_PROVIDER_ID = PROVIDER_ID
 
@@ -92,6 +93,10 @@ export interface AntigravityAdapterOptions {
   /** 取指定账号（省略=当前活动账号）的共享链路。 */
   getLink: (handlers: AgentLinkHandlers, signal?: AbortSignal, account?: ResolvedAccount) => Promise<AgentLink>
   recycleLink: (link: AgentLink) => Promise<void>
+  /** 优雅退位指定污染链路（不中断同进程其它在途并发对话），下一次 `getLink` 冷启新进程。 */
+  retireLink?: (link: AgentLink) => Promise<boolean | void>
+  /** 同一 `(account, model)` 触发进程退位自愈的最小冷却间隔（毫秒，默认 60s，防真下线模型死循环重启）。 */
+  modelRecoveryCooldownMs?: number
   resolveAccount?: () => AdapterAccountRef
   /**
    * [antigravity-acp team 2026-12-07 -06:00] 宿主是否已注册 `agy-*` 账号 provider。
@@ -189,6 +194,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   readonly #streamsByLink = new Map<AgentLink, number>()
   /** 已交由本 adapter 观测的共享链路集合（空闲回收按集合处理，避免多账号链路泄漏）。 */
   readonly #links = new Set<AgentLink>()
+  /** 按 ACP sessionId 维护跨 Turn 上下文前缀水位与历史 OTel executionId（防晚到 span 串台）。 */
+  readonly #usageMemory = new SessionUsageMemory()
+  /** 按 `(account, model)` 记录最近一次触发进程退位自愈的污染链路与时间，防风暴且允许同污染链并发请求共享重试。 */
+  readonly #recoveredBadLinkByKey = new Map<string, { readonly link: AgentLink; readonly at: number }>()
+  /** 已被触发退位的污染链路集合，确保同链路并发兄弟请求可直接切到新进程重试而不误触冷却。 */
+  readonly #retiredModelLinks = new WeakSet<AgentLink>()
   #discoverInflight: InflightDiscovery | undefined
   #idleTimer: ReturnType<typeof setTimeout> | undefined
   #activeStreams = 0
@@ -206,6 +217,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         this.#options.log?.warn(`antigravity-acp: MCP 桥 ${context}`, error)
       },
     })
+    this.#bridge.onOtelUsage((sample) => this.#handleOtelUsage(sample))
     this.#coordinator = new SessionCoordinator(this.#cwd, options.sessionStore)
     this.#handlers = {
       onSessionUpdate: (notification) => this.#dispatchUpdate(notification),
@@ -215,6 +227,13 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   }
 
   get busy(): boolean { return this.#activeStreams > 0 || this.#turnsBySession.size > 0 || this.#pendingCancels.size > 0 }
+
+  /** 确保本地 loopback 桥已监听并返回 OTel `/v1/traces` 接收配置（供启动 `agy acp` 注入环境变量）。 */
+  async ensureOtelConfig(): Promise<OtelBridgeConfig | undefined> {
+    if (this.#disposed) return undefined
+    if (!this.#bridge.listening) await this.#bridge.start()
+    return this.#bridge.otelConfig
+  }
 
   /** 指定 `AgentLink` 上是否仍有活跃流、挂起工具续轮或未确认取消。 */
   isLinkBusy(link: AgentLink): boolean {
@@ -744,6 +763,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     this.#turnsByKey.clear()
     this.#streamsByLink.clear()
     this.#links.clear()
+    this.#usageMemory.clear()
     this.#coordinator.clearMemory()
     await this.#bridge.close()
   }
@@ -830,6 +850,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
 
     let live: LiveSession | undefined
     let reused = false
+    let configChanged = false
     let deltaStartIndex: number | undefined
 
     if (chatKey !== undefined) {
@@ -874,10 +895,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
               },
             })
             if (updated) {
+              configChanged = true
               liveRef.configOptions = updated
               // 单次会话的模型/档位切换只同步该模型的选项表，不改写全局默认档位。
               this.#catalog.observeConfigOptions(updated, { authoritative: false, modelId: options.model })
             }
+            this.#clearModelRecoveryCooldown(options.model, account)
             this.#coordinator.updateLiveRoute(liveRef, options, updated ?? liveRef.configOptions)
             this.#options.log?.info(
               `antigravity-acp: ${forceConfigSync ? '强制校准' : '原位切换'}会话配置 session=${liveRef.sessionId} model=${options.model}`
@@ -893,6 +916,29 @@ export class AntigravityAcpAdapter extends LlmAdapter {
               live = undefined
               reused = false
               deltaStartIndex = undefined
+            } else if (isModelNotFoundErrorText(error instanceof Error ? error.message : String(error))) {
+              this.#coordinator.markLinkConfigDirty(liveRef.link)
+              const entry = this.#coordinator.snapshotEntry(liveRef)
+              if (
+                entry
+                && settings.resumeSessions !== false
+                && await this.#tryRetireLinkForMissingModel(liveRef.link, options.model, account)
+              ) {
+                this.#options.log?.warn(
+                  `antigravity-acp: 复用会话切换模型 ${options.model} 命中 Unknown model ID，已优雅退位旧进程并在新进程通过 session/resume 接续`,
+                )
+                this.#coordinator.persist(liveRef)
+                this.#coordinator.drop(chatKey, false)
+                this.#bridge.invalidateScope(bridgeOwner, '上游模型缺失，退位旧链路并恢复会话')
+                live = await this.#resumeSession(
+                  chatKey, bridgeOwner, entry, options, settings, account, true, round.explicit, 1, liveRef.link,
+                )
+                reused = live !== undefined
+                if (!reused) deltaStartIndex = undefined
+                configChanged = true
+              } else {
+                throw error
+              }
             } else {
               throw error
             }
@@ -906,6 +952,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           chatKey, bridgeOwner, decision.entry, options, settings, account, decision.needsConfigUpdate, round.explicit,
         )
         reused = live !== undefined
+        configChanged = decision.needsConfigUpdate
         if (reused) deltaStartIndex = decision.deltaStartIndex
         else if (priorHistory) {
           this.#options.log?.info('antigravity-acp: 当前 ACP 服务端不支持 session/fork 迁移旧会话，将新建 bridge agent 会话并重放当前历史')
@@ -915,6 +962,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           chatKey, bridgeOwner, decision.parentEntry, options, settings, account, decision.needsConfigUpdate, round.explicit,
         )
         reused = live !== undefined
+        configChanged = decision.needsConfigUpdate
         if (reused) deltaStartIndex = decision.deltaStartIndex
         else if (priorHistory) {
           this.#options.log?.info('antigravity-acp: session/fork 不可用或未命中，将新建会话并重放当前历史')
@@ -997,6 +1045,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         options,
         settings,
         account,
+        reusePrefixBaseline: freshAttempt === 0 && reused && !configChanged,
       })
       const { turn, continuation } = active
       let retryWithFreshSession = false
@@ -1108,6 +1157,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           configOptions: prepared.configOptions,
           accountId: account?.id,
           accountRevision: account?.revision,
+          agent: currentLink.bridgeAgent,
         })
       } else {
         currentLive = undefined
@@ -1129,6 +1179,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     settings: ReturnType<AntigravityAdapterOptions['readSettings']>
     account: AdapterAccountRef
     recoveryReplyOnly?: boolean
+    reusePrefixBaseline?: boolean
   }): ActiveConversation {
     const { lockKey, chatKey, bridgeOwner, link, sessionId, live, options, settings, account } = input
     const continuation = new ContinuationState(options)
@@ -1140,6 +1191,18 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       parkSettleMs: settings.bridgeParkSettleMs ?? 50,
       oneShot: options.purpose !== undefined,
       recoveryReplyOnly: input.recoveryReplyOnly === true,
+      usage: {
+        // 复用/恢复且未切换模型或思考档位时延续前缀缓存基线；切换模型/档位会令上游前缀缓存失效，当轮按冷启动估算。
+        initialContextTokens: input.reusePrefixBaseline === true
+          ? (this.#usageMemory.getContextTokens(sessionId) || live?.lastContextTokens || 0)
+          : 0,
+        isPriorExecution: (executionId) => this.#usageMemory.hasSeenExecution(sessionId, executionId),
+        onContextObserved: (tokens) => {
+          this.#usageMemory.recordContextTokens(sessionId, tokens)
+          if (live) live.lastContextTokens = tokens
+        },
+        onExecutionBound: (executionId) => this.#usageMemory.markExecutionSeen(sessionId, executionId),
+      },
       // 回合中收到的 `config_option_update` 反映的是当前会话所选档位（可能被用户覆写或由后台任务触发），
       // 仅用于同步该会话内存快照与模型选项表，绝不覆盖其它对话共享的全局默认思考档位。
       onConfigOptions: (opts) => {
@@ -1165,6 +1228,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           if (marked > 0) {
             this.#options.log?.warn(`antigravity-acp: 检测到上游模型缺失错误，已标记同链路 ${marked} 个会话下次复用前强制校准模型`)
           }
+          void this.#tryRetireLinkForMissingModel(link, options.model, account).catch(() => undefined)
         }
         const active = this.#turnsBySession.get(sessionId)
         const cancelled = info?.aborted === true && turn.promptStarted
@@ -1332,6 +1396,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         settings: input.settings,
         account: input.account,
         recoveryReplyOnly: input.afterTools,
+        reusePrefixBaseline: true,
       })
       const { turn: retryTurn, continuation: retryContinuation } = retryActive
       let retryAgain = false
@@ -1605,8 +1670,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     }
     options: GenerateOptions
     authoritative: boolean
+    account?: AdapterAccountRef
   }): Promise<readonly SessionConfigOption[] | undefined> {
-    const { link, sessionId, response, options, authoritative } = input
+    const { link, sessionId, response, options, authoritative, account } = input
     this.#catalog.observeConfigOptions(response.configOptions, { authoritative })
     this.#catalog.observeAvailableModels(response)
     const drifted = this.#coordinator.markLinkConfigDirtyIfModelMissing(link, response.configOptions)
@@ -1622,6 +1688,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       signal: options.signal,
       log: this.#options.log,
     })
+    this.#clearModelRecoveryCooldown(options.model, account ?? this.#options.resolveAccount?.())
     if (updated) this.#catalog.observeConfigOptions(updated, { authoritative: false, modelId: options.model })
     await enforceDefaultAgentMode({
       link,
@@ -1638,6 +1705,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     options: GenerateOptions,
     _settings: ReturnType<AntigravityAdapterOptions['readSettings']>,
     round: RoundAccount,
+    attempt = 0,
+    avoidLink?: AgentLink,
   ): Promise<{
     link: AgentLink
     sessionId: string
@@ -1649,11 +1718,14 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     throwIfAborted(options.signal)
 
     const tools = options.tools ?? []
+    const needsBridge = options.purpose === undefined || tools.length > 0
     let bridgeBegun = false
     let sessionId: string | undefined
     try {
-      const mcpServers = await this.#prepareBridgeRegistration(tools, bridgeOwner, options.signal)
-      bridgeBegun = true
+      const mcpServers = needsBridge
+        ? await this.#prepareBridgeRegistration(tools, bridgeOwner, options.signal)
+        : []
+      bridgeBegun = needsBridge
 
       // 仅显式 one-shot `options.system` 走 `_meta.antigravity.systemPrompt.append`。
       // 严禁将 DSH 主循环的前导 `role === 'system'` 提升进 `systemPrompt.append`（见 claims.md #39）。
@@ -1661,14 +1733,32 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       const session = await link.newSession({
         cwd: this.#cwd,
         mcpServers,
-        _meta: {
-          disableBuiltInTools: true,
-          ...(systemViaMeta ? { antigravity: { systemPrompt: { append: options.system } } } : {}),
-        },
+        _meta: buildSessionMeta({
+          hasBridgeTools: mcpServers.length > 0,
+          ...(systemViaMeta && options.system ? { systemAppend: options.system } : {}),
+        }),
       }, { signal: options.signal })
       sessionId = session.sessionId
       this.#observeSessionTier(session._meta, round.account)
       throwIfAborted(options.signal)
+
+      // 前置拦截（Issue #15）：若新开会话返回的模型选项表已缺少目标模型，在写入 CatalogStore 之前
+      // 优雅退位疑似目录残缺的常驻 ACP 进程并冷启新进程重试 1 次，避免污染 `catalog.json` 与必败的 set_config_option。
+      if (
+        attempt === 0
+        && link !== avoidLink
+        && isModelMissingFromConfigOptions(session.configOptions, options.model)
+      ) {
+        this.#coordinator.markLinkConfigDirtyIfModelMissing(link, session.configOptions)
+        if (await this.#tryRetireLinkForMissingModel(link, options.model, round.account)) {
+          this.#options.log?.warn(
+            `antigravity-acp: session/new 返回的模型列表缺失 ${options.model}（疑似常驻 ACP 进程目录残缺），已优雅退位旧进程并冷启新进程重试`,
+          )
+          if (bridgeBegun) this.#bridge.invalidateScope(bridgeOwner, '模型目录残缺，退位旧链路重试')
+          void this.#closeSessionQuietly(link, sessionId)
+          return await this.#openNewSession(bridgeOwner, options, _settings, round, 1, link)
+        }
+      }
 
       const configOptions = await this.#syncOpenedSession({
         link,
@@ -1676,14 +1766,28 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         response: session,
         options,
         authoritative: options.purpose === undefined,
+        account: round.account,
       })
       return { link, sessionId, systemViaMeta, configOptions }
     } catch (error) {
-      if (isModelNotFoundErrorText(error instanceof Error ? error.message : String(error))) {
+      const missingModel = isModelNotFoundErrorText(error instanceof Error ? error.message : String(error))
+      if (missingModel) {
         this.#coordinator.markLinkConfigDirty(link)
       }
       if (bridgeBegun) this.#bridge.invalidateScope(bridgeOwner, '会话初始化失败')
       void this.#closeSessionQuietly(link, sessionId)
+      if (
+        missingModel
+        && attempt === 0
+        && link !== avoidLink
+        && !options.signal?.aborted
+        && await this.#tryRetireLinkForMissingModel(link, options.model, round.account)
+      ) {
+        this.#options.log?.warn(
+          `antigravity-acp: session/new 选型命中 Unknown model ID（${options.model}），已优雅退位旧进程并冷启新进程重试`,
+        )
+        return await this.#openNewSession(bridgeOwner, options, _settings, round, 1, link)
+      }
       throw error
     }
   }
@@ -1697,6 +1801,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     account: AdapterAccountRef | undefined,
     needsConfigUpdate = false,
     explicit?: ResolvedAccount,
+    attempt = 0,
+    avoidLink?: AgentLink,
   ): Promise<LiveSession | undefined> {
     const link = await this.#options.getLink(this.#handlers, options.signal, explicit)
     this.#observeLink(link)
@@ -1735,10 +1841,26 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           sessionId: entry.sessionId,
           cwd: this.#cwd,
           mcpServers,
-          _meta: { disableBuiltInTools: true },
+          _meta: buildSessionMeta({ hasBridgeTools: mcpServers.length > 0 }),
         }, { signal: options.signal, timeoutMs })
         forkedSessionId = response.sessionId
         throwIfAborted(options.signal)
+
+        if (
+          attempt === 0
+          && link !== avoidLink
+          && isModelMissingFromConfigOptions(response.configOptions, options.model)
+        ) {
+          this.#coordinator.markLinkConfigDirtyIfModelMissing(link, response.configOptions)
+          if (await this.#tryRetireLinkForMissingModel(link, options.model, account)) {
+            this.#options.log?.warn(
+              `antigravity-acp: 旧会话迁移 session/fork 返回的模型列表缺失 ${options.model}（疑似常驻 ACP 进程目录残缺），已优雅退位旧进程并冷启新进程重试`,
+            )
+            this.#bridge.invalidateScope(bridgeOwner, '模型目录残缺，退位旧链路重试迁移')
+            void this.#closeSessionQuietly(link, forkedSessionId)
+            return await this.#resumeSession(chatKey, bridgeOwner, entry, options, settings, account, needsConfigUpdate, explicit, 1, link)
+          }
+        }
 
         const configOptions = await this.#syncOpenedSession({
           link,
@@ -1746,6 +1868,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           response,
           options,
           authoritative: false,
+          account,
         })
         this.#options.log?.info(
           `antigravity-acp: 已通过 session/fork 将旧 ACP 会话迁移到自定义 bridge agent（${entry.sessionId} -> ${forkedSessionId}，agent=${targetBridgeAgent}，sent=${entry.sentCount}`
@@ -1771,8 +1894,25 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         sessionId: entry.sessionId,
         cwd: this.#cwd,
         mcpServers,
-        _meta: { disableBuiltInTools: true },
+        _meta: buildSessionMeta({ hasBridgeTools: mcpServers.length > 0 }),
       }, { signal: options.signal, timeoutMs })
+
+      // 前置拦截（Issue #15）：`session/resume` 返回的 `configOptions` 已缺少目标模型时，
+      // 在污染 CatalogStore 与调用必败的 `set_config_option` 前退位污染进程并在新进程重试 1 次。
+      if (
+        attempt === 0
+        && link !== avoidLink
+        && isModelMissingFromConfigOptions(response.configOptions, options.model)
+      ) {
+        this.#coordinator.markLinkConfigDirtyIfModelMissing(link, response.configOptions)
+        if (await this.#tryRetireLinkForMissingModel(link, options.model, account)) {
+          this.#options.log?.warn(
+            `antigravity-acp: session/resume 返回的模型列表缺失 ${options.model}（疑似常驻 ACP 进程目录残缺），已优雅退位旧进程并冷启新进程重试`,
+          )
+          this.#bridge.invalidateScope(bridgeOwner, '模型目录残缺，退位旧链路重试恢复')
+          return await this.#resumeSession(chatKey, bridgeOwner, entry, options, settings, account, needsConfigUpdate, explicit, 1, link)
+        }
+      }
 
       const configOptions = await this.#syncOpenedSession({
         link,
@@ -1780,6 +1920,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         response,
         options,
         authoritative: false,
+        account,
       })
       this.#options.log?.info(
         `antigravity-acp: 已恢复 ACP 会话 session=${entry.sessionId} sent=${entry.sentCount}`
@@ -1798,7 +1939,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         accountRevision: account?.revision,
       })
     } catch (error) {
-      if (isModelNotFoundErrorText(error instanceof Error ? error.message : String(error))) {
+      const missingModel = isModelNotFoundErrorText(error instanceof Error ? error.message : String(error))
+      if (missingModel) {
         this.#coordinator.markLinkConfigDirty(link)
       }
       this.#bridge.invalidateScope(bridgeOwner, '恢复失败')
@@ -1808,15 +1950,29 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         throwIfAborted(options.signal)
       }
       if (
+        missingModel
+        && attempt === 0
+        && link !== avoidLink
+        && await this.#tryRetireLinkForMissingModel(link, options.model, account)
+      ) {
+        this.#options.log?.warn(
+          `antigravity-acp: session/resume 选型命中 Unknown model ID（${options.model}），已优雅退位旧进程并冷启新进程重试`,
+        )
+        return await this.#resumeSession(chatKey, bridgeOwner, entry, options, settings, account, needsConfigUpdate, explicit, 1, link)
+      }
+      if (
         error instanceof LlmError
         && (error.code === AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED || error.code === AGY_ROUTING_ERROR.MODEL_SELECTION_MISMATCH)
       ) {
         this.#coordinator.drop(chatKey, false)
         throw error
       }
-      this.#coordinator.drop(chatKey, true)
+      // 仅当远端明确返回 `-32002`（会话不存在）时才删除磁盘 `sessions.json` 映射；
+      // 其余失败（Unknown model ID、超时、断链等）只丢弃内存句柄并保留磁盘映射，避免瞬时故障永久掐断历史会话（Issue #15）。
+      const notFound = isResourceNotFoundError(error)
+      this.#coordinator.drop(chatKey, notFound)
       const opLabel = needsBridgeMigration ? '旧会话迁移到 bridge agent（session/fork）失败' : 'session/resume 失败'
-      const detail = isResourceNotFoundError(error)
+      const detail = notFound
         ? `远端 ACP 会话不存在或已失效（-32002）：${error instanceof Error ? error.message : String(error)}`
         : `${opLabel}：${error instanceof Error ? error.message : String(error)}`
       throw new LlmError(
@@ -1835,6 +1991,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     account: AdapterAccountRef | undefined,
     needsConfigUpdate = false,
     explicit?: ResolvedAccount,
+    attempt = 0,
+    avoidLink?: AgentLink,
   ): Promise<LiveSession | undefined> {
     const link = await this.#options.getLink(this.#handlers, options.signal, explicit)
     this.#observeLink(link)
@@ -1851,10 +2009,26 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         sessionId: parentEntry.sessionId,
         cwd: this.#cwd,
         mcpServers,
-        _meta: { disableBuiltInTools: true },
+        _meta: buildSessionMeta({ hasBridgeTools: mcpServers.length > 0 }),
       }, { signal: options.signal, timeoutMs })
       forkedSessionId = response.sessionId
       throwIfAborted(options.signal)
+
+      if (
+        attempt === 0
+        && link !== avoidLink
+        && isModelMissingFromConfigOptions(response.configOptions, options.model)
+      ) {
+        this.#coordinator.markLinkConfigDirtyIfModelMissing(link, response.configOptions)
+        if (await this.#tryRetireLinkForMissingModel(link, options.model, account)) {
+          this.#options.log?.warn(
+            `antigravity-acp: session/fork 返回的模型列表缺失 ${options.model}（疑似常驻 ACP 进程目录残缺），已优雅退位旧进程并冷启新进程重试`,
+          )
+          if (bridgeBegun) this.#bridge.invalidateScope(bridgeOwner, '模型目录残缺，退位旧链路重试分叉')
+          void this.#closeSessionQuietly(link, forkedSessionId)
+          return await this.#forkSession(chatKey, bridgeOwner, parentEntry, options, settings, account, needsConfigUpdate, explicit, 1, link)
+        }
+      }
 
       const configOptions = await this.#syncOpenedSession({
         link,
@@ -1862,6 +2036,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         response,
         options,
         authoritative: false,
+        account,
       })
       this.#options.log?.info(
         `antigravity-acp: 已免重放分叉 ACP 会话 parent=${parentEntry.sessionId} -> session=${forkedSessionId} sent=${parentEntry.sentCount}`
@@ -1882,12 +2057,24 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         agent: link.bridgeAgent,
       })
     } catch (error) {
-      if (isModelNotFoundErrorText(error instanceof Error ? error.message : String(error))) {
+      const missingModel = isModelNotFoundErrorText(error instanceof Error ? error.message : String(error))
+      if (missingModel) {
         this.#coordinator.markLinkConfigDirty(link)
       }
       if (bridgeBegun) this.#bridge.invalidateScope(bridgeOwner, '分叉失败')
       void this.#closeSessionQuietly(link, forkedSessionId)
       if (options.signal?.aborted) throwIfAborted(options.signal)
+      if (
+        missingModel
+        && attempt === 0
+        && link !== avoidLink
+        && await this.#tryRetireLinkForMissingModel(link, options.model, account)
+      ) {
+        this.#options.log?.warn(
+          `antigravity-acp: session/fork 选型命中 Unknown model ID（${options.model}），已优雅退位旧进程并冷启新进程重试`,
+        )
+        return await this.#forkSession(chatKey, bridgeOwner, parentEntry, options, settings, account, needsConfigUpdate, explicit, 1, link)
+      }
       if (isResourceNotFoundError(error)) {
         this.#options.log?.warn('antigravity-acp: session/fork 父 ACP 会话已不存在（-32002），将回退到新会话冷重放')
         return undefined
@@ -1913,6 +2100,15 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     }
   }
 
+  #handleOtelUsage(sample: OtelUsageSample): void {
+    const active = this.#turnsBySession.get(sample.sessionId)
+    if (active && active.turn.noteOtelUsage(sample)) return
+    this.#usageMemory.noteLateOtelSample(sample)
+    const live = this.#coordinator.findBySessionId(sample.sessionId)
+    const prompt = sample.inputTokens + sample.cacheReadTokens + sample.cacheWriteTokens
+    if (live && prompt > 0) live.lastContextTokens = prompt
+  }
+
   #dispatchPermission(request: RequestPermissionRequest) {
     const active = this.#turnsBySession.get(request.sessionId)
     if (active) return active.turn.handleRequestPermission(request)
@@ -1932,6 +2128,51 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   }
 
   /* ── 并发锁、空闲回收与清理 ──────────────────────────────────────── */
+
+  /**
+   * 针对上游模型目录残缺触发的进程级优雅退位守卫（Issue #15）：
+   * - 若同一污染 `link` 已被并发兄弟请求退位，直接返回 `true` 允许本次请求切到新冷启进程重试；
+   * - 若短冷却窗内已退位过旧进程且新进程仍缺同一模型，则拒绝循环重启防止进程风暴；
+   * - 未注入 `retireLink` 时返回 `false` 保持原行为。
+   */
+  async #tryRetireLinkForMissingModel(
+    link: AgentLink,
+    model: string,
+    account: AdapterAccountRef | undefined,
+  ): Promise<boolean> {
+    const retire = this.#options.retireLink
+    if (!retire) return false
+    if (this.#retiredModelLinks.has(link)) {
+      return true
+    }
+    const cooldownMs = Math.max(0, this.#options.modelRecoveryCooldownMs ?? DEFAULT_MODEL_RECOVERY_COOLDOWN_MS)
+    const key = `${account?.id ?? ''}:${account?.revision ?? 0}:${model}`
+    const now = Date.now()
+    const prev = this.#recoveredBadLinkByKey.get(key)
+    if (prev?.link === link) {
+      return true
+    }
+    if (prev && cooldownMs > 0 && now - prev.at < cooldownMs) {
+      this.#options.log?.warn(
+        `antigravity-acp: 模型 ${model} 在 ${Math.round((now - prev.at) / 1000)}s 前已触发过进程退位重建仍缺失，跳过重复重启以防进程风暴`,
+      )
+      return false
+    }
+    this.#retiredModelLinks.add(link)
+    this.#recoveredBadLinkByKey.set(key, { link, at: now })
+    // 限制冷却表体积，防止长期运行累积无界键。
+    if (this.#recoveredBadLinkByKey.size > 64) {
+      const oldest = this.#recoveredBadLinkByKey.keys().next().value
+      if (oldest !== undefined) this.#recoveredBadLinkByKey.delete(oldest)
+    }
+    await retire(link).catch(() => undefined)
+    return true
+  }
+
+  #clearModelRecoveryCooldown(model: string, account: AdapterAccountRef | undefined): void {
+    const key = `${account?.id ?? ''}:${account?.revision ?? 0}:${model}`
+    this.#recoveredBadLinkByKey.delete(key)
+  }
 
   #observeLink(link: AgentLink): void {
     this.#links.add(link)
@@ -2053,6 +2294,42 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       }
     }, idleMs)
     this.#idleTimer.unref?.()
+  }
+}
+
+const DEFAULT_MODEL_RECOVERY_COOLDOWN_MS = 60_000
+
+function isModelMissingFromConfigOptions(
+  configOptions: readonly SessionConfigOption[] | null | undefined,
+  model: string,
+): boolean {
+  const selector = findModelSelector(configOptions)
+  if (!selector || selector.options.length === 0) return false
+  return !selector.options.some((opt) => opt.value === model)
+}
+
+/**
+ * 构造 ACP `session/new` / `session/resume` / `session/fork` 的 `_meta`：
+ * - 始终携带 `disableBuiltInTools: true`；
+ * - 当挂载私有 DSH MCP 桥工具时，同时声明 `_meta.antigravity.eagerMcpServers: ['dsh-tools']`
+ *   （适配 `agy 1.5.26+` 默认通过内置 `call_mcp_tool` 懒加载 MCP 工具的变化，
+ *   与 `tools/list` 上的 `antigravity/alwaysLoad` 构成双保险；`agy 1.5.25` 实测兼容忽略该字段）；
+ * - 仅显式 one-shot `options.system` 追加 `systemPrompt.append`。
+ */
+export function buildSessionMeta(options: {
+  hasBridgeTools?: boolean
+  systemAppend?: string
+} = {}): Record<string, unknown> {
+  const antigravity: Record<string, unknown> = {}
+  if (options.hasBridgeTools) {
+    antigravity.eagerMcpServers = [BRIDGE_MCP_SERVER_NAME]
+  }
+  if (options.systemAppend) {
+    antigravity.systemPrompt = { append: options.systemAppend }
+  }
+  return {
+    disableBuiltInTools: true,
+    ...(Object.keys(antigravity).length > 0 ? { antigravity } : {}),
   }
 }
 
