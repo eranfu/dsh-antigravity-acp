@@ -58,6 +58,7 @@ export interface AccountsManagerOptions {
   authDriver?: AgyAuthDriver
   openBrowser?: (url: string) => Promise<boolean>
   loginTimeoutMs?: number
+  accountRevisions?: Map<string, number>
   onChange?: () => void
   log?: { info(message: string): void; warn(message: string, error?: unknown): void }
 }
@@ -146,7 +147,7 @@ export class AccountsManager {
   private systemCheckedAt = 0
   private systemProbeInflight?: Promise<boolean>
   private lastDiskSig: string | undefined
-  private readonly revisions = new Map<string, number>()
+  private readonly revisions: Map<string, number>
   private readonly knownIds = new Set<string>()
   private readonly changeListeners = new Set<(event: AccountChangeEvent) => void>()
   private readonly baseDir: string
@@ -160,6 +161,7 @@ export class AccountsManager {
   private readonly log: AccountsManagerOptions['log']
 
   constructor(options: AccountsManagerOptions) {
+    this.revisions = options.accountRevisions ?? new Map()
     this.baseDir = options.baseDir
     this.homeDir = options.homeDir ?? homedir()
     this.now = options.now ?? Date.now

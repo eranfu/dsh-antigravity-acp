@@ -28,6 +28,8 @@ import { redactSensitiveText } from './runtime/redact.js'
 import { AntigravityAcpAdapter, AGY_PROVIDER_ID } from './session/adapter.js'
 import { CatalogStore } from './session/catalog-store.js'
 import { createFileSessionStore } from './session/session-store.js'
+import { clearReloadState, currentManagedUpgrade, reloadState } from './session/reload-handoff.js'
+import type { RetiredAdapter } from './session/reload-handoff.js'
 import { liveHostConfig } from './settings.js'
 import type { AntigravityPluginConfig } from './settings.js'
 
@@ -135,9 +137,16 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     log,
   })
 
+  const reloadRoot = ctx.root ?? ctx
+  const reload = reloadState(reloadRoot, (warn) => createFileSessionStore(cacheDir, warn))
+  const warnStore = (message: string) => log.warn(message)
+  reload.warn = warnStore
+  const sessionStore = reload.store
+
   const accounts = new AccountsManager({
     baseDir: resolveAccountsDir(),
     authDriver,
+    accountRevisions: reload.accountRevisions,
     openBrowser: (url) => openExternalUrl(ctx.subprocess, url),
     onChange: () => {
       catalogRef?.clearCliModels()
@@ -162,10 +171,6 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     onCatalogChanged: notifyCatalogChanged,
   })
   catalogRef = catalog
-
-  const sessionStore = createFileSessionStore(cacheDir, () => {
-    log.warn('antigravity-acp: 会话映射读写失败（恢复能力已降级）')
-  })
 
   const runtime = new AcpRuntimeManager({
     subprocess: ctx.subprocess,
@@ -209,6 +214,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       void runtime.drainRetired().catch(() => undefined)
     },
     sessionStore,
+    reload,
     readSettings: () => ({
       resumeSessions: config.resumeSessions,
       cancelGraceMs: config.cancelGraceMs,
@@ -275,6 +281,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   })
 
   const unregisterAdapter = ctx.llm.registerAdapter([AGY_PROVIDER_ID], adapter)
+  reload.finishSwap()
 
   // 注册唯一 RPC 网关：`remote.antigravity`。
   registerAntigravityRemote(ctx)
@@ -326,26 +333,87 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     settingsCtx.effect(() => settings.configure({ auto: false }, ctx.fiber), 'antigravity-acp: custom settings card')
   })
 
-  // 卸载清理闭环（逆序释放）。
-  ctx.effect(function* () {
-    yield () => {
-      ephemeralCleaner.dispose()
-      unsubAccountTiers()
-      accountTierNames.clear()
-      unregisterAdapter()
-    }
-    yield async () => {
-      try { await adapter.dispose() }
+  const dispose = async () => {
+    ephemeralCleaner.dispose()
+    unsubAccountTiers()
+    accountTierNames.clear()
+    try { await adapter.dispose() }
+    finally {
+      try { await runtime.dispose() }
       finally {
-        try { await runtime.dispose() }
+        try { await accounts.dispose() }
         finally {
-          try { await accounts.dispose() }
-          finally {
-            try { await sessionStore.close() }
-            finally { await pluginFetch.close() }
-          }
+          try { await sessionStore.flush() }
+          finally { await pluginFetch.close() }
         }
       }
     }
+  }
+  // Release the registration immediately. Cordis awaits the disposer before mounting
+  // its replacement, so waiting here for a parked tool round would deadlock HMR.
+  ctx.effect(() => () => {
+    const upgrade = currentManagedUpgrade()
+    if (upgrade) reload.beginSwap(upgrade.done)
+    unregisterAdapter()
+    const clearWarnIfCurrent = () => {
+      if (reload.warn === warnStore) reload.warn = () => {}
+    }
+    const disposeNow = (closeRetired: boolean) => {
+      if (closeRetired) clearReloadState(reloadRoot, reload)
+      return Promise.allSettled([
+        dispose(),
+        ...(closeRetired ? [...reload.retired].map(old => old.close()) : []),
+      ]).then(results => {
+        for (const result of results) if (result.status === 'rejected') log.warn('antigravity-acp: 清理失败', result.reason)
+      }).finally(() => {
+        if (closeRetired) clearWarnIfCurrent()
+      })
+    }
+    if (!upgrade || !adapter.busy || !ctx.root) {
+      return disposeNow(!upgrade)
+    }
+    const root = ctx.root
+    let offEnd: (() => void) | undefined
+    let offDisposed: (() => void) | undefined
+    let offRoot: (() => Promise<void> | void) | undefined
+    let deadline: ReturnType<typeof setTimeout> | undefined
+    let closing: Promise<void> | undefined
+    const old: RetiredAdapter = {
+      continueParked: adapter.continueParked.bind(adapter),
+      finishConversation: adapter.finishConversation.bind(adapter),
+      close: (fromRoot = false) => {
+        closing ??= Promise.resolve().then(async () => {
+          reload.retired.delete(old)
+          if (deadline !== undefined) clearTimeout(deadline)
+          offEnd?.()
+          offDisposed?.()
+          await dispose()
+          clearWarnIfCurrent()
+          if (!fromRoot) await offRoot?.()
+        }).catch(error => log.warn('antigravity-acp: 退休实例清理失败', error))
+        return closing
+      },
+    }
+    try {
+      const events = root as unknown as {
+        on(event: 'session/event', listener: (session: { id: string }, event: { type: string }) => void, opts?: { global?: boolean }): () => void
+        on(event: 'session/disposed', listener: (session: { id: string }) => void, opts?: { global?: boolean }): () => void
+      }
+      offEnd = events.on('session/event', (session, event) => {
+        if (event.type === 'turn/end') adapter.finishConversation(String(session.id))
+      }, { global: true })
+      offDisposed = events.on('session/disposed', session => adapter.finishConversation(String(session.id)), { global: true })
+      offRoot = root.effect(() => () => old.close(true), 'antigravity-acp: retired drain')
+    } catch (error) {
+      offEnd?.()
+      offDisposed?.()
+      log.warn('antigravity-acp: 根作用域不可用，退回立即清理', error)
+      return disposeNow(true)
+    }
+    // A failed or non-compatible replacement must not keep the retired fiber alive forever.
+    deadline = setTimeout(() => { void old.close() }, config.promptTimeoutMs ?? 1_800_000)
+    deadline.unref?.()
+    reload.retired.add(old)
+    adapter.retire(() => { void old.close() })
   }, 'antigravity-acp: lifecycle teardown')
 }
