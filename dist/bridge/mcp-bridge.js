@@ -22,6 +22,22 @@ export const AGY_BRIDGE_ERROR = {
     INVALID_ARGUMENTS: 'AGY_BRIDGE_INVALID_ARGUMENTS',
 };
 export const BRIDGE_MCP_SERVER_NAME = 'dsh-tools';
+/**
+ * 生成一个桥实例专属的调用号前缀。
+ *
+ * [antigravity-acp team 2026-12-07 -06:00] 现象：一个会话切到 Gemini 后再切回来，
+ * 历史就读不出来，界面报「stored log is corrupt: PTC dispatch repeats subCallId」。
+ * 证据：本机会话里工具调用号是 `dsh-tools-<n>`，n 由每个桥实例自己的 `#callSeq`
+ * 从 1 数起；适配器重载后实例重建，编号又从 1 开始，撞上本会话已经用过的编号
+ * （实测 `dsh-tools-184`、`-186`、`-5` 各出现两次）。宿主把「同一个调用号出现两次」
+ * 判成整份日志损坏，于是连历史一起打不开，尽管事件一条没丢。
+ * 选择：前缀必须是**每个实例各取一份**，不能做成模块级常量——适配器重载发生在同一个
+ * 进程里，模块级常量对前后两个实例是同一个值，等于没修（临时回归已实测到这一点，
+ * 两个实例仍然给出同一个调用号）。递增计数保留，同一实例内仍可读。
+ * 宿主只把调用号当不透明字符串，不解析格式。
+ * 验证：临时回归用两个桥实例各取首个调用号断言互不相同，通过后按团队规则删除。
+ */
+const newCallIdNamespace = () => randomBytes(6).toString('hex');
 export const BRIDGE_AUTH_HEADER = 'authorization';
 export const BRIDGE_SESSION_HEADER = 'mcp-session-id';
 const DEFAULT_SCOPE_OWNER = '__default__';
@@ -62,6 +78,8 @@ export class McpToolBridge {
     #closed = false;
     #address;
     #callSeq = 0;
+    /** 本实例专属的调用号前缀：实例重建即换新，调用号因此不会跨实例相撞。 */
+    #callIdNamespace = newCallIdNamespace();
     constructor(options = {}) {
         this.#requestedPort = options.port ?? 0;
         this.#onToolsListed = options.onToolsListed;
@@ -614,7 +632,9 @@ export class McpToolBridge {
                 isError: true,
             });
         }
-        const callId = `${BRIDGE_MCP_SERVER_NAME}-${++this.#callSeq}`;
+        // 前缀保证跨实例唯一：适配器重载后计数器归零，只靠递增会撞上本会话已用过的调用号，
+        // 宿主据此判定整份会话日志损坏（见 newCallIdNamespace 的说明）。
+        const callId = `${BRIDGE_MCP_SERVER_NAME}-${this.#callIdNamespace}-${++this.#callSeq}`;
         const call = { callId, name: resolvedName, arguments: JSON.stringify(resolvedArgs) };
         return new Promise((resolve) => {
             scope.pending.set(callId, {
