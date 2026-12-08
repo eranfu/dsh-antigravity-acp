@@ -390,6 +390,78 @@ export async function cleanAgyConversationIds(run, cliPath, ids, homeDir) {
     });
     return result.exitCode === 0;
 }
+/**
+ * 按 `homeDir` 防抖合批并串行执行 `agy conversations clean --yes <ids...>`：
+ * 避免多个一次性辅助会话（标题 / 压缩等）并发结束时同时拉起多个 318 MB `agy` 子进程并争抢 SQLite 会话库。
+ */
+export function createEphemeralConversationCleaner(options) {
+    const debounceMs = Math.max(0, options.debounceMs ?? 1_500);
+    const buckets = new Map();
+    let disposed = false;
+    const drainBucket = (key, bucket) => {
+        if (bucket.timer !== undefined) {
+            clearTimeout(bucket.timer);
+            bucket.timer = undefined;
+        }
+        if (disposed || bucket.ids.size === 0)
+            return;
+        const batch = [...bucket.ids];
+        bucket.ids.clear();
+        const next = bucket.chain.then(async () => {
+            if (disposed)
+                return;
+            const cliPath = options.resolveCliPath();
+            if (!cliPath)
+                return;
+            await cleanAgyConversationIds(options.run, cliPath, batch, bucket.homeDir).catch(() => undefined);
+        }).finally(() => {
+            if (bucket.chain === next && bucket.ids.size === 0 && bucket.timer === undefined) {
+                buckets.delete(key);
+            }
+        });
+        bucket.chain = next;
+    };
+    return {
+        enqueue(sessionId, homeDir) {
+            if (disposed)
+                return;
+            const trimmed = sessionId.trim();
+            if (!CONVERSATION_ID_RE.test(trimmed))
+                return;
+            const key = homeDir ?? '';
+            let bucket = buckets.get(key);
+            if (!bucket) {
+                bucket = { homeDir, ids: new Set(), chain: Promise.resolve() };
+                buckets.set(key, bucket);
+            }
+            bucket.ids.add(trimmed);
+            if (bucket.timer === undefined) {
+                bucket.timer = setTimeout(() => {
+                    bucket.timer = undefined;
+                    drainBucket(key, bucket);
+                }, debounceMs);
+                bucket.timer.unref?.();
+            }
+        },
+        async flush() {
+            for (const [key, bucket] of [...buckets]) {
+                drainBucket(key, bucket);
+            }
+            await Promise.allSettled([...buckets.values()].map((bucket) => bucket.chain));
+        },
+        dispose() {
+            disposed = true;
+            for (const bucket of buckets.values()) {
+                if (bucket.timer !== undefined) {
+                    clearTimeout(bucket.timer);
+                    bucket.timer = undefined;
+                }
+                bucket.ids.clear();
+            }
+            buckets.clear();
+        },
+    };
+}
 export async function maintainAgyConversations(run, cliPath, action, homeDir) {
     const timeoutMs = 120_000;
     if (action === 'compact') {

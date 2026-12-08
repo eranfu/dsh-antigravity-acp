@@ -64,6 +64,23 @@ export interface ConversationsStorageSummary {
 export declare function parseAgyConversationsList(stdout: string): ConversationsStorageSummary;
 export declare function fetchAgyConversationsSummary(run: CliRun, cliPath: string, homeDir?: string): Promise<ConversationsStorageSummary>;
 export declare function cleanAgyConversationIds(run: CliRun, cliPath: string, ids: readonly string[], homeDir?: string): Promise<boolean>;
+export interface EphemeralConversationCleaner {
+    /** 将待清理的一次性会话 ID 加入对应 homeDir 的防抖合批队列。 */
+    enqueue(sessionId: string, homeDir?: string): void;
+    /** 立即触发已入队批次并等待当前已排队的清理执行完毕。 */
+    flush(): Promise<void>;
+    /** 取消所有未触发的防抖定时器并停止接受新任务。 */
+    dispose(): void;
+}
+/**
+ * 按 `homeDir` 防抖合批并串行执行 `agy conversations clean --yes <ids...>`：
+ * 避免多个一次性辅助会话（标题 / 压缩等）并发结束时同时拉起多个 318 MB `agy` 子进程并争抢 SQLite 会话库。
+ */
+export declare function createEphemeralConversationCleaner(options: {
+    run: CliRun;
+    resolveCliPath: () => string | undefined;
+    debounceMs?: number;
+}): EphemeralConversationCleaner;
 export type ConversationsMaintenanceAction = 'compact' | 'clean-old';
 export declare function maintainAgyConversations(run: CliRun, cliPath: string, action: ConversationsMaintenanceAction, homeDir?: string): Promise<{
     summary: ConversationsStorageSummary;

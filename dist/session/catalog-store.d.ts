@@ -67,7 +67,16 @@ export declare class CatalogStore {
     observeAvailableModels(source: SessionModelsContainer | unknown): boolean;
     /** 等待所有排队的目录缓存落盘完成。 */
     flush(): Promise<void>;
-    /** 刷新 CLI 只读清单（用于补齐 ACP 尚未观测到的模型以及每个家族的实际思考档位）。 */
+    /**
+     * 刷新 CLI 只读清单（用于补齐 ACP 尚未观测到的模型以及每个家族的实际思考档位）。
+     *
+     * 单飞：DSH 构建模型目录时会对每个模型并发调用 `resolveModel`，而首次刷新期间
+     * `#cliModels` 仍为空，若不共享在途 Promise，每个调用方都会各自拉起一个
+     * `agy models` 子进程（数百 MiB 级的原生二进制），在启动瞬间并发几十个。
+     *
+     * 世代守卫：`clearCliModels()`（切账号 / 改 `agyCliPath`）会递增 `#cliEpoch` 并分离
+     * 在途指针，确保旧刷新返回时既不脏写回状态，也不误清掉新刷新的在途句柄。
+     */
     refreshCliModels(force?: boolean): Promise<void>;
     /** 给 DSH 模型选择器的列表（已过滤 `hiddenModels`）。 */
     listVisibleModels(provider?: string): Promise<LlmModelInfo[]>;

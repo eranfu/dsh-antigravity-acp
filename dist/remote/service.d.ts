@@ -26,6 +26,8 @@ export interface AntigravityRemoteOptions {
 }
 export declare class AntigravityRemoteService extends TypertRemoteService {
     private readonly _entries;
+    private readonly _storageLocks;
+    private _installInflight;
     private readonly _options;
     constructor(ctx: Context, options: AntigravityRemoteOptions);
     /** 清理指定账号（或全部）额度缓存，防止重登后返回旧快照或已删账号常驻内存。 */
@@ -46,6 +48,8 @@ export declare class AntigravityRemoteService extends TypertRemoteService {
     private hasCli;
     private resolveAccount;
     private entryFor;
+    private storageLockFor;
+    private pruneStorageLock;
     private finalizeQuota;
     private fetchQuotaForAccount;
 }

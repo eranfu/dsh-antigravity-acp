@@ -70,6 +70,7 @@ export class AccountsManager {
     file;
     auth = { phase: 'idle' };
     login;
+    startingLogin;
     importing = false;
     authReset;
     disposed = false;
@@ -209,7 +210,7 @@ export class AccountsManager {
     async startLogin(input) {
         if (this.disposed)
             throw new Error('账号服务已卸载');
-        if (this.login || this.importing) {
+        if (this.login || this.startingLogin || this.importing) {
             throw new Error('已有一条登录流程在进行中；请先完成或取消当前登录');
         }
         const driver = this.requireAuthDriver();
@@ -234,19 +235,35 @@ export class AccountsManager {
             target = { kind: 'add', id, ...(alias ? { alias } : {}), staging, home: finalDir };
         }
         const workDir = target.staging;
+        // 在首个 await 前同步占位，杜绝并发 startLogin / importRefreshToken 双开登录进程，
+        // 并让启动等待期间的 cancelLogin / remove / dispose 能可靠中止后续流程。
+        const pendingStart = { target, cancelled: false };
+        this.startingLogin = pendingStart;
         this.setAuth({ phase: 'preparing', message: '正在启动官方 agy 登录流程…', accountId: target.id, startedAt: this.now() });
-        ensureAccountSubdirs(workDir);
-        const beforeStore = snapshotIsolatedStoreFiles(workDir);
-        markIsolationUnverified(workDir);
         let session;
+        let beforeStore;
         try {
+            ensureAccountSubdirs(workDir);
+            beforeStore = snapshotIsolatedStoreFiles(workDir);
+            markIsolationUnverified(workDir);
             session = await driver.startInteractiveLogin({ accountDir: workDir, timeoutMs: this.loginTimeoutMs });
         }
         catch (error) {
+            if (this.startingLogin === pendingStart)
+                this.startingLogin = undefined;
             void this.removePathQuietly(target.staging);
             const message = redactSensitiveText(error instanceof Error ? error.message : String(error));
-            this.setAuth({ phase: 'failed', message, accountId: target.id });
+            if (!pendingStart.cancelled && !this.disposed) {
+                this.setAuth({ phase: 'failed', message, accountId: target.id });
+            }
             throw new Error(message);
+        }
+        if (this.startingLogin === pendingStart)
+            this.startingLogin = undefined;
+        if (pendingStart.cancelled || this.disposed) {
+            session.cancel();
+            void this.removePathQuietly(target.staging);
+            throw new Error(this.disposed ? '账号服务已卸载' : '登录已取消');
         }
         const active = {
             target,
@@ -256,6 +273,12 @@ export class AccountsManager {
         };
         this.login = active;
         const opened = await this.openBrowser?.(session.authUrl).catch(() => false);
+        if (active.cancelled || this.disposed || this.login !== active) {
+            return {
+                snapshot: this.snapshot(),
+                message: this.auth.message ?? '已取消登录',
+            };
+        }
         this.setAuth({
             phase: 'waiting',
             message: opened
@@ -293,7 +316,7 @@ export class AccountsManager {
         this.syncFromDisk();
         if (this.disposed)
             throw new Error('账号服务已卸载');
-        if (this.login || this.importing) {
+        if (this.login || this.startingLogin || this.importing) {
             throw new Error('已有一条登录流程在进行中；请先完成或取消当前登录');
         }
         const driver = this.requireAuthDriver();
@@ -384,14 +407,23 @@ export class AccountsManager {
     }
     async cancelLogin() {
         const active = this.login;
-        if (!active)
-            return { snapshot: this.snapshot(), message: '当前没有进行中的登录' };
-        active.cancelled = true;
-        this.login = undefined;
-        active.session.cancel();
-        void this.removePathQuietly(active.target.staging);
-        this.setAuth({ phase: 'cancelled', message: '已取消登录', accountId: active.target.id });
-        return { snapshot: this.snapshot(), message: '已取消登录' };
+        if (active) {
+            active.cancelled = true;
+            this.login = undefined;
+            active.session.cancel();
+            void this.removePathQuietly(active.target.staging);
+            this.setAuth({ phase: 'cancelled', message: '已取消登录', accountId: active.target.id });
+            return { snapshot: this.snapshot(), message: '已取消登录' };
+        }
+        const starting = this.startingLogin;
+        if (starting) {
+            starting.cancelled = true;
+            this.startingLogin = undefined;
+            void this.removePathQuietly(starting.target.staging);
+            this.setAuth({ phase: 'cancelled', message: '已取消登录', accountId: starting.target.id });
+            return { snapshot: this.snapshot(), message: '已取消登录' };
+        }
+        return { snapshot: this.snapshot(), message: '当前没有进行中的登录' };
     }
     activate(id) {
         this.syncFromDisk();
@@ -420,6 +452,13 @@ export class AccountsManager {
             await this.removePathQuietly(active.target.staging);
             this.setAuth({ phase: 'cancelled', message: '目标账号已删除，登录已取消', accountId: id });
         }
+        else if (this.startingLogin?.target.id === id) {
+            const starting = this.startingLogin;
+            starting.cancelled = true;
+            this.startingLogin = undefined;
+            await this.removePathQuietly(starting.target.staging);
+            this.setAuth({ phase: 'cancelled', message: '目标账号已删除，登录已取消', accountId: id });
+        }
         const [removed] = this.file.accounts.splice(index, 1);
         if (this.file.activeAccountId === id) {
             this.file.activeAccountId = SYSTEM_ACCOUNT_ID;
@@ -435,6 +474,12 @@ export class AccountsManager {
         if (this.authReset) {
             clearTimeout(this.authReset);
             this.authReset = undefined;
+        }
+        const starting = this.startingLogin;
+        this.startingLogin = undefined;
+        if (starting) {
+            starting.cancelled = true;
+            await this.removePathQuietly(starting.target.staging);
         }
         const active = this.login;
         this.login = undefined;

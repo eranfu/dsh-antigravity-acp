@@ -20,7 +20,7 @@ import {
 import type { ContentBlock, GenerateOptions, RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { SessionConfigOption } from '@agentclientprotocol/sdk'
 import { AGY_LINK_ERROR, AgentLinkError } from '../src/protocol/agent-link.js'
-import type { AgentLinkHandlers } from '../src/protocol/agent-link.js'
+import type { AgentLink, AgentLinkHandlers } from '../src/protocol/agent-link.js'
 import { AntigravityAcpAdapter, classifyTurnOutcome } from '../src/session/adapter.js'
 import { CatalogStore, defaultContextWindowFor } from '../src/session/catalog-store.js'
 import { findModelSelector, findThoughtLevelSelector, normalizeEffort } from '../src/session/model-router.js'
@@ -388,6 +388,138 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     await new Promise((r) => setTimeout(r, 30))
     const reloaded = new CatalogStore({ cacheDir })
     expect((await reloaded.resolveModel('antigravity-acp', 'gemini-4-hydrogen')).reasoning?.defaultEffort?.toString()).toBe('xhigh')
+  })
+
+  it('CatalogStore coalesces concurrent first-time model resolutions into a single agy models run', async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), 'agy-cat-'))
+    dirs.push(cacheDir)
+
+    const makeGate = () => {
+      let resolve!: () => void
+      const promise = new Promise<void>((res) => {
+        resolve = res
+      })
+      return { promise, resolve }
+    }
+
+    let runs = 0
+    let entered = makeGate()
+    let gate: ReturnType<typeof makeGate> | undefined = makeGate()
+    const store = new CatalogStore({
+      cacheDir,
+      loadCliModels: async () => {
+        runs += 1
+        entered.resolve()
+        if (gate) await gate.promise
+        return [
+          { id: 'gemini-4-neon', name: 'Gemini 4 Neon', tiers: ['low', 'medium', 'high', 'xhigh'] },
+          { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', tiers: ['low', 'medium', 'high'] },
+        ]
+      },
+    })
+
+    // DSH 的 buildModelCatalog 会对目录里每个模型并发 resolveModel
+    const pending = Array.from({ length: 32 }, () => store.resolveModel('antigravity-acp', 'gemini-4-neon'))
+    await entered.promise
+    expect(runs).toBe(1)
+    gate.resolve()
+    await Promise.all(pending)
+    expect(runs).toBe(1)
+    expect((await store.resolveModel('antigravity-acp', 'claude-sonnet-5-5')).reasoning?.efforts.length).toBe(3)
+    expect(runs).toBe(1)
+
+    // 并发 force 刷新同样只跑一次；完成后可再次刷新
+    entered = makeGate()
+    gate = makeGate()
+    const forced = Promise.all([store.refreshCliModels(true), store.refreshCliModels(true)])
+    await entered.promise
+    expect(runs).toBe(2)
+    gate.resolve()
+    await forced
+    expect(runs).toBe(2)
+
+    entered = makeGate()
+    gate = undefined
+    await store.refreshCliModels(true)
+    expect(runs).toBe(3)
+  })
+
+  it('CatalogStore clears in-flight refresh on failure and discards stale results across clearCliModels()', async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), 'agy-cat-race-'))
+    dirs.push(cacheDir)
+
+    type CliRow = { id: string; name: string; tiers: string[] }
+    const makeGate = () => {
+      let resolve!: () => void
+      const promise = new Promise<void>((res) => {
+        resolve = res
+      })
+      return { promise, resolve }
+    }
+    const makeDeferred = <T>() => {
+      let resolve!: (value: T) => void
+      let reject!: (reason?: unknown) => void
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res
+        reject = rej
+      })
+      return { promise, resolve, reject }
+    }
+
+    let runs = 0
+    let changedCount = 0
+    const gates = [makeDeferred<CliRow[]>(), makeDeferred<CliRow[]>(), makeDeferred<CliRow[]>()]
+    const entered = [makeGate(), makeGate(), makeGate()]
+
+    const store = new CatalogStore({
+      cacheDir,
+      onCatalogChanged: () => { changedCount += 1 },
+      loadCliModels: async () => {
+        const idx = runs
+        runs += 1
+        entered[idx]!.resolve()
+        return await gates[idx]!.promise
+      },
+    })
+
+    // 1. 首次并发刷新失败后应清空在途状态，不阻断后续重试
+    const failedBatch = Promise.all([
+      store.resolveModel('antigravity-acp', 'model-a'),
+      store.resolveModel('antigravity-acp', 'model-a'),
+    ])
+    await entered[0]!.promise
+    expect(runs).toBe(1)
+    gates[0]!.reject(new Error('agy cli unavailable'))
+    await failedBatch
+    expect(runs).toBe(1)
+    expect(changedCount).toBe(0)
+
+    // 2. 在途刷新期间切账号/改路径触发 clearCliModels()：应立即允许新一轮加载，
+    //    旧结果晚到时必须丢弃，且不得清掉新刷新的在途句柄
+    const staleRun = store.resolveModel('antigravity-acp', 'model-a')
+    await entered[1]!.promise
+    expect(runs).toBe(2)
+
+    store.clearCliModels()
+
+    const freshRun1 = store.resolveModel('antigravity-acp', 'model-b')
+    await entered[2]!.promise
+    expect(runs).toBe(3)
+
+    // 旧刷新先返回：应被世代守卫丢弃，不写状态、不触发 onCatalogChanged
+    gates[1]!.resolve([{ id: 'model-a', name: 'Stale A', tiers: ['low', 'medium', 'high', 'xhigh'] }])
+    await staleRun
+    expect(changedCount).toBe(0)
+
+    // 旧刷新退出后，新刷新仍处于单飞状态，后续并发调用应复用第 3 次而非拉起第 4 次
+    const freshRun2 = store.resolveModel('antigravity-acp', 'model-b')
+    gates[2]!.resolve([{ id: 'model-b', name: 'Fresh B', tiers: ['low', 'high'] }])
+    const [resolved1, resolved2] = await Promise.all([freshRun1, freshRun2])
+    expect(runs).toBe(3)
+    expect(changedCount).toBe(1)
+    expect(resolved1.reasoning?.efforts.map((e) => e.id.toString())).toEqual(['low', 'high'])
+    expect(resolved2.reasoning?.efforts.map((e) => e.id.toString())).toEqual(['low', 'high'])
+    expect((await store.listAllModels('antigravity-acp')).map((m) => m.id)).toEqual(['model-b'])
   })
 
   it('CatalogStore returns conservative fallback contextWindow before observation without polluting cache, and prefers observed values', async () => {
@@ -2067,5 +2199,106 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
 
     await adapter.dispose()
     await store.close()
+  })
+
+  it('discoverModels coalesces concurrent probes, never leaks link busy count on abort, and prepareCall drains retired link', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-discover-race-'))
+    dirs.push(dir)
+    const catalog = new CatalogStore({ cacheDir: dir })
+
+    let newSessionCalls = 0
+    let idleNotified = 0
+    let releaseNewSession!: () => void
+    let newSessionEntered!: () => void
+    const newSessionGate = new Promise<void>((r) => { newSessionEntered = r })
+    const newSessionBlocker = new Promise<void>((r) => { releaseNewSession = r })
+
+    let getLinkCalls = 0
+    let releaseGetLink!: () => void
+    const getLinkBlocker = new Promise<void>((r) => { releaseGetLink = r })
+
+    const fakeLink = {
+      closed: false,
+      initializeResponse: { agentCapabilities: { promptCapabilities: { image: true } } },
+      supportsSystemPromptAppend: () => false,
+      supportsResumeSession: () => true,
+      supportsForkSession: () => true,
+      newSession: async () => {
+        newSessionCalls += 1
+        if (newSessionCalls === 1) {
+          newSessionEntered()
+          await newSessionBlocker
+        }
+        return {
+          sessionId: `probe-${newSessionCalls}`,
+          configOptions: configOptionsFor('gemini-4-neon', 'high'),
+        }
+      },
+      closeSession: async () => {},
+      cancel: async () => {},
+      prompt: async () => ({ stopReason: 'end_turn' as const }),
+    }
+
+    let blockNextGetLink = false
+    const adapter = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog,
+      canReadImages: () => true,
+      getLink: async () => {
+        getLinkCalls += 1
+        if (blockNextGetLink) {
+          blockNextGetLink = false
+          await getLinkBlocker
+        }
+        return fakeLink as unknown as AgentLink
+      },
+      recycleLink: async () => {},
+      onLinkIdle: () => { idleNotified += 1 },
+      readSettings: () => ({}),
+    })
+
+    // 1. 并发 discoverModels 单飞，且单方取消不误伤同行者
+    const ac1 = new AbortController()
+    const p1 = adapter.discoverModels(ac1.signal)
+    const p2 = adapter.discoverModels()
+    await newSessionGate
+    expect(newSessionCalls).toBe(1)
+    ac1.abort(new Error('caller 1 aborted'))
+    await expect(p1).rejects.toThrow(/取消/)
+    releaseNewSession()
+    const models = await p2
+    expect(newSessionCalls).toBe(1)
+    expect(models.some((m) => m.id === 'gemini-4-neon')).toBe(true)
+    expect(adapter.isLinkBusy(fakeLink as unknown as AgentLink)).toBe(false)
+
+    // 2. 在 getLink() 返回瞬间 signal 已中止：不得泄漏 #streamsByLink，链路必须保持非繁忙
+    blockNextGetLink = true
+    const ac2 = new AbortController()
+    const pAborted = adapter.discoverModels(ac2.signal)
+    await new Promise((r) => setTimeout(r, 10))
+    ac2.abort(new Error('abort right after getLink'))
+    releaseGetLink()
+    await expect(pAborted).rejects.toThrow(/取消/)
+    await new Promise((r) => setTimeout(r, 10))
+    expect(adapter.isLinkBusy(fakeLink as unknown as AgentLink)).toBe(false)
+
+    // 3. prepareCall 冷探针后会通知 onLinkIdle，确保切账号期间退位的链路及时排空
+    const beforeIdle = idleNotified
+    const catalog2 = new CatalogStore({ cacheDir: dir })
+    const adapter2 = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog: catalog2,
+      canReadImages: () => true,
+      getLink: async () => fakeLink as unknown as AgentLink,
+      recycleLink: async () => {},
+      onLinkIdle: () => { idleNotified += 1 },
+      readSettings: () => ({}),
+    })
+    await adapter2.prepareCall('antigravity-acp', 'gemini-4-neon')
+    expect(idleNotified).toBeGreaterThan(beforeIdle)
+    expect(getLinkCalls).toBeGreaterThanOrEqual(2)
+
+    await adapter.dispose()
+    await adapter2.dispose()
   })
 })

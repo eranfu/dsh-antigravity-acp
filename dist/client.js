@@ -1751,16 +1751,18 @@ function AgYQuotaPill({ store, api, locale }) {
 		if (!isAcp) return;
 		let alive = true;
 		let lastAttemptAt = 0;
+		let loadSeq = 0;
 		const cached = api.getCachedCurrentQuota();
 		if (cached) setData(cached);
 		const load = async (force) => {
+			const seq = ++loadSeq;
 			lastAttemptAt = Date.now();
 			if (alive && force) setRefreshing(true);
 			try {
 				const value = await api.readCurrentQuota({ force });
-				if (alive) setData((prev) => mergeQuotaUpdate(prev, value));
+				if (alive && seq === loadSeq) setData((prev) => mergeQuotaUpdate(prev, value));
 			} catch (error) {
-				if (alive) {
+				if (alive && seq === loadSeq) {
 					const failure = {
 						status: "error",
 						updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
@@ -1773,7 +1775,7 @@ function AgYQuotaPill({ store, api, locale }) {
 					setData((prev) => mergeQuotaUpdate(prev, failure));
 				}
 			} finally {
-				if (alive && force) setRefreshing(false);
+				if (alive && force && seq === loadSeq) setRefreshing(false);
 			}
 		};
 		const isPageHidden = () => typeof document !== "undefined" && document.visibilityState === "hidden";
@@ -1783,6 +1785,8 @@ function AgYQuotaPill({ store, api, locale }) {
 			if (alive) setData(next);
 		});
 		const offAccount = api.subscribeAccountChanged(() => {
+			loadSeq += 1;
+			if (alive) setRefreshing(false);
 			if (alive) setData(api.getCachedCurrentQuota());
 			load(false);
 		});
@@ -1894,8 +1898,17 @@ function createAntigravityClientApi(ctx) {
 	let currentQuotaCache = null;
 	const accountQuotaCache = /* @__PURE__ */ new Map();
 	let activeAccountIdCache = null;
+	let globalQuotaEpoch = 0;
+	let currentQuotaEpoch = 0;
+	const accountQuotaEpochs = /* @__PURE__ */ new Map();
 	const inflightCurrent = /* @__PURE__ */ new Map();
 	const inflightAccount = /* @__PURE__ */ new Map();
+	let inflightListAccounts;
+	const accountEpochFor = (accountId) => accountQuotaEpochs.get(accountId) ?? 0;
+	const clearInflightForAccount = (accountId) => {
+		const prefix = `${accountId}:`;
+		for (const key of inflightAccount.keys()) if (key.startsWith(prefix)) inflightAccount.delete(key);
+	};
 	const emitCurrentQuota = (snapshot) => {
 		currentQuotaCache = snapshot;
 		for (const listener of quotaListeners) listener(snapshot);
@@ -1909,6 +1922,7 @@ function createAntigravityClientApi(ctx) {
 		const prevActive = activeAccountIdCache;
 		activeAccountIdCache = result.activeAccountId;
 		if (prevActive !== null && result.activeAccountId !== prevActive) {
+			currentQuotaEpoch += 1;
 			inflightCurrent.clear();
 			const cachedForNext = accountQuotaCache.get(result.activeAccountId);
 			if (cachedForNext && cachedForNext.status === "ok") emitCurrentQuota(cachedForNext);
@@ -1927,11 +1941,15 @@ function createAntigravityClientApi(ctx) {
 			const existing = inflightCurrent.get(inflightKey);
 			if (existing) return existing;
 			const activeAtStart = activeAccountIdCache;
+			const startGlobalEpoch = globalQuotaEpoch;
+			const startCurrentEpoch = currentQuotaEpoch;
+			const startAccountEpoch = activeAtStart ? accountEpochFor(activeAtStart) : 0;
 			const task = (async () => {
 				const snapshot = await call((face) => face.readQuota?.(req));
-				if (snapshot.status === "ok" && (activeAtStart === null || activeAtStart === activeAccountIdCache)) {
+				const stillCurrent = startGlobalEpoch === globalQuotaEpoch && startCurrentEpoch === currentQuotaEpoch && (activeAtStart === null || activeAtStart === activeAccountIdCache);
+				if (snapshot.status === "ok" && stillCurrent) {
 					emitCurrentQuota(snapshot);
-					if (activeAtStart) emitAccountQuota(activeAtStart, snapshot);
+					if (activeAtStart && accountEpochFor(activeAtStart) === startAccountEpoch) emitAccountQuota(activeAtStart, snapshot);
 				}
 				return snapshot;
 			})().finally(() => {
@@ -1944,12 +1962,15 @@ function createAntigravityClientApi(ctx) {
 			const inflightKey = `${accountId}:${force ? "1" : "0"}`;
 			const existing = inflightAccount.get(inflightKey);
 			if (existing) return existing;
+			const startGlobalEpoch = globalQuotaEpoch;
+			const startAccountEpoch = accountEpochFor(accountId);
 			const task = (async () => {
 				const snapshot = await call((face) => face.readQuota?.({
 					accountId,
 					force
 				}));
-				if (snapshot.status === "ok") {
+				const stillValid = startGlobalEpoch === globalQuotaEpoch && accountEpochFor(accountId) === startAccountEpoch;
+				if (snapshot.status === "ok" && stillValid) {
 					emitAccountQuota(accountId, snapshot);
 					if (activeAccountIdCache === accountId) emitCurrentQuota(snapshot);
 				}
@@ -1988,7 +2009,10 @@ function createAntigravityClientApi(ctx) {
 			};
 		},
 		notifyAccountChanged(options) {
+			inflightListAccounts = void 0;
 			if (options?.invalidate) {
+				globalQuotaEpoch += 1;
+				currentQuotaEpoch += 1;
 				currentQuotaCache = null;
 				accountQuotaCache.clear();
 				inflightCurrent.clear();
@@ -2003,16 +2027,46 @@ function createAntigravityClientApi(ctx) {
 			};
 		},
 		listModels: (force = false) => call((face) => face.listModels?.({ force })),
-		listAccounts: () => call((face) => face.listAccounts?.()).then(observeAccounts),
-		startAccountLogin: (req) => call((face) => face.startAccountLogin?.(req)).then(observeAccounts),
-		importAccountRefreshToken: (req) => call((face) => face.importAccountRefreshToken?.(req)).then(observeAccounts),
-		submitAccountCallback: (callbackUrl) => call((face) => face.submitAccountCallback?.({ callbackUrl })).then(observeAccounts),
-		cancelAccountLogin: () => call((face) => face.cancelAccountLogin?.()).then(observeAccounts),
-		activateAccount: (id) => call((face) => face.activateAccount?.({ id })).then(observeAccounts),
-		removeAccount: (id) => call((face) => face.removeAccount?.({ id })).then((res) => {
+		listAccounts() {
+			if (inflightListAccounts) return inflightListAccounts;
+			const task = call((face) => face.listAccounts?.()).then(observeAccounts).finally(() => {
+				if (inflightListAccounts === task) inflightListAccounts = void 0;
+			});
+			inflightListAccounts = task;
+			return task;
+		},
+		startAccountLogin: (req) => {
+			inflightListAccounts = void 0;
+			return call((face) => face.startAccountLogin?.(req)).then(observeAccounts);
+		},
+		importAccountRefreshToken: (req) => {
+			inflightListAccounts = void 0;
+			return call((face) => face.importAccountRefreshToken?.(req)).then(observeAccounts);
+		},
+		submitAccountCallback: (callbackUrl) => {
+			inflightListAccounts = void 0;
+			return call((face) => face.submitAccountCallback?.({ callbackUrl })).then(observeAccounts);
+		},
+		cancelAccountLogin: () => {
+			inflightListAccounts = void 0;
+			return call((face) => face.cancelAccountLogin?.()).then(observeAccounts);
+		},
+		activateAccount: (id) => {
+			inflightListAccounts = void 0;
+			return call((face) => face.activateAccount?.({ id })).then(observeAccounts);
+		},
+		removeAccount: (id) => {
+			inflightListAccounts = void 0;
+			accountQuotaEpochs.set(id, accountEpochFor(id) + 1);
 			accountQuotaCache.delete(id);
-			return observeAccounts(res);
-		}),
+			clearInflightForAccount(id);
+			return call((face) => face.removeAccount?.({ id })).then((res) => {
+				accountQuotaEpochs.set(id, accountEpochFor(id) + 1);
+				accountQuotaCache.delete(id);
+				clearInflightForAccount(id);
+				return observeAccounts(res);
+			});
+		},
 		installCli: () => call((face) => face.installCli?.(), 18e4),
 		getStorageStats: () => call((face) => face.getStorageStats?.()),
 		maintainStorage: (action) => call((face) => face.maintainStorage?.({ action }), 13e4)

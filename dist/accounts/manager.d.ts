@@ -37,6 +37,7 @@ export declare class AccountsManager {
     private file;
     private auth;
     private login;
+    private startingLogin;
     private importing;
     private authReset?;
     private disposed;

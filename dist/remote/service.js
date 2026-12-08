@@ -75,6 +75,8 @@ export function registerAntigravityRemote(ctx) {
 }
 export class AntigravityRemoteService extends TypertRemoteService {
     _entries = new Map();
+    _storageLocks = new Map();
+    _installInflight;
     _options;
     constructor(ctx, options) {
         super(ctx, REMOTE_SERVICE_NAME);
@@ -135,7 +137,17 @@ export class AntigravityRemoteService extends TypertRemoteService {
         return this._options.listModels(parsed?.force === true);
     }
     async installCli() {
-        return this._options.installCli();
+        if (this._installInflight)
+            return this._installInflight;
+        const run = this._options.installCli();
+        this._installInflight = run;
+        try {
+            return await run;
+        }
+        finally {
+            if (this._installInflight === run)
+                this._installInflight = undefined;
+        }
     }
     /* ── CLI 会话磁盘存储统计与维护 RPC ──────────────────────────────── */
     async getStorageStats() {
@@ -143,16 +155,9 @@ export class AntigravityRemoteService extends TypertRemoteService {
         if (!cli) {
             return { status: 'error', count: 0, totalSize: '0 B', message: '未找到官方 agy CLI' };
         }
+        let account;
         try {
-            const account = this.resolveAccount();
-            const cliHome = account.system ? undefined : account.home;
-            const summary = await fetchAgyConversationsSummary(cli.run, cli.cliPath, cliHome);
-            return {
-                status: 'ok',
-                count: summary.count,
-                totalSize: summary.totalSize,
-                ...(summary.backupsSize ? { backupsSize: summary.backupsSize } : {}),
-            };
+            account = this.resolveAccount();
         }
         catch (error) {
             return {
@@ -162,6 +167,43 @@ export class AntigravityRemoteService extends TypertRemoteService {
                 message: redactSensitiveText(error instanceof Error ? error.message : String(error)),
             };
         }
+        let lock = this.storageLockFor(account.id);
+        // 若同账号正在执行维护写操作，先等维护完成再读，避免与 compact/clean 争抢 SQLite 会话库。
+        while (lock.maintenanceCount > 0) {
+            await lock.maintenanceTail;
+            lock = this.storageLockFor(account.id);
+        }
+        if (lock.statsInflight)
+            return lock.statsInflight;
+        const run = (async () => {
+            try {
+                const cliHome = account.system ? undefined : account.home;
+                const summary = await fetchAgyConversationsSummary(cli.run, cli.cliPath, cliHome);
+                return {
+                    status: 'ok',
+                    count: summary.count,
+                    totalSize: summary.totalSize,
+                    ...(summary.backupsSize ? { backupsSize: summary.backupsSize } : {}),
+                };
+            }
+            catch (error) {
+                return {
+                    status: 'error',
+                    count: 0,
+                    totalSize: '0 B',
+                    message: redactSensitiveText(error instanceof Error ? error.message : String(error)),
+                };
+            }
+        })();
+        lock.statsInflight = run;
+        try {
+            return await run;
+        }
+        finally {
+            if (lock.statsInflight === run)
+                lock.statsInflight = undefined;
+            this.pruneStorageLock(account.id, lock);
+        }
     }
     async maintainStorage(request) {
         const parsed = parseMaintainStorageRequest(request);
@@ -169,8 +211,29 @@ export class AntigravityRemoteService extends TypertRemoteService {
         if (!cli) {
             return { status: 'error', count: 0, totalSize: '0 B', message: '未找到官方 agy CLI' };
         }
+        let account;
         try {
-            const account = this.resolveAccount();
+            account = this.resolveAccount();
+        }
+        catch (error) {
+            return {
+                status: 'error',
+                count: 0,
+                totalSize: '0 B',
+                message: redactSensitiveText(error instanceof Error ? error.message : String(error)),
+            };
+        }
+        const lock = this.storageLockFor(account.id);
+        const previous = lock.maintenanceTail;
+        let release;
+        const current = new Promise((resolve) => { release = resolve; });
+        const nextTail = previous.then(() => current);
+        lock.maintenanceTail = nextTail;
+        lock.maintenanceCount += 1;
+        try {
+            await previous;
+            if (lock.statsInflight)
+                await lock.statsInflight.catch(() => undefined);
             const cliHome = account.system ? undefined : account.home;
             const outcome = await maintainAgyConversations(cli.run, cli.cliPath, parsed.action, cliHome);
             this._options.log?.info(`antigravity-acp: 会话存储维护完成（action=${parsed.action}，账号=${account.id}，剩余=${outcome.summary.count}/${outcome.summary.totalSize}）`);
@@ -189,6 +252,11 @@ export class AntigravityRemoteService extends TypertRemoteService {
                 totalSize: '0 B',
                 message: redactSensitiveText(error instanceof Error ? error.message : String(error)),
             };
+        }
+        finally {
+            lock.maintenanceCount -= 1;
+            release();
+            this.pruneStorageLock(account.id, lock);
         }
     }
     /* ── 套餐额度 RPC ────────────────────────────────────────────────── */
@@ -241,6 +309,19 @@ export class AntigravityRemoteService extends TypertRemoteService {
             this._entries.set(key, entry);
         }
         return entry;
+    }
+    storageLockFor(accountId) {
+        let lock = this._storageLocks.get(accountId);
+        if (!lock) {
+            lock = { maintenanceTail: Promise.resolve(), maintenanceCount: 0 };
+            this._storageLocks.set(accountId, lock);
+        }
+        return lock;
+    }
+    pruneStorageLock(accountId, lock) {
+        if (lock.maintenanceCount === 0 && !lock.statsInflight && this._storageLocks.get(accountId) === lock) {
+            this._storageLocks.delete(accountId);
+        }
     }
     async finalizeQuota(result, request, requestedId, accountId) {
         if (requestedId === undefined && this._options.accounts.active().id !== accountId) {
