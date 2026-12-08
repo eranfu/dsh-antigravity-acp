@@ -380,6 +380,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     let closing: Promise<void> | undefined
     const old: RetiredAdapter = {
       continueParked: adapter.continueParked.bind(adapter),
+      handoffParked: adapter.handoffParked.bind(adapter),
       finishConversation: adapter.finishConversation.bind(adapter),
       close: (fromRoot = false) => {
         closing ??= Promise.resolve().then(async () => {

@@ -290,7 +290,12 @@ export function hasMatchingTailOutputWithNewInput(
   if (outputHash(blocks) !== expectedOutputHash) return false
 
   const tail = messages.slice(tailStart)
-  if (tail.some((message) => message.role === 'tool')) return false
+  // [dsh-bundle-antigravity-acp 2026-12-08 -06:00] 现象：宿主在工具步骤后同时触发 compaction/prune 与历史注入退休，
+  // 若消息总条数缩减至 <= sentCount 且无 compact-checkpoint，旧实现一刀切拒绝所有含 role=tool 的尾部，导致回落为
+  // 「没有严格追加的新输入」而判死会话。选择：仅放行全部精确匹配该已校验 assistant 段 tool-call 的工具结果，
+  // 孤立或未匹配的工具结果仍返回 false 保持 fail-closed。验证：临时回归覆盖 prune+缩减匹配工具结果与伪造 toolCallId。
+  const emittedCallIds = emittedToolCallIds(messages.slice(assistantStart, tailStart))
+  if (tail.some((message) => message.role === 'tool' && !emittedCallIds.has(String(message.toolCallId)))) return false
   return incrementalMessages(messages, tailStart).length > 0
 }
 

@@ -34,11 +34,12 @@ import type { CatalogStore } from './catalog-store.js'
 import type { ResolvedAccount } from '../accounts/types.js'
 import { AGY_ROUTING_ERROR, applySessionSelection, enforceDefaultAgentMode, selectionNeedsUpdate } from './model-router.js'
 import { assertRequestedAccountReady, readRequestedAccount, readRequestedRoute, resolveRequestedAccount } from './request-account.js'
-import { SessionCoordinator } from './session-coordinator.js'
+import { evaluateRecordContinuity, SessionCoordinator } from './session-coordinator.js'
 import type { EvaluatedRecord, LiveSession, TurnDeliveryOutcome } from './session-coordinator.js'
 import {
   ContinuationState,
   incrementalMessages,
+  isUserTaskInput,
   messageSourceKind,
   reusableSessionKey,
   rotateContinuation,
@@ -49,7 +50,7 @@ import {
   systemMessagesDigest,
 } from './session-reuse.js'
 import type { SessionStore } from './session-store.js'
-import type { ReloadState } from './reload-handoff.js'
+import type { ReloadState, RetiredHandoffResult } from './reload-handoff.js'
 import {
   buildDeltaPrompt,
   buildFullPrompt,
@@ -152,11 +153,14 @@ interface RoundAccount {
 }
 
 interface PendingCancel {
+  readonly chatKey: string | undefined
   readonly turn: PromptTurn
   readonly link: AgentLink
   readonly sessionId: string
   readonly promise: Promise<void>
   readonly timer: ReturnType<typeof setTimeout> | undefined
+  readonly closeSession: () => Promise<void>
+  resetFresh: boolean
 }
 
 interface InflightDiscovery {
@@ -396,9 +400,24 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         handedOff = true
         return
       }
-      const continuation = this.#options.reload && reusableSessionKey(options) !== undefined
-        ? this.#takeRetiredContinuation(lockKey, options, round)
-        : undefined
+      let continuation: AsyncIterable<StreamChunk> | undefined
+      if (this.#options.reload && reusableSessionKey(options) !== undefined) {
+        const retired = await this.#resolveRetiredHandoff(lockKey, options, round)
+        if (this.#retirement || this.#disposed) throw new LlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
+        if (options.signal?.aborted) {
+          yield {
+            type: 'finish',
+            reason: { kind: 'aborted', failure: { code: AGY_TURN_ERROR.ABORTED, message: 'Antigravity ACP 请求在等待热更新前挂起回合收尾时被取消' } },
+          }
+          handedOff = true
+          return
+        }
+        if (retired?.kind === 'continue') {
+          continuation = retired.stream
+        } else if (retired?.kind === 'handoff' && retired.resetFresh) {
+          this.#coordinator.drop(lockKey, true, { allowFreshRetry: true })
+        }
+      }
       for await (const chunk of continuation ?? this.#streamSerialized(lockKey, options, round)) {
         if (chunk.type === 'finish') handedOff = true
         yield chunk
@@ -434,11 +453,41 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     }
   }
 
-  #takeRetiredContinuation(key: string, options: GenerateOptions, round: RoundAccount): AsyncIterable<StreamChunk> | undefined {
-    for (const old of this.#options.reload!.retired) {
-      const continuation = old.continueParked(key, options, this.#imageOptions(options.signal), round.account.id, round.account.dir, round.account.revision)
-      if (continuation) return continuation
+  async #resolveRetiredHandoff(
+    key: string,
+    options: GenerateOptions,
+    round: RoundAccount,
+  ): Promise<RetiredHandoffResult | undefined> {
+    let handoff: { resetFresh: boolean; reason?: string } | undefined
+    for (const old of [...this.#options.reload!.retired]) {
+      if (typeof old.handoffParked === 'function') {
+        const result = await old.handoffParked(
+          key,
+          options,
+          this.#imageOptions(options.signal),
+          round.account.id,
+          round.account.dir,
+          round.account.revision,
+        )
+        if (!result) continue
+        if (result.kind === 'continue') return result
+        handoff = {
+          resetFresh: (handoff?.resetFresh ?? false) || result.resetFresh,
+          reason: handoff?.reason ?? result.reason,
+        }
+        continue
+      }
+      const stream = old.continueParked(
+        key,
+        options,
+        this.#imageOptions(options.signal),
+        round.account.id,
+        round.account.dir,
+        round.account.revision,
+      )
+      if (stream) return { kind: 'continue', stream }
     }
+    return handoff ? { kind: 'handoff', ...handoff } : undefined
   }
 
   continueParked(key: string, options: GenerateOptions, images: ImageContentOptions, accountId: string, accountDir?: string, revision?: number): AsyncIterable<StreamChunk> | undefined {
@@ -448,10 +497,200 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     const tail = trailingToolResults(options.messages, active.continuation)
     if (active.account.id !== accountId || active.account.dir !== accountDir || active.account.revision !== revision
       || !matchesParkedCalls(active.turn, tail, this.#bridge) || !active.continuation.accepts(options, tail.length)) {
-      // Do not open another prompt over an existing in-flight ACP session with an unproven match.
+      // Synchronous callers cannot await cancel settlement before handing off to a new prompt.
       throw new LlmError('无法验证热更新前挂起回合的账号或工具结果。', AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
     }
     return this.#continueRetired(key, active, options, tail, images)
+  }
+
+  /**
+   * [dsh-bundle-antigravity-acp 2026-12-08 -06:00] 退休实例在热更新排空期间遇到合法输入偏离时，
+   * 安全取消并排空旧挂起回合，再移交新实例按正常 `#runNewRound` 接管。
+   *
+   * 现象与证据：在线热更新进入 `reload.retired` 排空期后，两次真机长对话在步骤间触发
+   * `无法验证热更新前挂起回合的账号或工具结果。`（`AGY_SESSION_UNRECOVERABLE`）直接中断整轮：
+   * (1) 编排器同账号半路从执行模型升级切到规划模型（`routeFingerprint` 变化致 `continuation.accepts()` 为假）；
+   * (2) 宿主触发 `compaction/prune` 裁剪早期工具结果导致前缀哈希变化（同路由仍致 `accepts()` 为假）。
+   * 原因：旧 `continueParked` 把所有不匹配一刀切硬抛 `SESSION_UNRECOVERABLE`，既未区分合法偏离
+   * （切模型/档位、上下文压缩/裁剪、步间新任务/转向输入、切账号/重登录）与非法请求，也缺少跨代等待
+   * 旧 `session/cancel` 收敛并关闭旧进程会话句柄的机制。
+   * 选择：新增异步 `handoffParked`（保留 `continueParked` 兼容旧代退休实例）：精确匹配仍原地续轮；
+   * 不匹配时先复用 `evaluateRecordContinuity({ ...live, cancelled: true })` 与身份/任务输入校验做
+   * 无副作用预判——非法请求（伪造 toolCallId、system 变化、同 revision 异常 dir、陈旧重复前缀、
+   * 仅含被动宿主上下文而无工具结果或任务输入）仍直接 fail-closed 且不破坏原挂起回合；合法偏离则先
+   * `abort` 旧回合、等待 `pendingCancel` 收敛（使 `onPromptSettled` 落盘 `cancelled: true`）并
+   * 关闭旧链路上的 ACP 会话，再交还新实例走 `session/resume` + `session/set_config_option` 或
+   * `reset-fresh` 接管，同时对前一次取消未决的 `pendingCancel` 串行等待，避免新旧进程并发写同一会话。
+   * 验证：临时回归覆盖 15 项场景（切模型/档位、compaction/prune、步间转向、切账号/重登录、
+   * 各类非法不匹配 fail-closed、等待取消期间 abort、取消超时、双会话并发排空、旧代兼容与 `finishConversation` 竞态）
+   * 及仓库 `typecheck` / `build` / 单元测试；真实在线多代热更新仍需实机观测。
+   */
+  async handoffParked(
+    key: string,
+    options: GenerateOptions,
+    images: ImageContentOptions,
+    accountId: string,
+    accountDir?: string,
+    revision?: number,
+  ): Promise<RetiredHandoffResult | undefined> {
+    if (!this.#retirement || this.#disposed || options.signal?.aborted) return undefined
+
+    const active = this.#turnsByKey.get(key)
+    if (!active || active.turn.terminated || active.turn.promptSettled) {
+      const pending = this.#findPendingCancelByKey(key)
+      if (!pending) return undefined
+      await this.#awaitRetiredCancelAndRelease(key, pending, options.signal)
+      return { kind: 'handoff', resetFresh: pending.resetFresh }
+    }
+
+    const tail = trailingToolResults(options.messages, active.continuation)
+    const sameAccountId = active.account.id === accountId
+    const sameAccountRevision = active.account.revision === revision
+    const sameAccountDir = active.account.dir === accountDir
+    if (
+      sameAccountId
+      && sameAccountDir
+      && sameAccountRevision
+      && matchesParkedCalls(active.turn, tail, this.#bridge)
+      && active.continuation.accepts(options, tail.length)
+    ) {
+      return { kind: 'continue', stream: this.#continueRetired(key, active, options, tail, images) }
+    }
+
+    const plan = this.#planRetiredHandoff(key, active, options, accountId, accountDir, revision)
+    if (!plan.allow) {
+      throw new LlmError('无法验证热更新前挂起回合的账号或工具结果。', AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
+    }
+
+    this.#options.log?.info(
+      `antigravity-acp: 热更新排空期间输入已偏离挂起回合（${plan.reason}），安全终止旧回合并移交新实例接管`,
+    )
+    await this.#abortRetiredAndRelease(key, active, plan.resetFresh, options.signal)
+    return { kind: 'handoff', resetFresh: plan.resetFresh, reason: plan.reason }
+  }
+
+  #planRetiredHandoff(
+    key: string,
+    active: ActiveConversation,
+    options: GenerateOptions,
+    accountId: string,
+    accountDir?: string,
+    revision?: number,
+  ): { readonly allow: true; readonly resetFresh: boolean; readonly reason: string } | { readonly allow: false } {
+    const sameAccountId = active.account.id === accountId
+    const sameAccountRevision = active.account.revision === revision
+    const sameAccountDir = active.account.dir === accountDir
+
+    // 同一账号同一 revision 下目录突变为非法身份不一致，必须 fail-closed。
+    if (sameAccountId && sameAccountRevision && !sameAccountDir) {
+      return { allow: false }
+    }
+
+    const live = this.#coordinator.getLive(key)
+    if (!live) return { allow: false }
+
+    if (!sameAccountId) {
+      return { allow: true, resetFresh: true, reason: '账号已切换' }
+    }
+    if (!sameAccountRevision) {
+      return { allow: true, resetFresh: true, reason: '账号已重新登录' }
+    }
+
+    const check = evaluateRecordContinuity(
+      { ...live, cancelled: true },
+      options,
+      this.#cwd,
+      accountId,
+    )
+    if (!check.ok) {
+      if (check.kind === 'reset-fresh') {
+        return { allow: true, resetFresh: true, reason: check.reason }
+      }
+      return { allow: false }
+    }
+
+    const startIndex = check.deltaStartIndex ?? live.sentCount
+    const skipToolResults = shouldSkipToolResultsForRecord(options.messages, startIndex, true)
+    const delta = incrementalMessages(options.messages, startIndex, { skipToolResults })
+    const hasVerifiedToolResult = !skipToolResults && delta.some((message) => message.role === 'tool')
+    const hasTaskInput = delta.some((message) => isUserTaskInput(message))
+    if (!hasVerifiedToolResult && !hasTaskInput) {
+      return { allow: false }
+    }
+
+    const resumeEnabled = this.#options.readSettings().resumeSessions !== false
+    const reason = check.needsConfigUpdate
+      ? '同账号模型或思考档位已切换'
+      : (hasTaskInput ? '收到步间新任务/转向输入' : '工具续轮状态已偏离')
+    return { allow: true, resetFresh: !resumeEnabled, reason }
+  }
+
+  async #abortRetiredAndRelease(
+    key: string,
+    active: ActiveConversation,
+    resetFresh: boolean,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    this.#activeStreams += 1
+    try {
+      const sessionId = active.turn.sessionId
+      const link = active.link
+      if (resetFresh) {
+        // 先解除退休协调器内存映射（保留 store 中的 inFlight: true），防止后续 onPromptSettled 写回旧账号/旧 revision 的可恢复条目。
+        this.#coordinator.drop(key, false)
+      }
+      active.turn.abort('热更新后输入已偏离挂起回合，放弃旧回合交由新实例接管')
+      this.#cleanupActive(key, active)
+      const pending = this.#pendingCancels.get(sessionId) ?? this.#findPendingCancelByKey(key)
+      if (pending) {
+        if (resetFresh) pending.resetFresh = true
+        await withAbort(
+          pending.promise,
+          signal,
+          'Antigravity ACP 请求在等待热更新前挂起回合取消确认时被取消',
+        )
+        this.#releaseRetiredConversation(key)
+        await pending.closeSession()
+      } else {
+        this.#releaseRetiredConversation(key)
+        await this.#closeSessionQuietly(link, sessionId)
+      }
+    } finally {
+      this.#activeStreams -= 1
+      this.#checkRetirement()
+    }
+  }
+
+  async #awaitRetiredCancelAndRelease(
+    key: string,
+    pending: PendingCancel,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    this.#activeStreams += 1
+    try {
+      await withAbort(
+        pending.promise,
+        signal,
+        'Antigravity ACP 请求在等待热更新前挂起回合取消确认时被取消',
+      )
+      this.#releaseRetiredConversation(key)
+      await pending.closeSession()
+    } finally {
+      this.#activeStreams -= 1
+      this.#checkRetirement()
+    }
+  }
+
+  #releaseRetiredConversation(key: string): void {
+    this.#coordinator.drop(key, false)
+    this.#bridge.releaseScope(key)
+  }
+
+  #findPendingCancelByKey(key: string): PendingCancel | undefined {
+    for (const pending of this.#pendingCancels.values()) {
+      if (pending.chatKey === key) return pending
+    }
+    return undefined
   }
 
   async *#continueRetired(key: string, active: ActiveConversation, options: GenerateOptions, tail: readonly RequestMessage[], images: ImageContentOptions): AsyncGenerator<StreamChunk> {
@@ -471,6 +710,13 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           current.turn.abort('消费者提前关闭流，取消未完成回合')
         } else if (!active.turn.terminated && !active.turn.promptSettled) {
           active.turn.abort('消费者提前关闭流，取消未完成回合')
+        }
+      }
+      if (!this.#turnsByKey.has(key)) {
+        const live = this.#coordinator.drop(key, false)
+        this.#bridge.releaseScope(key)
+        if (live && !this.#pendingCancels.has(live.sessionId)) {
+          await this.#closeSessionQuietly(live.link, live.sessionId)
         }
       }
       this.#activeStreams -= 1
@@ -1272,10 +1518,16 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       }
     }
 
+    let closePromise: Promise<void> | undefined
+    const closeSession = (): Promise<void> => {
+      closePromise ??= this.#closeSessionQuietly(link, sessionId)
+      return closePromise
+    }
+
     const forceReclaim = async (): Promise<void> => {
       dropLiveOnTimeout()
       if (!link.closed && this.#hasOtherActiveTurnsOnLink(link, sessionId)) {
-        await this.#closeSessionQuietly(link, sessionId)
+        await closeSession()
       } else {
         await this.#recycleLinkQuietly(link)
       }
@@ -1286,7 +1538,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         if (this.#pendingCancels.get(sessionId)?.turn === turn) this.#pendingCancels.delete(sessionId)
         this.#notifyIdleIfUnused(link)
       })
-      this.#pendingCancels.set(sessionId, { turn, link, sessionId, promise, timer: undefined })
+      this.#pendingCancels.set(sessionId, { chatKey, turn, link, sessionId, promise, timer: undefined, closeSession, resetFresh: false })
       return
     }
 
@@ -1298,6 +1550,14 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         finished = true
         if (timer) { clearTimeout(timer); timer = undefined }
         if (this.#pendingCancels.get(sessionId)?.turn === turn) this.#pendingCancels.delete(sessionId)
+        if (this.#retirement && !this.#disposed && chatKey !== undefined) {
+          const live = this.#coordinator.getLive(chatKey)
+          if (live?.sessionId === sessionId) {
+            this.#coordinator.drop(chatKey, false)
+            this.#bridge.releaseScope(chatKey)
+          }
+          void closeSession()
+        }
         this.#notifyIdleIfUnused(link)
         resolve()
       }
@@ -1312,7 +1572,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       }, graceMs)
       timer.unref?.()
     })
-    this.#pendingCancels.set(sessionId, { turn, link, sessionId, promise, timer })
+    this.#pendingCancels.set(sessionId, { chatKey, turn, link, sessionId, promise, timer, closeSession, resetFresh: false })
   }
 
   #resolvePendingCancel(turn: PromptTurn): void {

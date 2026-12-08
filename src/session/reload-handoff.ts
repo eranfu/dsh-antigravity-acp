@@ -32,8 +32,13 @@ export function isManagedUpgrade(): boolean {
   return currentManagedUpgrade() !== undefined
 }
 
+export type RetiredHandoffResult =
+  | { readonly kind: 'continue'; readonly stream: AsyncIterable<StreamChunk> }
+  | { readonly kind: 'handoff'; readonly resetFresh: boolean; readonly reason?: string }
+
 export interface RetiredAdapter {
   continueParked(key: string, options: GenerateOptions, images: ImageContentOptions, accountId: string, accountDir?: string, revision?: number): AsyncIterable<StreamChunk> | undefined
+  handoffParked?(key: string, options: GenerateOptions, images: ImageContentOptions, accountId: string, accountDir?: string, revision?: number): Promise<RetiredHandoffResult | undefined>
   finishConversation(sessionId: string): void
   close(fromRoot?: boolean): Promise<void>
 }
