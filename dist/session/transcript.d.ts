@@ -12,6 +12,7 @@ export declare const MID_TURN_EVENTS_NOTICE_TEXT = "\u4EE5\u4E0B\u662F\u672C\u6B
 export declare const TOOL_POLICY_TEXT: string;
 export declare const HISTORY_NOTICE_TEXT: string;
 export declare const CURRENT_REQUEST_NOTICE_TEXT: string;
+export declare const MID_TURN_CURRENT_REQUEST_NOTICE_TEXT: string;
 export type ImageReader = (ref: ImageAttachmentRef, signal?: AbortSignal) => Promise<StoredImageAttachment>;
 export interface ImageContentOptions {
     readImage?: ImageReader;
@@ -20,20 +21,20 @@ export interface ImageContentOptions {
 }
 export declare function hasPriorConversation(messages: readonly RequestMessage[]): boolean;
 /**
- * 判断消息历史里是否存在归属当前 provider 的已交付回复。
+ * 判断消息历史里是否存在归属当前 provider（或同一账号关联的 `antigravityRoute`，如 `agy-<slug>`）的已交付回复。
  *
- * - 若老会话此前全部回复都来自其它 provider（例如 DeepSeek / Qwenwork），首次切入
- *   Antigravity ACP 时本地不可能存在 ACP 映射，应返回 `false` 让协调器平滑 `reset-fresh`；
- * - 若已有当前 provider 的回复（或无 provider 标注的历史/测试消息），返回 `true` 继续走映射恢复校验。
+ * - 若老会话此前全部回复都来自其它 provider（例如 DeepSeek / Qwenwork 或另一条 `agy-*` 账号路由），首次切入
+ *   当前 Antigravity 路由时本地不可能存在匹配的 ACP 映射，应返回 `false` 让协调器平滑 `reset-fresh`；
+ * - 若已有当前 provider/route 的回复（或无 provider 标注的历史/测试消息），返回 `true` 继续走映射恢复校验。
  */
-export declare function hasPriorProviderConversation(messages: readonly RequestMessage[], provider: string): boolean;
+export declare function hasPriorProviderConversation(messages: readonly RequestMessage[], provider: string | readonly string[]): boolean;
 /**
- * 最近一条 assistant 回复是否**明确**来自其它 provider（`source.provider` 为非空字符串且不等于当前 provider）。
+ * 最近一条 assistant 回复是否**明确**来自其它 provider（`source.provider` 为非空字符串且不属于当前 provider/route）。
  *
  * 用于 Gemini → 其它 provider → Gemini 的切回：期间 ACP 会话从未看到外部回复，即使映射缺失也可以安全
  * `reset-fresh` 冷重放。来源不明（无 source / 空 provider）一律返回 `false`，保留原有不可恢复保护。
  */
-export declare function lastAssistantFromOtherProvider(messages: readonly RequestMessage[], provider: string): boolean;
+export declare function lastAssistantFromOtherProvider(messages: readonly RequestMessage[], provider: string | readonly string[]): boolean;
 export declare function encodeMessage(message: RequestMessage): string;
 export declare function latestUserRequest(messages: readonly RequestMessage[]): RequestMessage | undefined;
 export declare function currentRequestBlock(messages: readonly RequestMessage[]): ContentBlock | undefined;

@@ -11,6 +11,7 @@ import { LlmError } from '@deepseek-ai/dsh-llm';
 import { hasVerifiedIsolatedSignIn } from '../accounts/isolation.js';
 /** `GenerateOptions` 上的扩展字段名（不属于上游 `@deepseek-ai/dsh-llm` 契约）。 */
 export const REQUEST_ACCOUNT_FIELD = 'antigravityAccount';
+export const REQUEST_ROUTE_FIELD = 'antigravityRoute';
 /**
  * [antigravity-acp team 2026-12-07 -06:00] 失败码必须是 `AUTH`。
  *
@@ -59,6 +60,12 @@ export function readRequestedAccount(options) {
         ...(revision === undefined ? {} : { revision }),
         ...(label === undefined ? {} : { label }),
     };
+}
+/** 读取账号插件透传的本轮外部路由 provider ID（如 `agy-<slug>`），用于跨进程恢复时匹配 `assistant.source.provider`。 */
+export function readRequestedRoute(options) {
+    if (!options || typeof options !== 'object')
+        return undefined;
+    return readString(options[REQUEST_ROUTE_FIELD]);
 }
 /**
  * 把请求级账号展开为本插件内部统一的 `ResolvedAccount`。

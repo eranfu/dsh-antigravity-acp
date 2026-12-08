@@ -68,6 +68,25 @@ export declare function hasMatchingTailOutputWithNewInput(messages: readonly Req
 export declare function outputHash(blocks: readonly ContentBlock[]): string;
 export declare function outputMatches(fresh: readonly RequestMessage[], expected: string | undefined): boolean;
 export declare function looksLikeInterruptedTurn(fresh: readonly RequestMessage[], expected: string | undefined): boolean;
+/** 提取 `fresh` 中已交付 assistant 消息发出的全部 `tool-call` ID。 */
+export declare function emittedToolCallIds(fresh: readonly RequestMessage[]): Set<string>;
+/**
+ * [antigravity-acp team 2026-12-07 -06:00] 判定取消后的会话续接是否需要跳过 `tool` 结果。
+ *
+ * 现象：编排器在同一 Google 账号上把第 1 步交给规划模型、第 2 步切到执行模型时，第 1 步挂起的 MCP
+ * 工具等待因路由指纹中的模型变化被 `PromptTurn.abort` 主动取消并置 `cancelled = true`；紧接着同一回合
+ * 的第 2 步进入 `#runNewRound`，旧逻辑对所有 `cancelled === true` 一刀切 `skipToolResults: true`，
+ * 把尚未送达 ACP 的工具结果全数滤空，直接报 `AGY_SESSION_UNRECOVERABLE（没有可发送的增量消息）`
+ * （若同一步恰好夹带宿主注入消息，则会把工具结果静默吞掉只发注入消息）。
+ * 证据：真机编排器回合事件与 `agy acp` 实测（`docs/claims.md` #48：`session/prompt` 在途挂起期间调用
+ * `session/set_config_option` 虽返回新模型，但当前 `session/prompt` 仍按启动时模型计费执行；必须先
+ * `session/cancel` 结束挂起回合，再原位切换模型并把待回喂的工具结果作为增量 `session/prompt` 发出）。
+ * 选择：仅当 `cancelled === true` 且 `fresh` 中存在**无法匹配本记录刚发出的 `tool-call`** 的孤立工具结果时
+ * 才跳过 `tool` 消息；若每条 `tool` 结果都精确对应本记录已校验的 `assistant` 工具调用（即该结果正是刚被取消
+ * 的挂起调用的真实回包），则保留并随增量消息一并送达同一 ACP 会话。
+ * 验证：临时回归用例覆盖「编排器半路切模型保留工具结果（有/无宿主注入）」「孤立取消工具结果仍跳过」及真机双模型续接。
+ */
+export declare function shouldSkipToolResultsForRecord(messages: readonly RequestMessage[], deltaStartIndex: number, cancelled: boolean | undefined): boolean;
 export declare function incrementalMessages(messages: readonly RequestMessage[], sentCount: number, options?: {
     skipToolResults?: boolean;
 }): RequestMessage[];

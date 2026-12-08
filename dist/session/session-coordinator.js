@@ -1,5 +1,5 @@
 import { findModelSelector } from './model-router.js';
-import { coreMessages, corePrefixHash, developerMessageDigests, hasCompactionCheckpoint, hasMatchingTailOutputWithNewInput, incrementalMessages, looksLikeInterruptedTurn, outputHash, outputMatches, prefixHash, prefixMatches, resolveDeveloperRetirementOffset, ROUTE_FINGERPRINT_VERSION, routeBaseFingerprint, routeFingerprint, routeSystemFingerprint, systemMessagesDigest, toolsDigest, } from './session-reuse.js';
+import { coreMessages, corePrefixHash, developerMessageDigests, emittedToolCallIds, hasCompactionCheckpoint, hasMatchingTailOutputWithNewInput, incrementalMessages, looksLikeInterruptedTurn, outputHash, outputMatches, prefixHash, prefixMatches, resolveDeveloperRetirementOffset, ROUTE_FINGERPRINT_VERSION, routeBaseFingerprint, routeFingerprint, routeSystemFingerprint, shouldSkipToolResultsForRecord, systemMessagesDigest, toolsDigest, } from './session-reuse.js';
 /**
  * 内存与磁盘共用的纯校验函数。
  */
@@ -64,6 +64,14 @@ export function evaluateRecordContinuity(record, options, cwd, currentAccountId)
         }
         return { ok: false, kind: 'unrecoverable', reason: '上一轮输出已变化或来自其他会话' };
     }
+    // [antigravity-acp team 2026-12-07 -06:00] 取消态下若历史出现了与本记录输出不符的 assistant 回复
+    // （例如编排器第 1 步由本 Google 账号挂起工具、第 2 步切到 Codex 产出了新 assistant 回复、第 3 步或下一轮
+    // 再切回本账号），原 ACP 会话并未见过中间外部步骤，必须走 `reset-fresh` 完整保留历史，不能盲目复用把中间回复丢掉，
+    // 也不能在半路无新用户消息时落入「没有可发送的增量消息」。无新增 assistant 或仅含本记录刚发出的那段输出时照常原位复用。
+    // 验证：临时回归用例覆盖「跨服务方中间步骤切回触发 reset-fresh」与「同账号切模型原位复用」。
+    if (record.cancelled === true && fresh.some((message) => message.role === 'assistant') && !outputMatches(fresh, record.outputHash)) {
+        return { ok: false, kind: 'reset-fresh', reason: '取消后历史包含未同步的助手回复，按新会话继续（历史保留）' };
+    }
     // [dsh-antigravity-acp 2026-12-07 -06:00] 迟到的工具结果按增量消息续接，不再判死对话。
     // 现象：`ask_user_question` 等需要人回答的工具超过 agy 对单次 MCP tools/call 的 3 分钟硬上限
     // （agy transcript：`MCP tool call to server "dsh-tools_…" timed out after 3m0s`），agy 判该调用失败后
@@ -73,21 +81,14 @@ export function evaluateRecordContinuity(record, options, cwd, currentAccountId)
     // 增量消息发回同一 ACP 会话；来源不明的工具结果仍判 unrecoverable，避免把别处的结果混入会话。
     // 验证：本次在 fork 内以 evaluateRecordContinuity 单测覆盖「迟到结果续接 / 陌生结果仍拒绝」两种输入。
     if (record.cancelled !== true && fresh.some((message) => message.role === 'tool')) {
-        const emittedCallIds = new Set();
-        for (const message of fresh) {
-            if (message.role !== 'assistant')
-                continue;
-            for (const block of message.content) {
-                if (block.type === 'tool-call')
-                    emittedCallIds.add(String(block.id));
-            }
-        }
+        const emittedCallIds = emittedToolCallIds(fresh);
         const allLate = fresh.every((message) => message.role !== 'tool' || emittedCallIds.has(String(message.toolCallId)));
         if (!allLate) {
             return { ok: false, kind: 'unrecoverable', reason: '新增消息包含未匹配的工具结果' };
         }
     }
-    if (incrementalMessages(options.messages, deltaStartIndex, { skipToolResults: record.cancelled === true }).length === 0) {
+    const skipToolResults = shouldSkipToolResultsForRecord(options.messages, deltaStartIndex, record.cancelled);
+    if (incrementalMessages(options.messages, deltaStartIndex, { skipToolResults }).length === 0) {
         return { ok: false, kind: 'unrecoverable', reason: '没有可发送的增量消息' };
     }
     return adjustedByDevRetirement
@@ -428,10 +429,14 @@ export class SessionCoordinator {
         if (outcome === 'cancelled') {
             live.cancelled = true;
         }
-        else if (promptSettled) {
+        else {
+            // 一旦新步骤已成功交付输出（包括以 `tool-calls` 挂起等待下一步，`promptSettled === false`），
+            // 游标与 `outputHash` 已对齐到最新步骤，必须立即清除上一轮遗留的 `cancelled` 标记。
             delete live.cancelled;
-            delete live.consecutiveErrors;
-            this.#recoverableFreshResets.delete(live.key);
+            if (promptSettled) {
+                delete live.consecutiveErrors;
+                this.#recoverableFreshResets.delete(live.key);
+            }
         }
         if (promptSettled)
             this.persist(live);

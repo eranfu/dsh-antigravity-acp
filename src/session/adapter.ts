@@ -33,7 +33,7 @@ import { throwIfAborted, withAbort } from '../runtime/abort.js'
 import type { CatalogStore } from './catalog-store.js'
 import type { ResolvedAccount } from '../accounts/types.js'
 import { AGY_ROUTING_ERROR, applySessionSelection, enforceDefaultAgentMode, selectionNeedsUpdate } from './model-router.js'
-import { assertRequestedAccountReady, readRequestedAccount, resolveRequestedAccount } from './request-account.js'
+import { assertRequestedAccountReady, readRequestedAccount, readRequestedRoute, resolveRequestedAccount } from './request-account.js'
 import { SessionCoordinator } from './session-coordinator.js'
 import type { EvaluatedRecord, LiveSession, TurnDeliveryOutcome } from './session-coordinator.js'
 import {
@@ -45,6 +45,7 @@ import {
   routeBaseFingerprint,
   routeFingerprint,
   routeSystemFingerprint,
+  shouldSkipToolResultsForRecord,
   systemMessagesDigest,
 } from './session-reuse.js'
 import type { SessionStore } from './session-store.js'
@@ -125,6 +126,7 @@ interface ActiveConversation {
   link: AgentLink
   continuation: ContinuationState
   routeModel: string
+  accountId?: string
   unsubBridge: () => void
 }
 
@@ -401,11 +403,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   async *#streamSerialized(lockKey: string, options: GenerateOptions, round: RoundAccount): AsyncGenerator<StreamChunk> {
     if (this.#disposed) throw new LlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
 
-    // 1. 检查是否是正在等待工具回喂的续轮
+    // 1. 检查是否是正在等待工具回喂的续轮（跨账号切换时即便模型名相同也不得沿用旧账号的挂起回合）
     const existing = this.#turnsByKey.get(lockKey)
     if (existing && !existing.turn.terminated && !existing.turn.promptSettled) {
       const tail = trailingToolResults(options.messages, existing.continuation)
-      if (matchesParkedCalls(existing.turn, tail, this.#bridge) && existing.continuation.accepts(options, tail.length)) {
+      const sameAccount = existing.accountId === round.account?.id
+      if (sameAccount && matchesParkedCalls(existing.turn, tail, this.#bridge) && existing.continuation.accepts(options, tail.length)) {
         // 必须在 rotateContinuation 刷新 #knownIds 前提取步间新增的宿主消息，避免被静默吞掉（Issue #10）。
         const midTurnHostMessages = existing.continuation.collectMidTurnHostMessages(options, tail.length)
         rotateContinuation(existing, options)
@@ -430,8 +433,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     const chatKey = reusableSessionKey(options)
     const bridgeOwner = chatKey ?? lockKey
     const tools = options.tools ?? []
+    const requestedRoute = readRequestedRoute(options)
+    const ownedProviders: string | readonly string[] = requestedRoute && requestedRoute !== options.provider
+      ? [options.provider, requestedRoute]
+      : options.provider
     const priorHistory = options.purpose === undefined && hasPriorConversation(options.messages)
-    const priorProviderHistory = options.purpose === undefined && hasPriorProviderConversation(options.messages, options.provider)
+    const priorProviderHistory = options.purpose === undefined && hasPriorProviderConversation(options.messages, ownedProviders)
     const isSeededSession = options.purpose === undefined && options.sessionId !== undefined
       ? this.#options.isSeededSession?.(String(options.sessionId)) === true
       : false
@@ -463,7 +470,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         hasPriorHistory: priorProviderHistory,
         isSeededSession,
         ...(parentKey ? { parentKey } : {}),
-        lastAssistantForeign: options.purpose === undefined && lastAssistantFromOtherProvider(options.messages, options.provider),
+        lastAssistantForeign: options.purpose === undefined && lastAssistantFromOtherProvider(options.messages, ownedProviders),
         resumeEnabled: settings.resumeSessions !== false,
         hasValidBridgeScope: (k) => this.#bridge.hasScope(k),
         currentAccountId: account?.id,
@@ -657,7 +664,14 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     })
 
     const unsubBridge = this.#bridge.onParked(bridgeOwner, (call) => turn.handleParkedCall(call))
-    const active: ActiveConversation = { turn, link, continuation, routeModel: options.model, unsubBridge }
+    const active: ActiveConversation = {
+      turn,
+      link,
+      continuation,
+      routeModel: options.model,
+      ...(account?.id === undefined ? {} : { accountId: account.id }),
+      unsubBridge,
+    }
     this.#turnsBySession.set(sessionId, active)
     this.#turnsByKey.set(lockKey, active)
 
@@ -665,7 +679,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     try {
       const imageOpts = this.#imageOptions(options.signal)
       if (reused && live) {
-        const delta = incrementalMessages(options.messages, deltaStartIndex ?? live.sentCount, { skipToolResults: live.cancelled === true })
+        const baseOffset = deltaStartIndex ?? live.sentCount
+        const skipToolResults = shouldSkipToolResultsForRecord(options.messages, baseOffset, live.cancelled)
+        const delta = incrementalMessages(options.messages, baseOffset, { skipToolResults })
         promptContent = await buildDeltaPrompt(delta, imageOpts)
       } else {
         const systemBlock = systemViaMeta ? undefined : options.system

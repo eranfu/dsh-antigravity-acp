@@ -13,6 +13,7 @@ import type { ResolvedAccount } from '../accounts/types.js'
 
 /** `GenerateOptions` 上的扩展字段名（不属于上游 `@deepseek-ai/dsh-llm` 契约）。 */
 export const REQUEST_ACCOUNT_FIELD = 'antigravityAccount'
+export const REQUEST_ROUTE_FIELD = 'antigravityRoute'
 
 /**
  * [antigravity-acp team 2026-12-07 -06:00] 失败码必须是 `AUTH`。
@@ -71,6 +72,12 @@ export function readRequestedAccount(options: unknown): RequestedAccount | undef
     ...(revision === undefined ? {} : { revision }),
     ...(label === undefined ? {} : { label }),
   }
+}
+
+/** 读取账号插件透传的本轮外部路由 provider ID（如 `agy-<slug>`），用于跨进程恢复时匹配 `assistant.source.provider`。 */
+export function readRequestedRoute(options: unknown): string | undefined {
+  if (!options || typeof options !== 'object') return undefined
+  return readString((options as Record<string, unknown>)[REQUEST_ROUTE_FIELD])
 }
 
 /**
