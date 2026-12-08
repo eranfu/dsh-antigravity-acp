@@ -24,6 +24,57 @@ export function messageSourceKind(message: RequestMessage): string | undefined {
   return source && typeof source.kind === 'string' ? source.kind : undefined
 }
 
+/**
+ * [antigravity-acp team 2026-12-08 -06:00] 统一识别真实任务输入 vs 宿主注入上下文。
+ *
+ * 现象：跨会话转交（`source.kind === 'agent-message'`）发起的新会话在冷重放触发 150KB 预算时，
+ * `latestUserRequest` 返回 `undefined`，导致缺少 `<dsh-current-request>` 且首条任务请求被整体裁掉；
+ * 同时 `currentRequestHasToolActivity`、`incrementalMessages` 与 `ContinuationState.isHostContext`
+ * 均硬编码为 `source === undefined || source.kind === 'user'`，漏掉跨会话转交、团队消息、定时任务、
+ * 目标续轮、维护自动恢复、重试 RPC 与问答回复等真实任务输入。
+ * 证据：核对本机 DSH `0.2.2-rc.5` 权威 `MessageSourceMap` 及全部 `createUserMessage` 生产方，
+ * 以及来源会话冷重放丢题日志与本会话首轮复现现场。
+ * 选择：采用「真实任务输入白名单 + 宿主上下文 `ContextFormed` 形态（`instructions / catalog / snapshot / notice / recall`）排除」
+ * 的单一共享谓词，而非黑名单——确保 `agent-instructions / runtime-context / time-context / subagent-settled / tool-jobs`
+ * 及未来新增宿主注入上下文默认保持排除，不破坏既有工具续轮（Issue #10）与预算裁剪。
+ * 验证：临时回归用例覆盖 `agent-message` 首条请求冷重放与 150KB 预算、多步续轮、全部 DSH `source.kind` 分类、
+ * `currentRequestHasToolActivity`、`incrementalMessages` 与 `ContinuationState` 路径，并运行仓库单元测试。
+ */
+const USER_TASK_INPUT_KINDS = new Set<string>([
+  'user',
+  'agent-message',
+  'team-message',
+  'schedule',
+  'goal',
+  'maintenance',
+  'retry',
+  'user-question-reply',
+])
+
+const HOST_CONTEXT_FORMS = new Set<string>([
+  'instructions',
+  'catalog',
+  'snapshot',
+  'notice',
+  'recall',
+])
+
+/**
+ * 判断一条 `role === 'user'` 消息是否为真实任务/轮次输入（而非宿主或插件注入的环境上下文/事件通知）。
+ *
+ * - 无 `source`（手造 `RequestUserInput`）视为真实输入；
+ * - 携带 `ContextFormed` 上下文形态（`instructions / catalog / snapshot / notice / recall`）一律视为宿主上下文；
+ * - 仅白名单内的真实任务来源（含 `form: 'relay'` 的 `agent-message`）返回 `true`，未知来源默认保守归为宿主上下文。
+ */
+export function isUserTaskInput(message: RequestMessage): boolean {
+  if (message.role !== 'user') return false
+  const source = (message as { readonly source?: { readonly kind?: unknown; readonly form?: unknown } }).source
+  if (source === undefined) return true
+  if (typeof source.kind !== 'string') return false
+  if (typeof source.form === 'string' && HOST_CONTEXT_FORMS.has(source.form)) return false
+  return USER_TASK_INPUT_KINDS.has(source.kind)
+}
+
 export function messageValue(message: RequestMessage): unknown {
   return message.role === 'tool'
     ? { role: message.role, content: message.content, toolCallId: message.toolCallId, isError: message.isError === true }
@@ -329,9 +380,7 @@ export function incrementalMessages(
     if (id !== '') seen.add(id)
     result.push(message)
   }
-  const latestUser = result.findLastIndex((message) =>
-    message.role === 'user' && (messageSourceKind(message) === undefined || messageSourceKind(message) === 'user'),
-  )
+  const latestUser = result.findLastIndex((message) => isUserTaskInput(message))
   if (latestUser >= 0 && latestUser < result.length - 1) result.push(...result.splice(latestUser, 1))
   return result
 }
@@ -368,9 +417,9 @@ export class ContinuationState {
   isHostContext(message: RequestMessage): boolean {
     if (message.role === 'system' || message.role === 'developer') return !this.#knownIds.has(messageId(message))
     if (message.role !== 'user') return false
-    const kind = messageSourceKind(message)
-    // 无 source（手造 RequestUserInput）或 source.kind === 'user' 均为真实人类发言，不得视为宿主上下文。
-    if (kind === undefined || kind === 'user') return false
+    // 真实任务输入（人类发言、跨会话转交/子代理消息、团队消息、定时任务、目标续轮、维护恢复、重试、问答回复等）
+    // 不得视为宿主上下文，避免把真实打断/转向请求伪装成步间宿主通知。
+    if (isUserTaskInput(message)) return false
     return !this.#knownIds.has(messageId(message))
   }
 

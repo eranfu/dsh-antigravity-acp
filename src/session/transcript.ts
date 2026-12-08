@@ -8,6 +8,7 @@ import type { ImageAttachmentRef, StoredImageAttachment } from '@deepseek-ai/dsh
 import type { ContentBlock } from '@agentclientprotocol/sdk'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { withAbort } from '../runtime/abort.js'
+import { isUserTaskInput } from './session-reuse.js'
 import { BRIDGE_CALL_TOOL_NAME, BRIDGE_DISCOVER_TOOL_NAME } from './tool-args.js'
 
 const MESSAGE_OPEN_PREFIX = '<dsh-message role="'
@@ -140,9 +141,7 @@ export function encodeMessage(message: RequestMessage): string {
 export function latestUserRequest(messages: readonly RequestMessage[]): RequestMessage | undefined {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]
-    if (!message || message.role !== 'user') continue
-    const source = (message as { readonly source?: { readonly kind?: unknown } }).source
-    if (source === undefined || source.kind === 'user') return message
+    if (message && isUserTaskInput(message)) return message
   }
   return undefined
 }
@@ -152,7 +151,7 @@ export function currentRequestHasToolActivity(messages: readonly RequestMessage[
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i]!
     if (m.role === 'tool' || (m.role === 'assistant' && m.content.some(b => b.type === 'tool-call'))) return true
-    if (m.role === 'user' && (!m.source || m.source.kind === 'user')) break
+    if (isUserTaskInput(m)) break
   }
   return false
 }
