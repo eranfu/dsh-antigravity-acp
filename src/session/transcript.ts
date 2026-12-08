@@ -261,9 +261,17 @@ function droppedMarker(count: number): RequestMessage {
   } as unknown as RequestMessage
 }
 
+// [antigravity-acp 2026-12-08 -06:00] Restart replay with two full runtime snapshots
+// evicted the original request first. Only a later host snapshot supersedes an older
+// one; quoted reminder text, maintenance instructions and deltas are not snapshots.
+function isRuntimeSnapshot(message: RequestMessage): boolean {
+  const source = message.source as { kind?: string; form?: string } | undefined
+  return message.role === 'user' && source?.kind === 'runtime-context' && source.form === 'snapshot'
+}
+
 /**
  * 在字节预算内挑选要重放的消息：
- * 1. 先把「当前请求之前」的工具结果从最旧开始替换为显式省略标记；
+ * 1. 优先省略已被后续完整快照替换的运行环境，再按需缩短「当前请求之前」的工具结果；
  * 2. 仍超出则从最旧开始整条省略当前请求之前的非 system 消息，并插入一条省略说明；
  * 3. 仍超出再省略当前请求之后（本轮）较早的工具结果，最后一条工具结果保留。
  * 系统消息、最新用户请求及其后的 assistant 消息永不丢弃；短对话原样返回。
@@ -283,7 +291,20 @@ export function fitMessagesToBudget(
   const working: (RequestMessage | undefined)[] = [...messages]
   const workingSizes = [...sizes]
   let total = originalBytes
-  const markerBytes = utf8Bytes(encodeMessage(droppedMarker(9999)))
+  let dropped = 0
+  const drop = (index: number): void => {
+    total -= workingSizes[index] ?? 0
+    working[index] = undefined
+    dropped += 1
+  }
+  const markerBytes = (): number => dropped ? utf8Bytes(encodeMessage(droppedMarker(dropped))) : 0
+  const overBudget = (): boolean => total + markerBytes() > budget
+
+  const newestSnapshot = messages.findLastIndex(isRuntimeSnapshot)
+  for (let i = 0; i < newestSnapshot && overBudget(); i += 1) {
+    const message = messages[i]
+    if (message && isRuntimeSnapshot(message)) drop(i)
+  }
 
   const elide = (index: number): void => {
     const message = working[index]
@@ -297,17 +318,14 @@ export function fitMessagesToBudget(
     report.elidedToolResults += 1
   }
 
-  for (let index = 0; index < latestIndex && total > budget; index += 1) elide(index)
+  for (let index = 0; index < latestIndex && overBudget(); index += 1) elide(index)
 
-  let dropped = 0
-  for (let index = 0; index < latestIndex && total + (dropped > 0 ? markerBytes : 0) > budget; index += 1) {
+  for (let index = 0; index < latestIndex && overBudget(); index += 1) {
     const message = working[index]
     if (!message || message.role === 'system') continue
-    total -= workingSizes[index] ?? 0
-    working[index] = undefined
-    dropped += 1
+    drop(index)
   }
-  if (dropped > 0) total += markerBytes
+  total += markerBytes()
 
   let lastTool = -1
   for (let index = messages.length - 1; index > latestIndex; index -= 1) {
