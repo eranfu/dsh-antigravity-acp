@@ -109,8 +109,10 @@ export class PromptTurn {
   // masking a later empty end_turn. Track visible output and refusals per DSH step.
   readonly #discoveryIds = new Set<string>()
   #betweenStepRefusals = 0
+  #betweenStepRefusedTools = new Set<string>()
   #stepHasOutput = false
   #stepRefusals = 0
+  #stepRefusedTools = new Set<string>()
   #stepTextParts: string[] = []
   #pendingNoticeText: Array<{ messageId: string | undefined; text: string }> = []
   #bufferingPotentialNotice = true
@@ -193,7 +195,7 @@ export class PromptTurn {
       return { outcome: { outcome: 'selected', optionId: allowance.optionId } }
     }
     this.#reportPermissionDiagnostic(request)
-    this.#recordNativeRefusal('permission', 'session/request_permission')
+    this.#recordNativeRefusal('permission', 'session/request_permission', safeRefusedToolLabel(request.toolCall.name))
     return rejection
       ? { outcome: { outcome: 'selected', optionId: rejection.optionId } }
       : { outcome: { outcome: 'cancelled' } }
@@ -259,6 +261,8 @@ export class PromptTurn {
     this.#stepHasOutput = false
     this.#stepRefusals = this.#betweenStepRefusals
     this.#betweenStepRefusals = 0
+    this.#stepRefusedTools = this.#betweenStepRefusedTools
+    this.#betweenStepRefusedTools = new Set<string>()
     this.#stepPermissionActivity = this.#stepRefusals > 0
     this.#abortCleanup?.()
     this.#abortCleanup = undefined
@@ -359,9 +363,13 @@ export class PromptTurn {
     }, this.#parkSettleMs)
   }
 
-  #recordNativeRefusal(kind: 'permission' | 'request', detail: string): void {
+  #recordNativeRefusal(kind: 'permission' | 'request', detail: string, toolLabel?: string): void {
     this.#stepPermissionActivity = true
     const count = this.#roundEnded ? ++this.#betweenStepRefusals : ++this.#stepRefusals
+    if (toolLabel) {
+      const bucket = this.#roundEnded ? this.#betweenStepRefusedTools : this.#stepRefusedTools
+      if (bucket.size < 4) bucket.add(toolLabel)
+    }
     this.#callbacks.onNativeRefusal?.({ kind, detail, count })
   }
 
@@ -409,9 +417,12 @@ export class PromptTurn {
       this.#pendingNoticeText = []
       this.#bufferingPotentialNotice = false
       if (this.#stepRefusals > 0) {
+        const refusedNames = this.#stepRefusedTools.size > 0
+          ? `（${[...this.#stepRefusedTools].join(', ')}）`
+          : ''
         this.#fail({
           code: AGY_TURN_ERROR.NATIVE_ACTIVITY_REFUSED,
-          message: `Antigravity ACP 本轮因拒绝了 ${this.#stepRefusals} 次非预期原生能力或未识别工具权限请求而空结束回合`,
+          message: `Antigravity ACP 本轮因拒绝了 ${this.#stepRefusals} 次非预期原生能力或未识别工具权限请求${refusedNames}而空结束回合`,
         }, true)
         return
       }
@@ -736,6 +747,13 @@ export function describeUpstreamErrorNotice(text: string, toolCallSeen: boolean)
 function readErrorCode(error: unknown): string {
   if (error && typeof error === 'object' && 'code' in error && typeof error.code === 'string') return error.code
   return AGY_TURN_UNEXPECTED
+}
+
+function safeRefusedToolLabel(name: unknown): string | undefined {
+  if (typeof name !== 'string') return undefined
+  const trimmed = name.trim()
+  if (trimmed.length === 0 || trimmed.length > 48) return undefined
+  return /^[A-Za-z0-9_.:-]+$/.test(trimmed) ? trimmed : undefined
 }
 
 function renderContentText(content: unknown): string | undefined {

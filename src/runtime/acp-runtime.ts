@@ -25,10 +25,14 @@ import type { AgentLinkHandlers } from '../protocol/agent-link.js'
 import { withAbort } from './abort.js'
 import {
   AGY_BINARY_ERROR,
+  BRIDGE_AGENT_NAME,
   createRuntimeDirectory,
   ensureAgentBinary,
+  ensureBridgeAgentDefinition,
+  hasAgentFlag,
   releaseRuntimeDirectory,
   resolveAgentArgs,
+  resolveGeminiDirForAgent,
 } from './binary.js'
 import type { RuntimeDirectory } from './binary.js'
 import { describeLowIntegrity, isLowIntegrityTarget } from './integrity.js'
@@ -380,7 +384,18 @@ export class AcpRuntimeManager {
 
       launchSignal.throwIfAborted()
       directory = await createRuntimeDirectory()
-      const extraArgs = [...resolveAgentArgs(config.extraArgs), ...isolationArgsForAccount(account.dir)]
+      let bridgeAgent: string | undefined
+      if (!hasAgentFlag(config.extraArgs)) {
+        try {
+          await ensureBridgeAgentDefinition(resolveGeminiDirForAgent(account.dir, config.extraArgs))
+          bridgeAgent = BRIDGE_AGENT_NAME
+        } catch (error) {
+          this.#options.log?.info(
+            `antigravity-acp: 写入自定义 bridge agent 定义失败，回退默认 agent：${redactSensitiveText(error instanceof Error ? error.message : String(error))}`,
+          )
+        }
+      }
+      const extraArgs = [...resolveAgentArgs(config.extraArgs, bridgeAgent), ...isolationArgsForAccount(account.dir)]
       handle = launchAcpAgent(this.#options.subprocess, {
         executable: binary.executablePath,
         extraArgs,

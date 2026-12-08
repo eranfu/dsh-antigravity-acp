@@ -5,7 +5,7 @@
  */
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -22,8 +22,13 @@ import {
 import { buildSubprocessEnv, isolatedHomeEnv } from '../src/runtime/process-env.js'
 import {
   AGY_BINARY_ERROR,
+  BRIDGE_AGENT_DEFINITION,
+  BRIDGE_AGENT_NAME,
   ensureAgentBinary,
+  ensureBridgeAgentDefinition,
+  hasAgentFlag,
   resolveAgentArgs,
+  resolveGeminiDirForAgent,
 } from '../src/runtime/binary.js'
 import {
   agyCliCandidates,
@@ -197,6 +202,38 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
       '--include-default-customizations=true',
       '--disable-telemetry',
     ])
+  })
+
+  it('writes the custom bridge agent definition idempotently and passes --agent unless overridden', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-bridge-agent-'))
+    tempDirs.push(dir)
+
+    expect(resolveAgentArgs(undefined, BRIDGE_AGENT_NAME)).toEqual([
+      'acp',
+      '--disable-telemetry',
+      '--include-default-customizations=false',
+      '--agent',
+      BRIDGE_AGENT_NAME,
+    ])
+    expect(resolveAgentArgs(['--agent', 'custom-one'], BRIDGE_AGENT_NAME)).toEqual([
+      'acp',
+      '--agent',
+      'custom-one',
+      '--disable-telemetry',
+      '--include-default-customizations=false',
+    ])
+    expect(hasAgentFlag(['--agent=custom-one'])).toBe(true)
+    expect(hasAgentFlag(['--disable-telemetry'])).toBe(false)
+
+    // 隔离账号与系统账号各自的 .gemini 目录解析，以及自定义 bridge agent 幂等落盘
+    const isoAccount = join(dir, 'acc-1')
+    expect(resolveGeminiDirForAgent(isoAccount, undefined, dir)).toBe(join(isoAccount, '.gemini'))
+    expect(resolveGeminiDirForAgent(undefined, undefined, dir)).toBe(join(dir, '.gemini'))
+    expect(resolveGeminiDirForAgent(undefined, ['--gemini-dir', '.custom-gemini'], dir)).toBe(join(dir, '.custom-gemini'))
+    const written = await ensureBridgeAgentDefinition(join(isoAccount, '.gemini'))
+    expect(written).toBe(join(isoAccount, '.gemini', 'config', 'agents', `${BRIDGE_AGENT_NAME}.md`))
+    expect(readFileSync(written, 'utf8')).toBe(BRIDGE_AGENT_DEFINITION)
+    expect(await ensureBridgeAgentDefinition(join(isoAccount, '.gemini'))).toBe(written)
   })
 
   it('parses agy CLI models with per-family tiers and usage cleanly', () => {

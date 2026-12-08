@@ -132,6 +132,62 @@ describe('agy verification URL unescaping & refusal classification', () => {
     expect(withImg).toEqual([{ type: 'image', data: Buffer.from(pngBytes).toString('base64'), mimeType: 'image/png' }])
   })
 
+  it('reports sanitized refused tool names in AGY_NATIVE_ACTIVITY_REFUSED across resume boundaries', async () => {
+    const sid = 'sess-refuse-name'
+    let resolvePrompt!: (value: { stopReason: 'end_turn' }) => void
+    const promptPromise = new Promise<{ stopReason: 'end_turn' }>((resolve) => { resolvePrompt = resolve })
+    const turn = new PromptTurn(sid, {
+      link: { prompt: () => promptPromise, cancel: async () => undefined } as never,
+      bridge: {
+        hasScope: () => true,
+        hasPending: () => false,
+        deliverResults: async () => undefined,
+      } as never,
+      bridgeOwner: 'owner-refuse',
+      promptTimeoutMs: 60_000,
+      parkSettleMs: 5,
+      onTerminate: () => undefined,
+    })
+
+    turn.startPrompt([{ type: 'text', text: 'hi' }])
+    // 模拟上一步已因 MCP 工具挂起结束，随后在步间收到并行原生 read_file 与带路径脏名的权限请求
+    turn.finishRound()
+    while (await turn.nextChunk()) { /* drain step 1 */ }
+    turn.handleRequestPermission({
+      sessionId: sid,
+      options: [{ optionId: 'deny', name: 'Deny', kind: 'reject_once' }],
+      toolCall: { toolCallId: 'tc-1', name: 'read_file', kind: 'read', rawInput: { Path: 'C:/secret/a.txt' } },
+    })
+    turn.handleRequestPermission({
+      sessionId: sid,
+      options: [{ optionId: 'deny', name: 'Deny', kind: 'reject_once' }],
+      toolCall: { toolCallId: 'tc-2', name: 'read C:/secret/a.txt', kind: 'read' },
+    })
+
+    turn.resume()
+    resolvePrompt({ stopReason: 'end_turn' })
+    const chunks = []
+    for (;;) {
+      const next = await turn.nextChunk()
+      if (!next) break
+      chunks.push(next)
+    }
+    const finish = chunks.find((c) => c.type === 'finish')
+    expect(finish).toMatchObject({
+      type: 'finish',
+      reason: {
+        kind: 'error',
+        failure: {
+          code: 'AGY_NATIVE_ACTIVITY_REFUSED',
+        },
+      },
+    })
+    const message = finish && finish.type === 'finish' && finish.reason.kind === 'error' ? finish.reason.failure.message : ''
+    expect(message).toContain('2 次')
+    expect(message).toContain('（read_file）')
+    expect(message).not.toContain('secret')
+  })
+
   it('fetchAgyUsage invokes `agy usage --json` directly without legacy fallback and classifies stdout sign-in errors', async () => {
     const calls: string[][] = []
     const okPayload = JSON.stringify({
