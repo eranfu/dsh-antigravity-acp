@@ -635,6 +635,11 @@ export function mayStillBecomeUpstreamErrorNotice(text: string, toolCallSeen: bo
   const trimmedStart = text.replace(/^\s+/, '')
   if (trimmedStart.length === 0) return text.length <= MAX_BUFFERED_NOTICE_CHARS
   if (text.length > MAX_BUFFERED_NOTICE_CHARS) return false
+  // An executor banner may carry the CLI's own retry trailer on later lines (see
+  // EXECUTOR_TRAILER); keep holding while every later line is still a prefix of it.
+  if (/^⚠\s+agent executor error\s*:/i.test(trimmedStart)) {
+    return trimmedStart.split(/\r?\n/).slice(1).every((line) => line.trim() === '' || mayStillBeExecutorTrailer(line))
+  }
   if (/\r?\n\s*\S/.test(trimmedStart)) return false
   if (trimmedStart.startsWith('⚠')) return true
   const lower = trimmedStart.toLowerCase()
@@ -644,6 +649,27 @@ export function mayStillBecomeUpstreamErrorNotice(text: string, toolCallSeen: bo
 
 export function isModelNotFoundErrorText(text: string): boolean {
   return /unknown model key\s+\S+\s*:\s*model not found|Unknown model ID\b/i.test(text)
+}
+
+/**
+ * [antigravity-acp team 2026-12-08 -06:00] Symptom: a Carbon step ended with reasoning plus
+ * only `⚠ agent executor error: generating and executing: A response attempt was discarded due
+ * to an unspecified provider stop reason` and a second line `Output retries exhausted after 4
+ * attempts`, and DSH recorded the turn as completed. Evidence: session sb-580ede98 seq 1628
+ * (text block exactly that banner, finish `stop`, turn/end `completed`). The single-line
+ * executor pattern rejected the trailer line, and buffering flushed it as ordinary text. Choice:
+ * accept only this exact CLI retry trailer after an executor banner; any other second line is
+ * still a real reply. Registered as claims #50; offline regression only.
+ */
+const EXECUTOR_TRAILER = /^Output retries exhausted after \d+ attempts?\.?$/i
+const EXECUTOR_TRAILER_PREFIX = 'output retries exhausted after '
+
+function mayStillBeExecutorTrailer(line: string): boolean {
+  const lower = line.trim().toLowerCase()
+  if (EXECUTOR_TRAILER_PREFIX.startsWith(lower)) return true
+  if (!lower.startsWith(EXECUTOR_TRAILER_PREFIX)) return false
+  const rest = /^\d+(.*)$/.exec(lower.slice(EXECUTOR_TRAILER_PREFIX.length))?.[1]
+  return rest !== undefined && (' attempts.'.startsWith(rest) || ' attempt.'.startsWith(rest))
 }
 
 /**
@@ -686,14 +712,15 @@ export function describeUpstreamErrorNotice(text: string, toolCallSeen: boolean)
     const detail = rawDetail.length > 200 ? `${rawDetail.slice(0, 200)}…` : rawDetail
     return `上游返回了账号/账单拦截通告（HTTP 403）：${detail}。请按上游提示核实账号状态或账单设置后重试`
   }
-  const executorMatch = /^\s*⚠\s+agent executor error\s*:\s*([^\n]+?)\s*$/i.exec(text)
-  if (executorMatch !== null) {
+  const executorMatch = /^\s*⚠\s+agent executor error\s*:\s*([^\n]+?)\s*(?:\r?\n\s*([^\n]+?)\s*)?$/i.exec(text)
+  if (executorMatch !== null && (executorMatch[2] === undefined || EXECUTOR_TRAILER.test(executorMatch[2]))) {
+    const trailer = executorMatch[2] === undefined ? '' : `（${executorMatch[2]}）`
     const rawDetail = executorMatch[1] ?? ''
     const detail = rawDetail.length > 200 ? `${rawDetail.slice(0, 200)}…` : rawDetail
     if (isModelNotFoundErrorText(rawDetail)) {
       return `上游执行器报错（${detail}）：常驻 ACP 进程的模型目录缓存短暂缺失当前模型，本步未产生有效回复；请稍后重试或新开会话`
     }
-    return `上游执行器报错并结束了本轮，正文只有这条通告：${detail}`
+    return `上游执行器报错并结束了本轮，正文只有这条通告：${detail}${trailer}`
       + ' 上游失败被 agent 当成正文返回，本轮没有任何产出；请稍后重试'
   }
   const match = /^\s*⚠\s+([A-Z][A-Z0-9_]*)\s+\(code\s+(\d{3})\)\s*:\s*([^\n]*?)\s*$/.exec(text)
