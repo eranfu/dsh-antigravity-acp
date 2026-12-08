@@ -25,7 +25,14 @@ import {
 import { extractAntigravityTierName } from '../src/session/adapter.js'
 import { extractAutoReviewMeta } from '../src/session/permission.js'
 import { buildToolResultContent } from '../src/session/transcript.js'
-import { PromptTurn, describeUpstreamErrorNotice, isModelNotFoundErrorText } from '../src/session/turn-runner.js'
+import {
+  AGY_TURN_ERROR,
+  PromptTurn,
+  describeUpstreamErrorNotice,
+  isModelNotFoundErrorText,
+  isRetryableUpstreamErrorNotice,
+  mayStillBecomeUpstreamErrorNotice,
+} from '../src/session/turn-runner.js'
 
 describe('tool-schema compatibility sanitizer', () => {
   it('rewrites JS Unicode escapes and named groups to RE2, and drops non-RE2 lookarounds/backrefs', () => {
@@ -457,5 +464,111 @@ describe('agy verification URL unescaping & refusal classification', () => {
     expect(
       describeUpstreamErrorNotice('⚠ Your account has been suspended due to billing action. Appeal at https://example.com', false),
     ).toContain('HTTP 403')
+  })
+
+  it('classifies transient vs non-transient upstream error notices accurately', () => {
+    expect(isRetryableUpstreamErrorNotice('\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n')).toBe(true)
+    expect(isRetryableUpstreamErrorNotice('⚠ INTERNAL (code 500): Internal error encountered.')).toBe(true)
+    expect(isRetryableUpstreamErrorNotice('⚠ BAD_GATEWAY (code 502): upstream reset')).toBe(true)
+    expect(isRetryableUpstreamErrorNotice('⚠ UNAVAILABLE (code 503): service temporarily unavailable')).toBe(true)
+    expect(isRetryableUpstreamErrorNotice('⚠ DEADLINE_EXCEEDED (code 504): gateway timeout')).toBe(true)
+    expect(isRetryableUpstreamErrorNotice('⚠ REQUEST_TIMEOUT (code 408): request timed out')).toBe(true)
+    expect(isRetryableUpstreamErrorNotice('⚠ ABORTED (code 409): concurrent modification')).toBe(true)
+    expect(isRetryableUpstreamErrorNotice('⚠ agent executor error: context deadline exceeded')).toBe(true)
+    expect(
+      isRetryableUpstreamErrorNotice(
+        '⚠ agent executor error: generating and executing: transport error (NotFound, HTTP 404): Requested entity was not found.',
+      ),
+    ).toBe(true)
+
+    // 明确非瞬态：不得在原会话原地重试
+    expect(isRetryableUpstreamErrorNotice('⚠ Verification Required')).toBe(false)
+    expect(isRetryableUpstreamErrorNotice('⚠ 5-hour usage limit reached')).toBe(false)
+    expect(isRetryableUpstreamErrorNotice('⚠ RESOURCE_EXHAUSTED (code 429): quota')).toBe(false)
+    expect(isRetryableUpstreamErrorNotice('⚠ NOT_FOUND (code 404): Model foo does not exist.')).toBe(false)
+    expect(isRetryableUpstreamErrorNotice('⚠ INVALID_ARGUMENT (code 400): bad payload')).toBe(false)
+    expect(isRetryableUpstreamErrorNotice('⚠ PERMISSION_DENIED (code 403): forbidden')).toBe(false)
+    expect(isRetryableUpstreamErrorNotice('The requested model was not found, or your project does not have access to it.')).toBe(false)
+    expect(
+      isRetryableUpstreamErrorNotice(
+        '⚠ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M532: model not found',
+      ),
+    ).toBe(false)
+    expect(isRetryableUpstreamErrorNotice('⚠ Your account has been suspended due to billing action.')).toBe(false)
+
+    // 缓冲前缀判定
+    expect(mayStillBecomeUpstreamErrorNotice('\n', false)).toBe(true)
+    expect(mayStillBecomeUpstreamErrorNotice('\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n', false)).toBe(true)
+    expect(mayStillBecomeUpstreamErrorNotice('⚠ 注意\n这是正常正文', false)).toBe(false)
+    expect(mayStillBecomeUpstreamErrorNotice('正常回复开头', false)).toBe(false)
+    expect(mayStillBecomeUpstreamErrorNotice('⚠ NOT_FOUND', true)).toBe(false)
+  })
+
+  it('buffers and suppresses split fake-body upstream error notices in PromptTurn while flushing legitimate warning text', async () => {
+    const drain = async (turn: PromptTurn) => {
+      const chunks: Array<{ type: string; text?: string; reason?: { kind: string; failure?: { code?: string } } }> = []
+      for (;;) {
+        const c = await turn.nextChunk()
+        if (!c) break
+        chunks.push(c as never)
+      }
+      return chunks
+    }
+
+    const fakeBridge = {
+      hasPending: () => false,
+      deliverResults: async () => {},
+      exposedToolSchemas: () => [],
+      exposedToolNames: () => [],
+    }
+
+    // 1. 分片到达的 404 伪正文通告：绝不流出 block-start/text-delta/block-end，且标记可瞬态重试
+    let resolve1!: (res: { stopReason: 'end_turn' }) => void
+    const turn1 = new PromptTurn('acp-buf-1', {
+      link: { prompt: () => new Promise((r) => { resolve1 = r }), cancel: async () => {} } as never,
+      bridge: fakeBridge as never,
+      bridgeOwner: 'owner-buf-1',
+      promptTimeoutMs: 60_000,
+      parkSettleMs: 5,
+      onTerminate: () => {},
+    })
+    turn1.startPrompt([{ type: 'text', text: 'hi' }])
+    turn1.handleSessionUpdate({
+      sessionId: 'acp-buf-1',
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n⚠ NOT_FOUND ' } },
+    } as never)
+    turn1.handleSessionUpdate({
+      sessionId: 'acp-buf-1',
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '(code 404): Requested entity was not found.\n' } },
+    } as never)
+    resolve1({ stopReason: 'end_turn' })
+    const chunks1 = await drain(turn1)
+    expect(chunks1.some((c) => c.type === 'text-delta' || c.type === 'block-start' || c.type === 'block-end')).toBe(false)
+    expect(chunks1.at(-1)?.reason?.kind).toBe('error')
+    expect(chunks1.at(-1)?.reason?.failure?.code).toBe(AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE)
+    expect(turn1.hasEmittedChunks).toBe(false)
+    expect(turn1.retryableUpstreamFailure).toBe(true)
+
+    // 2. 合法的短单行 ⚠ 正常回复：end_turn 时完整冲出，绝不吞字
+    let resolve2!: (res: { stopReason: 'end_turn' }) => void
+    const turn2 = new PromptTurn('acp-buf-2', {
+      link: { prompt: () => new Promise((r) => { resolve2 = r }), cancel: async () => {} } as never,
+      bridge: fakeBridge as never,
+      bridgeOwner: 'owner-buf-2',
+      promptTimeoutMs: 60_000,
+      parkSettleMs: 5,
+      onTerminate: () => {},
+    })
+    turn2.startPrompt([{ type: 'text', text: 'warn me' }])
+    turn2.handleSessionUpdate({
+      sessionId: 'acp-buf-2',
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '⚠ 仅此一条提醒' } },
+    } as never)
+    resolve2({ stopReason: 'end_turn' })
+    const chunks2 = await drain(turn2)
+    expect(chunks2.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')).toBe('⚠ 仅此一条提醒')
+    expect(chunks2.at(-1)?.reason?.kind).toBe('stop')
+    expect(turn2.hasEmittedChunks).toBe(true)
+    expect(turn2.retryableUpstreamFailure).toBe(false)
   })
 })

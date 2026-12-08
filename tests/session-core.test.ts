@@ -19,6 +19,8 @@ import {
 } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, GenerateOptions, RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { SessionConfigOption } from '@agentclientprotocol/sdk'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { AGY_LINK_ERROR, AgentLinkError } from '../src/protocol/agent-link.js'
 import type { AgentLink, AgentLinkHandlers } from '../src/protocol/agent-link.js'
 import { AntigravityAcpAdapter, classifyTurnOutcome } from '../src/session/adapter.js'
@@ -2300,5 +2302,297 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
 
     await adapter.dispose()
     await adapter2.dispose()
+  })
+
+  it('suppresses fake-body transient 404/503 notices and auto-retries in-session across tool continuation and reused/fresh rounds', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-transient-retry-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+    const catalog = new CatalogStore({ cacheDir: dir })
+
+    let handlers: AgentLinkHandlers | undefined
+    let newSessionCalls = 0
+    const closedSessions: string[] = []
+    const promptLog: Array<{ sessionId: string; text: string }> = []
+    let mcpClient: Client | undefined
+    let mcpTransport: StreamableHTTPClientTransport | undefined
+
+    const connectBridge = async (mcpServers: unknown[]) => {
+      const server = mcpServers[0] as { url: string; headers?: Array<{ name: string; value: string }> }
+      const headers: Record<string, string> = {}
+      for (const h of server.headers ?? []) headers[h.name] = h.value
+      const transport = new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers } })
+      const client = new Client({ name: 'test-agy-agent', version: '1.0.0' })
+      await client.connect(transport)
+      mcpClient = client
+      mcpTransport = transport
+    }
+
+    let mode: 'tool-404-then-tool2' | 'reuse-503-then-ok' | 'fresh-404-then-ok' | 'exhaust-404' | 'non-retryable-429' = 'tool-404-then-tool2'
+    let promptAttempt = 0
+    let tool1Delivered = ''
+    let tool2Delivered = ''
+
+    const fakeLink = {
+      closed: false,
+      setHandlers: (h: AgentLinkHandlers) => { handlers = h },
+      supportsSystemPromptAppend: () => true,
+      supportsResumeSession: () => true,
+      supportsForkSession: () => false,
+      newSession: async (req: { mcpServers: unknown[] }) => {
+        newSessionCalls += 1
+        const sid = `acp-retry-${newSessionCalls}`
+        if (req.mcpServers.length > 0 && !mcpClient) {
+          await connectBridge(req.mcpServers)
+        }
+        return {
+          sessionId: sid,
+          configOptions: configOptionsFor('gemini-4-neon', 'high'),
+        }
+      },
+      resumeSession: async (req: { sessionId: string }) => ({
+        sessionId: req.sessionId,
+        configOptions: configOptionsFor('gemini-4-neon', 'high'),
+      }),
+      setConfigOption: async () => ({ configOptions: configOptionsFor('gemini-4-neon', 'high') }),
+      setMode: async () => ({}),
+      closeSession: async (sessionId: string) => { closedSessions.push(sessionId) },
+      cancel: async () => {},
+      prompt: async (req: { sessionId: string; prompt: Array<{ type: string; text?: string }> }) => {
+        promptAttempt += 1
+        const text = req.prompt.map((b) => b.text ?? '').join('')
+        promptLog.push({ sessionId: req.sessionId, text })
+
+        if (mode === 'tool-404-then-tool2') {
+          if (promptAttempt === 1) {
+            // Step 1: 发起第一次 MCP 工具调用，收到工具回包后模拟 21:59:19 瞬态 404 NOT_FOUND 并以 end_turn 结束
+            const res = await mcpClient!.callTool({ name: 'read_item', arguments: { id: 'first' } })
+            tool1Delivered = ((res.content as Array<{ text?: string }>)[0]?.text) ?? ''
+            handlers?.onSessionUpdate?.({
+              sessionId: req.sessionId,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n' },
+              },
+            } as never)
+            return { stopReason: 'end_turn' as const }
+          }
+          if (promptAttempt === 2) {
+            // 原会话自动重试：发起第二次 MCP 工具调用，收到回包后正常输出最终文本
+            const res2 = await mcpClient!.callTool({ name: 'read_item', arguments: { id: 'second' } })
+            tool2Delivered = ((res2.content as Array<{ text?: string }>)[0]?.text) ?? ''
+            handlers?.onSessionUpdate?.({
+              sessionId: req.sessionId,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `done:${tool1Delivered}+${tool2Delivered}` } },
+            } as never)
+            return { stopReason: 'end_turn' as const }
+          }
+        }
+
+        if (mode === 'reuse-503-then-ok') {
+          if (promptAttempt === 1) {
+            handlers?.onSessionUpdate?.({
+              sessionId: req.sessionId,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n⚠ UNAVAILABLE (code 503): temporary outage\n' } },
+            } as never)
+            return { stopReason: 'end_turn' as const }
+          }
+          handlers?.onSessionUpdate?.({
+            sessionId: req.sessionId,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'reused-retry-ok' } },
+          } as never)
+          return { stopReason: 'end_turn' as const }
+        }
+
+        if (mode === 'fresh-404-then-ok') {
+          if (promptAttempt === 1) {
+            handlers?.onSessionUpdate?.({
+              sessionId: req.sessionId,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n' } },
+            } as never)
+            return { stopReason: 'end_turn' as const }
+          }
+          handlers?.onSessionUpdate?.({
+            sessionId: req.sessionId,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'fresh-retry-ok' } },
+          } as never)
+          return { stopReason: 'end_turn' as const }
+        }
+
+        if (mode === 'exhaust-404') {
+          handlers?.onSessionUpdate?.({
+            sessionId: req.sessionId,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n' } },
+          } as never)
+          return { stopReason: 'end_turn' as const }
+        }
+
+        if (mode === 'non-retryable-429') {
+          handlers?.onSessionUpdate?.({
+            sessionId: req.sessionId,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '⚠ RESOURCE_EXHAUSTED (code 429): quota' } },
+          } as never)
+          return { stopReason: 'end_turn' as const }
+        }
+
+        return { stopReason: 'end_turn' as const }
+      },
+    }
+
+    const adapter = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog,
+      sessionStore: store,
+      transientRetryDelaysMs: [0, 0],
+      getLink: async (h) => {
+        handlers = h
+        return fakeLink as never
+      },
+      recycleLink: async () => {},
+      readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0, bridgeParkSettleMs: 5 }),
+    })
+
+    const toolSchema: ToolSchema[] = [{
+      name: 'read_item',
+      description: 'Read item by id',
+      parameters: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
+    }]
+
+    const run = async (opts: GenerateOptions) => {
+      const blocks: ContentBlock[] = []
+      const textDeltas: string[] = []
+      let finishReason: { kind: string; failure?: { code?: string; message?: string } } | undefined
+      for await (const chunk of adapter.stream(opts)) {
+        if (chunk.type === 'text-delta') textDeltas.push(chunk.text)
+        if (chunk.type === 'block-end') blocks.push(chunk.block)
+        if (chunk.type === 'finish') finishReason = chunk.reason as never
+      }
+      return { blocks, textDeltas, finishReason }
+    }
+
+    // 场景 1：工具续轮步遭遇瞬态 404 NOT_FOUND -> 不漏出 ⚠ 文本 -> 原会话自动重试 -> 续发第二个工具调用并完成整轮
+    const sid1 = 'dsh-transient-1' as GenerateOptions['sessionId']
+    const u1 = createUserMessage({ content: [{ type: 'text', text: 'start-retro' }], source: { kind: 'user' } })
+    const s1 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      sessionId: sid1,
+      tools: toolSchema,
+      messages: [u1],
+    })
+    expect(s1.finishReason?.kind).toBe('tool-calls')
+    const call1 = s1.blocks.find((b) => b.type === 'tool-call')
+    expect(call1?.type).toBe('tool-call')
+    const a1 = createAssistantMessage({ content: s1.blocks, source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    const tr1 = createToolResultMessage({ callId: call1!.id, content: [{ type: 'text', text: 'val1' }], isError: false })
+
+    // Step 2：工具续轮触发瞬态 404，自动在原 sessionId (acp-retry-1) 重试并产出第二个 tool-call，调用方零感知 404！
+    const s2 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      sessionId: sid1,
+      tools: toolSchema,
+      messages: [u1, a1, tr1],
+    })
+    expect(s2.textDeltas).toEqual([])
+    expect(s2.finishReason?.kind).toBe('tool-calls')
+    expect(newSessionCalls).toBe(1)
+    expect(promptLog[1]?.sessionId).toBe('acp-retry-1')
+    expect(promptLog[1]?.text).toContain('<dsh-transient-retry>')
+    const call2 = s2.blocks.find((b) => b.type === 'tool-call')
+    expect(call2?.type).toBe('tool-call')
+    const a2 = createAssistantMessage({ content: s2.blocks, source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    const tr2 = createToolResultMessage({ callId: call2!.id, content: [{ type: 'text', text: 'val2' }], isError: false })
+
+    // Step 3：回喂第二个工具结果，无缝续接 retryActive 完成整轮
+    const s3 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      sessionId: sid1,
+      tools: toolSchema,
+      messages: [u1, a1, tr1, a2, tr2],
+    })
+    expect(s3.finishReason?.kind).toBe('stop')
+    expect(s3.blocks).toEqual([{ type: 'text', text: 'done:val1+val2' }])
+    expect(newSessionCalls).toBe(1)
+
+    // 场景 2：已复用会话的新一轮首步遇到 503 UNAVAILABLE -> 保留原 sessionId 自动重试且不重复发送用户原话
+    mode = 'reuse-503-then-ok'
+    promptAttempt = 0
+    promptLog.length = 0
+    const a3 = createAssistantMessage({ content: s3.blocks, source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    const u2 = createUserMessage({ content: [{ type: 'text', text: 'follow-up-unique-token' }], source: { kind: 'user' } })
+    const s4 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      sessionId: sid1,
+      tools: toolSchema,
+      messages: [u1, a1, tr1, a2, tr2, a3, u2],
+    })
+    expect(s4.finishReason?.kind).toBe('stop')
+    expect(s4.blocks).toEqual([{ type: 'text', text: 'reused-retry-ok' }])
+    expect(s4.textDeltas.join('')).toBe('reused-retry-ok')
+    expect(newSessionCalls).toBe(1)
+    expect(promptLog).toHaveLength(2)
+    expect(promptLog[0]?.text).toContain('follow-up-unique-token')
+    expect(promptLog[1]?.sessionId).toBe('acp-retry-1')
+    expect(promptLog[1]?.text).toContain('<dsh-transient-retry>')
+    expect(promptLog[1]?.text).not.toContain('follow-up-unique-token')
+
+    // 场景 3：全新会话首步遇到 404 NOT_FOUND -> 关闭空会话并新建 session/new 重发原始 prompt 成功
+    mode = 'fresh-404-then-ok'
+    promptAttempt = 0
+    promptLog.length = 0
+    const sid2 = 'dsh-transient-2' as GenerateOptions['sessionId']
+    const uFresh = createUserMessage({ content: [{ type: 'text', text: 'fresh-hello' }], source: { kind: 'user' } })
+    const sFresh = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      sessionId: sid2,
+      messages: [uFresh],
+    })
+    expect(sFresh.finishReason?.kind).toBe('stop')
+    expect(sFresh.blocks).toEqual([{ type: 'text', text: 'fresh-retry-ok' }])
+    expect(promptLog).toHaveLength(2)
+    expect(promptLog[0]?.sessionId).not.toBe(promptLog[1]?.sessionId)
+    expect(closedSessions).toContain(promptLog[0]?.sessionId)
+    expect(promptLog[1]?.text).toContain('fresh-hello')
+
+    // 场景 4：非瞬态 429 quota 绝不重试，且不漏出 ⚠ 伪正文；持续 404 耗尽 2 次重试后以 AGY_UPSTREAM_ERROR_NOTICE 收尾
+    mode = 'non-retryable-429'
+    promptAttempt = 0
+    const s429 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      purpose: 'session-title',
+      messages: [createUserMessage({ content: [{ type: 'text', text: 'title' }], source: { kind: 'user' } })],
+    })
+    expect(promptAttempt).toBe(1)
+    expect(s429.blocks).toEqual([])
+    expect(s429.finishReason?.kind).toBe('error')
+    expect(s429.finishReason?.failure?.code).toBe(AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE)
+
+    mode = 'exhaust-404'
+    promptAttempt = 0
+    const sExhaust = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      purpose: 'session-title',
+      messages: [createUserMessage({ content: [{ type: 'text', text: 'title' }], source: { kind: 'user' } })],
+    })
+    expect(promptAttempt).toBe(3)
+    expect(sExhaust.blocks).toEqual([])
+    expect(sExhaust.finishReason?.kind).toBe('error')
+    expect(sExhaust.finishReason?.failure?.code).toBe(AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE)
+
+    await mcpClient?.close().catch(() => undefined)
+    await mcpTransport?.close().catch(() => undefined)
+    await adapter.dispose()
+    await store.close()
   })
 })

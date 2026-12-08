@@ -58,6 +58,8 @@ export interface AntigravityAdapterOptions {
     };
     readImage?: ImageReader;
     canReadImages?: () => boolean;
+    /** 覆盖上游瞬态错误自动重试退避序列（毫秒）；空数组可禁用自动重试（测试用）。 */
+    transientRetryDelaysMs?: readonly number[];
     log?: AdapterLog;
 }
 export declare class AntigravityAcpAdapter extends LlmAdapter {

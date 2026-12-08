@@ -54,6 +54,7 @@ import {
   buildFullPrompt,
   buildMidTurnHostContent,
   buildToolResultContent,
+  buildTransientRetryPrompt,
   hasPriorConversation,
   hasPriorProviderConversation,
   lastAssistantFromOtherProvider,
@@ -67,6 +68,9 @@ export const AGY_PROVIDER_ID = PROVIDER_ID
 export const AGY_ADAPTER_ERROR = {
   SESSION_UNRECOVERABLE: 'AGY_SESSION_UNRECOVERABLE',
 } as const
+
+/** 上游瞬态伪正文错误（如 HTTP 404 Requested entity was not found / 5xx）的默认自动重试退避序列。 */
+const DEFAULT_TRANSIENT_RETRY_DELAYS_MS: readonly number[] = [350, 1000]
 
 export interface AdapterLog {
   info(message: string): void
@@ -118,6 +122,8 @@ export interface AntigravityAdapterOptions {
   }
   readImage?: ImageReader
   canReadImages?: () => boolean
+  /** 覆盖上游瞬态错误自动重试退避序列（毫秒）；空数组可禁用自动重试（测试用）。 */
+  transientRetryDelaysMs?: readonly number[]
   log?: AdapterLog
 }
 
@@ -457,7 +463,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         // 必须在 rotateContinuation 刷新 #knownIds 前提取步间新增的宿主消息，避免被静默吞掉（Issue #10）。
         const midTurnHostMessages = existing.continuation.collectMidTurnHostMessages(options, tail.length)
         rotateContinuation(existing, options)
-        yield* this.#runContinuation(lockKey, existing, options, tail, midTurnHostMessages)
+        yield* this.#runContinuation(lockKey, existing, options, round, tail, midTurnHostMessages)
         return
       }
       // 不能续接：终止旧回合再开新轮
@@ -625,7 +631,185 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       }
     }
 
-    this.#retainLinkStream(link)
+    let promptContent: PromptContent
+    try {
+      const imageOpts = this.#imageOptions(options.signal)
+      if (reused && live) {
+        const baseOffset = deltaStartIndex ?? live.sentCount
+        const skipToolResults = shouldSkipToolResultsForRecord(options.messages, baseOffset, live.cancelled)
+        const delta = incrementalMessages(options.messages, baseOffset, { skipToolResults })
+        promptContent = await buildDeltaPrompt(delta, imageOpts)
+      } else {
+        const systemBlock = systemViaMeta ? undefined : options.system
+        promptContent = await buildFullPrompt(systemBlock, options.messages, tools, {
+          ...imageOpts,
+          onBudget: (report) => {
+            this.#options.log?.warn(
+              `antigravity-acp: 冷重放超出字节预算 ${report.originalBytes}B → ${report.finalBytes}B，`
+              + `省略工具结果 ${report.elidedToolResults} 条、较早消息 ${report.droppedMessages} 条`,
+            )
+          },
+        })
+      }
+    } catch (error) {
+      this.#bridge.invalidateScope(bridgeOwner, 'prompt 构造失败')
+      void this.#closeSessionQuietly(link, sessionId)
+      if (chatKey !== undefined && live) this.#coordinator.drop(chatKey, !reused)
+      throw error
+    }
+
+    const retryDelays = this.#transientRetryDelays()
+    let currentLink = link
+    let currentSessionId = sessionId
+    let currentLive = live
+    let currentPrompt = promptContent
+
+    for (let freshAttempt = 0; ; freshAttempt += 1) {
+      this.#retainLinkStream(currentLink)
+      const active = this.#createActiveTurn({
+        lockKey,
+        chatKey,
+        bridgeOwner,
+        link: currentLink,
+        sessionId: currentSessionId,
+        live: currentLive,
+        options,
+        settings,
+        account,
+      })
+      const { turn, continuation } = active
+      let retryWithFreshSession = false
+      let retryFailureMessage = ''
+      let deferredFinish: Extract<StreamChunk, { type: 'finish' }> | undefined
+
+      try {
+        if (currentLive) await withAbort(this.#coordinator.markInFlightBeforePrompt(currentLive), options.signal)
+        if (this.#disposed) {
+          turn.abort('adapter 已卸载')
+          throw new LlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
+        }
+
+        this.#options.log?.info(
+          `antigravity-acp: 回合开始 model=${options.model} purpose=${options.purpose ?? 'chat'} session=${currentSessionId} tools=${tools.length}`
+          + `${reused ? ' reused=true' : ''}${freshAttempt > 0 ? ` retry=${freshAttempt}` : ''}`,
+        )
+
+        turn.startPrompt(currentPrompt, options.signal)
+        const emitted: ContentBlock[] = []
+        for await (const chunk of drainTurn(turn)) {
+          if (chunk.type === 'block-end') {
+            continuation.emitted(chunk.block)
+            emitted.push(structuredClone(chunk.block))
+          }
+          if (chunk.type === 'finish') {
+            const canRetry = this.#canAutoRetryTransient(turn, chunk, options.signal)
+            if (canRetry && reused && currentLive && !currentLink.closed && retryDelays.length > 0) {
+              // 复用会话：本步 delta 已由 agy 接收进轨迹，保留原 sessionId 与提示缓存，原地续发重试提示。
+              this.#coordinator.advance(currentLive, options, [], true, 'cancelled')
+              yield* this.#runTransientRetryOnSession({
+                lockKey,
+                chatKey,
+                bridgeOwner,
+                link: currentLink,
+                sessionId: currentSessionId,
+                live: currentLive,
+                options,
+                settings,
+                account,
+                initialFailureChunk: chunk,
+                failureLabel: '回合',
+              })
+              return
+            }
+            if (canRetry && !reused && freshAttempt < retryDelays.length) {
+              // 全新会话（含 one-shot）：尚无缓存，直接关闭未生效会话并重建干净 session/new 重发原始 prompt。
+              retryWithFreshSession = true
+              retryFailureMessage = chunk.reason.kind === 'error' ? chunk.reason.failure.message : ''
+              deferredFinish = chunk
+              break
+            }
+            if (currentLive) {
+              this.#commitTurnFinish(currentLive, options, emitted, turn, chunk, reused, bridgeOwner, '回合失败，清理失效 ACP 会话')
+            }
+          }
+          yield chunk
+        }
+      } finally {
+        if (turn.promptSettled || turn.terminated) {
+          this.#cleanupActive(lockKey, active)
+          if (chatKey === undefined) {
+            if (!retryWithFreshSession) this.#bridge.releaseScope(bridgeOwner)
+            void this.#closeSessionQuietly(currentLink, currentSessionId).finally(() => {
+              this.#options.onEphemeralSessionClosed?.(currentSessionId, account)
+            })
+          } else if (retryWithFreshSession) {
+            this.#coordinator.drop(chatKey, true, { allowFreshRetry: true })
+            void this.#closeSessionQuietly(currentLink, currentSessionId)
+          }
+        }
+        this.#releaseLinkStream(currentLink)
+      }
+
+      if (!retryWithFreshSession) return
+
+      const delayMs = retryDelays[freshAttempt] ?? 0
+      this.#options.log?.warn(
+        `antigravity-acp: 检测到上游瞬态错误（${retryFailureMessage}），将在 ${delayMs}ms 后重建 ACP 会话自动重试`
+        + `（第 ${freshAttempt + 1}/${retryDelays.length} 次） oldSession=${currentSessionId}`,
+      )
+      try {
+        await sleepWithAbort(delayMs, options.signal)
+      } catch {
+        yield {
+          type: 'finish',
+          reason: { kind: 'aborted', failure: { code: AGY_TURN_ERROR.ABORTED, message: 'Antigravity ACP 自动重试在等待期间被取消' } },
+        }
+        return
+      }
+      if (this.#disposed) {
+        if (deferredFinish) yield deferredFinish
+        return
+      }
+      const prepared = await this.#openNewSession(bridgeOwner, options, settings, round)
+      currentLink = prepared.link
+      currentSessionId = prepared.sessionId
+      if (prepared.systemViaMeta !== systemViaMeta) {
+        const imageOpts = this.#imageOptions(options.signal)
+        const systemBlock = prepared.systemViaMeta ? undefined : options.system
+        currentPrompt = await buildFullPrompt(systemBlock, options.messages, tools, imageOpts)
+      }
+      if (chatKey !== undefined) {
+        currentLive = this.#coordinator.registerNew({
+          key: chatKey,
+          sessionId: currentSessionId,
+          link: currentLink,
+          options,
+          systemViaMeta: prepared.systemViaMeta,
+          configOptions: prepared.configOptions,
+          accountId: account?.id,
+          accountRevision: account?.revision,
+        })
+      } else {
+        currentLive = undefined
+      }
+    }
+  }
+
+  /**
+   * [antigravity-acp team 2026-12-07 -06:00] 封装活跃 PromptTurn 构造与事件绑定，供首轮与瞬态自动重试共用。
+   */
+  #createActiveTurn(input: {
+    lockKey: string
+    chatKey: string | undefined
+    bridgeOwner: string
+    link: AgentLink
+    sessionId: string
+    live: LiveSession | undefined
+    options: GenerateOptions
+    settings: ReturnType<AntigravityAdapterOptions['readSettings']>
+    account: AdapterAccountRef
+  }): ActiveConversation {
+    const { lockKey, chatKey, bridgeOwner, link, sessionId, live, options, settings, account } = input
     const continuation = new ContinuationState(options)
     const turn = new PromptTurn(sessionId, {
       link,
@@ -719,95 +903,193 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     }
     this.#turnsBySession.set(sessionId, active)
     this.#turnsByKey.set(lockKey, active)
+    return active
+  }
 
-    let promptContent: PromptContent
-    try {
-      const imageOpts = this.#imageOptions(options.signal)
-      if (reused && live) {
-        const baseOffset = deltaStartIndex ?? live.sentCount
-        const skipToolResults = shouldSkipToolResultsForRecord(options.messages, baseOffset, live.cancelled)
-        const delta = incrementalMessages(options.messages, baseOffset, { skipToolResults })
-        promptContent = await buildDeltaPrompt(delta, imageOpts)
-      } else {
-        const systemBlock = systemViaMeta ? undefined : options.system
-        promptContent = await buildFullPrompt(systemBlock, options.messages, tools, {
-          ...imageOpts,
-          onBudget: (report) => {
-            this.#options.log?.warn(
-              `antigravity-acp: 冷重放超出字节预算 ${report.originalBytes}B → ${report.finalBytes}B，`
-              + `省略工具结果 ${report.elidedToolResults} 条、较早消息 ${report.droppedMessages} 条`,
-            )
-          },
-        })
-      }
-    } catch (error) {
-      this.#bridge.invalidateScope(bridgeOwner, 'prompt 构造失败')
-      this.#cleanupActive(lockKey, active)
-      this.#releaseLinkStream(link)
-      void this.#closeSessionQuietly(link, sessionId)
-      if (chatKey !== undefined && live) this.#coordinator.drop(chatKey, !reused)
-      throw error
+  #transientRetryDelays(): readonly number[] {
+    return this.#options.transientRetryDelaysMs ?? DEFAULT_TRANSIENT_RETRY_DELAYS_MS
+  }
+
+  #canAutoRetryTransient(
+    turn: PromptTurn,
+    finishChunk: Extract<StreamChunk, { type: 'finish' }>,
+    signal?: AbortSignal,
+  ): boolean {
+    return finishChunk.reason.kind === 'error'
+      && turn.retryableUpstreamFailure
+      && !turn.hasEmittedChunks
+      && turn.promptSettled
+      && !this.#disposed
+      && !signal?.aborted
+  }
+
+  #commitTurnFinish(
+    live: LiveSession,
+    options: GenerateOptions,
+    emitted: readonly ContentBlock[],
+    turn: PromptTurn,
+    chunk: Extract<StreamChunk, { type: 'finish' }>,
+    reused: boolean,
+    bridgeOwner: string,
+    failReason: string,
+  ): void {
+    const outcome = classifyTurnOutcome(chunk.reason.kind, turn.promptSettled, {
+      reused,
+      consecutiveErrors: live.consecutiveErrors,
+    })
+    if (chunk.reason.kind === 'error' && outcome === 'cancelled') {
+      live.consecutiveErrors = (live.consecutiveErrors ?? 0) + 1
     }
+    this.#coordinator.advance(live, options, emitted, turn.promptSettled, outcome, {
+      allowFreshRetry: chunk.reason.kind === 'error' && turn.promptSettled,
+    })
+    if (outcome === 'failed') {
+      this.#bridge.invalidateScope(bridgeOwner, failReason)
+      void this.#closeSessionQuietly(live.link, turn.sessionId)
+    }
+  }
 
-    try {
-      if (live) await withAbort(this.#coordinator.markInFlightBeforePrompt(live), options.signal)
-      if (this.#disposed) {
-        turn.abort('adapter 已卸载')
-        throw new LlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
-      }
+  /**
+   * [antigravity-acp team 2026-12-07 -06:00] 在原 ACP 会话上原地自动重试上游瞬态错误。
+   *
+   * 现象：复用会话的首步增量或工具续轮步遭遇 daily-cloudcode-pa.googleapis.com 瞬态 HTTP 404 / 5xx 时，
+   * agy 已经把本步输入/工具结果写入轨迹并以 end_turn 结束 prompt，原会话与提示缓存依然完整可用。
+   * 证据：2026-12-07 21:59:19 acp-server 日志与 DSH 会话 seq 2567/2575（同 session 下一步命中 18.15 万缓存）。
+   * 选择：仅在尚未向 DSH 产出任何可见块（!turn.hasEmittedChunks）且错误属于瞬态白名单时，按有限退避在原
+   * sessionId 发起新 PromptTurn 并发送 buildTransientRetryPrompt()；若重试产出工具调用则自然停泊等待后续续轮。
+   * 验证：tests/session-core.test.ts 覆盖工具续轮/复用首轮瞬态重试成功、耗尽回退与中途取消。
+   */
+  async *#runTransientRetryOnSession(input: {
+    lockKey: string
+    chatKey: string | undefined
+    bridgeOwner: string
+    link: AgentLink
+    sessionId: string
+    live: LiveSession | undefined
+    options: GenerateOptions
+    settings: ReturnType<AntigravityAdapterOptions['readSettings']>
+    account: AdapterAccountRef
+    initialFailureChunk: Extract<StreamChunk, { type: 'finish' }>
+    failureLabel: string
+  }): AsyncGenerator<StreamChunk> {
+    const delays = this.#transientRetryDelays()
+    let lastFinishChunk = input.initialFailureChunk
+    const tools = input.options.tools ?? []
 
-      this.#options.log?.info(
-        `antigravity-acp: 回合开始 model=${options.model} purpose=${options.purpose ?? 'chat'} session=${sessionId} tools=${tools.length}`
-        + `${reused ? ' reused=true' : ''}`,
+    for (let attempt = 0; attempt < delays.length; attempt += 1) {
+      if (this.#disposed || input.link.closed) break
+      const delayMs = delays[attempt] ?? 0
+      const failureMessage = lastFinishChunk.reason.kind === 'error' ? lastFinishChunk.reason.failure.message : ''
+      this.#options.log?.warn(
+        `antigravity-acp: ${input.failureLabel}检测到上游瞬态错误（${failureMessage}），将在 ${delayMs}ms 后在原 ACP 会话自动重试`
+        + `（第 ${attempt + 1}/${delays.length} 次） session=${input.sessionId}`,
       )
+      try {
+        await sleepWithAbort(delayMs, input.options.signal)
+      } catch {
+        yield {
+          type: 'finish',
+          reason: { kind: 'aborted', failure: { code: AGY_TURN_ERROR.ABORTED, message: 'Antigravity ACP 自动重试在等待期间被取消' } },
+        }
+        return
+      }
+      if (this.#disposed || input.link.closed) break
 
-      turn.startPrompt(promptContent, options.signal)
-      const emitted: ContentBlock[] = []
-      for await (const chunk of drainTurn(turn)) {
-        if (chunk.type === 'block-end') {
-          continuation.emitted(chunk.block)
-          emitted.push(structuredClone(chunk.block))
-        }
-        if (chunk.type === 'finish' && live) {
-          const outcome = classifyTurnOutcome(chunk.reason.kind, turn.promptSettled, {
-            reused,
-            consecutiveErrors: live.consecutiveErrors,
-          })
-          if (chunk.reason.kind === 'error' && outcome === 'cancelled') {
-            live.consecutiveErrors = (live.consecutiveErrors ?? 0) + 1
-          }
-          this.#coordinator.advance(live, options, emitted, turn.promptSettled, outcome, {
-            allowFreshRetry: chunk.reason.kind === 'error' && turn.promptSettled,
-          })
-          if (outcome === 'failed') {
-            this.#bridge.invalidateScope(bridgeOwner, '回合失败，清理失效 ACP 会话')
-            void this.#closeSessionQuietly(link, sessionId)
-          }
-        }
-        yield chunk
+      if (tools.length > 0) this.#bridge.activateRound(tools, input.bridgeOwner)
+      else this.#bridge.resetPending('上游瞬态错误自动重试', input.bridgeOwner)
+
+      if (input.live) {
+        await withAbort(this.#coordinator.markInFlightBeforePrompt(input.live), input.options.signal)
       }
-    } finally {
-      if (turn.promptSettled || turn.terminated) {
-        this.#cleanupActive(lockKey, active)
-        if (chatKey === undefined) {
-          this.#bridge.releaseScope(bridgeOwner)
-          void this.#closeSessionQuietly(link, sessionId).finally(() => {
-            this.#options.onEphemeralSessionClosed?.(sessionId, account)
-          })
+      if (this.#disposed || input.link.closed) break
+
+      const retryActive = this.#createActiveTurn({
+        lockKey: input.lockKey,
+        chatKey: input.chatKey,
+        bridgeOwner: input.bridgeOwner,
+        link: input.link,
+        sessionId: input.sessionId,
+        live: input.live,
+        options: input.options,
+        settings: input.settings,
+        account: input.account,
+      })
+      const { turn: retryTurn, continuation: retryContinuation } = retryActive
+      let retryAgain = false
+
+      try {
+        retryTurn.startPrompt(buildTransientRetryPrompt(), input.options.signal)
+        const retryEmitted: ContentBlock[] = []
+        for await (const chunk of drainTurn(retryTurn)) {
+          if (chunk.type === 'block-end') {
+            retryContinuation.emitted(chunk.block)
+            retryEmitted.push(structuredClone(chunk.block))
+          }
+          if (chunk.type === 'finish') {
+            if (
+              this.#canAutoRetryTransient(retryTurn, chunk, input.options.signal)
+              && attempt + 1 < delays.length
+              && !input.link.closed
+            ) {
+              lastFinishChunk = chunk
+              retryAgain = true
+              break
+            }
+            if (input.live) {
+              this.#commitTurnFinish(
+                input.live,
+                input.options,
+                retryEmitted,
+                retryTurn,
+                chunk,
+                true,
+                input.bridgeOwner,
+                `${input.failureLabel}失败，清理失效 ACP 会话`,
+              )
+            }
+            yield chunk
+            return
+          }
+          yield chunk
+        }
+      } finally {
+        if (retryTurn.promptSettled || retryTurn.terminated) {
+          this.#cleanupActive(input.lockKey, retryActive)
         }
       }
-      this.#releaseLinkStream(link)
+
+      if (!retryAgain) return
     }
+
+    if (input.live) {
+      const outcome = classifyTurnOutcome(lastFinishChunk.reason.kind, true, {
+        reused: true,
+        consecutiveErrors: input.live.consecutiveErrors,
+      })
+      if (lastFinishChunk.reason.kind === 'error' && outcome === 'cancelled') {
+        input.live.consecutiveErrors = (input.live.consecutiveErrors ?? 0) + 1
+      }
+      this.#coordinator.advance(input.live, input.options, [], true, outcome, {
+        allowFreshRetry: lastFinishChunk.reason.kind === 'error',
+      })
+      if (outcome === 'failed') {
+        this.#bridge.invalidateScope(input.bridgeOwner, `${input.failureLabel}失败，清理失效 ACP 会话`)
+        void this.#closeSessionQuietly(input.link, input.sessionId)
+      }
+    }
+    yield lastFinishChunk
   }
 
   async *#runContinuation(
     lockKey: string,
     active: ActiveConversation,
     options: GenerateOptions,
+    round: RoundAccount,
     tail: readonly RequestMessage[],
     midTurnHostMessages: readonly RequestMessage[] = [],
   ): AsyncGenerator<StreamChunk> {
     const { turn, link } = active
+    const settings = this.#options.readSettings()
     this.#retainLinkStream(link)
     let failed = false
     try {
@@ -857,20 +1139,31 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           active.continuation.emitted(chunk.block)
           emitted.push(structuredClone(chunk.block))
         }
-        if (chunk.type === 'finish' && live) {
-          const outcome = classifyTurnOutcome(chunk.reason.kind, turn.promptSettled, {
-            reused: true,
-            consecutiveErrors: live.consecutiveErrors,
-          })
-          if (chunk.reason.kind === 'error' && outcome === 'cancelled') {
-            live.consecutiveErrors = (live.consecutiveErrors ?? 0) + 1
+        if (chunk.type === 'finish') {
+          if (
+            this.#canAutoRetryTransient(turn, chunk, options.signal)
+            && !link.closed
+            && this.#transientRetryDelays().length > 0
+          ) {
+            // 工具结果已通过 MCP 写入 agy 轨迹，先将本地游标对齐到包含本步工具结果的位置，再原地重试。
+            if (live) this.#coordinator.advance(live, options, [], true, 'cancelled')
+            yield* this.#runTransientRetryOnSession({
+              lockKey,
+              chatKey,
+              bridgeOwner: turn.bridgeOwner,
+              link,
+              sessionId: turn.sessionId,
+              live,
+              options,
+              settings,
+              account: round.account,
+              initialFailureChunk: chunk,
+              failureLabel: '工具续轮',
+            })
+            return
           }
-          this.#coordinator.advance(live, options, emitted, turn.promptSettled, outcome, {
-            allowFreshRetry: chunk.reason.kind === 'error' && turn.promptSettled,
-          })
-          if (outcome === 'failed') {
-            this.#bridge.invalidateScope(turn.bridgeOwner, '工具续轮失败，清理失效 ACP 会话')
-            void this.#closeSessionQuietly(link, turn.sessionId)
+          if (live) {
+            this.#commitTurnFinish(live, options, emitted, turn, chunk, true, turn.bridgeOwner, '工具续轮失败，清理失效 ACP 会话')
           }
         }
         yield chunk
@@ -1373,6 +1666,26 @@ export function extractAntigravityTierName(meta: unknown): string | undefined {
   if (!tier || typeof tier !== 'object') return undefined
   const name = (tier as { name?: unknown }).name
   return typeof name === 'string' && name.trim().length > 0 ? name.trim() : undefined
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) {
+    throwIfAborted(signal)
+    return Promise.resolve()
+  }
+  throwIfAborted(signal)
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      reject(signal?.reason instanceof Error ? signal.reason : new Error('Antigravity ACP 自动重试已取消'))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    timer.unref?.()
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 async function* drainTurn(turn: PromptTurn): AsyncGenerator<StreamChunk> {

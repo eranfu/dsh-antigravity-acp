@@ -99,6 +99,10 @@ export class PromptTurn {
   #hasOutput = false
   #nativeRefusals = 0
   #stepTextParts: string[] = []
+  #pendingNoticeText: Array<{ messageId: string | undefined; text: string }> = []
+  #bufferingPotentialNotice = true
+  #hasEmittedChunks = false
+  #retryableUpstreamFailure = false
   #stepToolCallSeen = false
   readonly #stepToolCallIds = new Set<string>()
   readonly #priorStepToolCallIds = new Set<string>()
@@ -122,6 +126,8 @@ export class PromptTurn {
 
   get promptSettled(): boolean { return this.#promptSettled }
   get promptStarted(): boolean { return this.#promptStarted }
+  get hasEmittedChunks(): boolean { return this.#hasEmittedChunks }
+  get retryableUpstreamFailure(): boolean { return this.#retryableUpstreamFailure }
   get terminated(): boolean { return this.#terminated }
   get parkedCalls(): readonly BridgeParkedCall[] { return this.#parked }
   get awaitingToolResults(): boolean {
@@ -223,6 +229,10 @@ export class PromptTurn {
     this.#stepToolCallIds.clear()
     this.#stepToolCallSeen = false
     this.#stepTextParts = []
+    this.#pendingNoticeText = []
+    this.#bufferingPotentialNotice = true
+    this.#hasEmittedChunks = false
+    this.#retryableUpstreamFailure = false
     this.#abortCleanup?.()
     this.#abortCleanup = undefined
     if (signal) this.#attachAbort(signal)
@@ -369,10 +379,13 @@ export class PromptTurn {
   #finishWith(response: PromptResponse): void {
     const reason = this.#mapStopReason(response.stopReason)
     if (reason) {
+      this.#flushPendingNoticeText()
       this.#fail(reason, true)
       return
     }
     if (response.stopReason === 'end_turn' && !this.#hasOutput) {
+      this.#pendingNoticeText = []
+      this.#bufferingPotentialNotice = false
       if (this.#nativeRefusals > 0) {
         this.#fail({
           code: AGY_TURN_ERROR.NATIVE_ACTIVITY_REFUSED,
@@ -387,12 +400,23 @@ export class PromptTurn {
       return
     }
     if (response.stopReason === 'end_turn') {
-      const notice = describeUpstreamErrorNotice(this.#stepTextParts.join(''), this.#stepToolCallSeen)
+      const stepText = this.#stepTextParts.join('')
+      const notice = describeUpstreamErrorNotice(stepText, this.#stepToolCallSeen)
       if (notice !== undefined) {
+        // [antigravity-acp team 2026-12-07 -06:00] 丢弃已缓冲的伪正文上游错误通告，不再向 DSH 流出 text-delta。
+        // 现象：agy 在上游 HTTP 404/5xx 失败时先发 agent_message_chunk("⚠ NOT_FOUND (code 404): ...") 再以 end_turn 结束，
+        // 旧逻辑立即流出了 block-start/text-delta/block-end，既污染会话记录又阻断了适配器内透明重试。
+        // 证据：DSH 事件 seq 2567 与 acp-server-20261207_213544-63048.log:1582。
+        // 选择：仅对可能成为单行上游通告的前缀做短缓冲，命中通告时整段抑制并标记是否可瞬态重试；正常回复首字即直通放行。
+        // 验证：tests/session-core.test.ts 与 tests/tool-schema-and-refusal.test.ts。
+        this.#pendingNoticeText = []
+        this.#bufferingPotentialNotice = false
+        this.#retryableUpstreamFailure = isRetryableUpstreamErrorNotice(stepText)
         this.#fail({ code: AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE, message: notice }, true)
         return
       }
     }
+    this.#flushPendingNoticeText()
     this.finishRound(this.#usage.reconcileFinalStep(response.usage ?? undefined))
   }
 
@@ -481,6 +505,7 @@ export class PromptTurn {
         if (toolCallId !== undefined && this.#priorStepToolCallIds.has(toolCallId)) return
         if (toolCallId !== undefined) this.#stepToolCallIds.add(toolCallId)
         this.#stepToolCallSeen = true
+        this.#flushPendingNoticeText()
         return
       }
       default:
@@ -495,8 +520,32 @@ export class PromptTurn {
     }
     const text = renderContentText(content)
     if (text === undefined) return
-    if (blockType === 'text') this.#stepTextParts.push(text)
-    if (blockType === 'text' && text.trim().length > 0) this.#hasOutput = true
+    if (blockType === 'text') {
+      this.#stepTextParts.push(text)
+      if (text.trim().length > 0) this.#hasOutput = true
+      if (this.#bufferingPotentialNotice) {
+        this.#pendingNoticeText.push({ messageId, text })
+        if (mayStillBecomeUpstreamErrorNotice(this.#stepTextParts.join(''), this.#stepToolCallSeen)) return
+        this.#flushPendingNoticeText()
+        return
+      }
+    } else if (this.#pendingNoticeText.length > 0) {
+      this.#flushPendingNoticeText()
+    }
+    this.#emitTextChunk(blockType, messageId, text)
+  }
+
+  #flushPendingNoticeText(): void {
+    this.#bufferingPotentialNotice = false
+    if (this.#pendingNoticeText.length === 0) return
+    const pending = this.#pendingNoticeText
+    this.#pendingNoticeText = []
+    for (const item of pending) {
+      this.#emitTextChunk('text', item.messageId, item.text)
+    }
+  }
+
+  #emitTextChunk(blockType: 'text' | 'reasoning', messageId: string | undefined, text: string): void {
     if (this.#open && (this.#open.blockType !== blockType || this.#open.messageId !== messageId)) {
       this.closeOpenBlock()
     }
@@ -513,6 +562,7 @@ export class PromptTurn {
   #emitToolCallBlock(call: BridgeParkedCall): void {
     this.#hasOutput = true
     this.#stepToolCallSeen = true
+    this.#flushPendingNoticeText()
     this.closeOpenBlock()
     const index = this.#nextIndex++
     this.#push({ type: 'block-start', index, blockType: 'tool-call' })
@@ -525,6 +575,9 @@ export class PromptTurn {
 
   #push(chunk: StreamChunk): void {
     if (this.#producerDone) return
+    if (chunk.type !== 'finish' && chunk.type !== 'usage') {
+      this.#hasEmittedChunks = true
+    }
     this.#queue.push(chunk)
     this.#wake()
   }
@@ -546,8 +599,64 @@ export class PromptTurn {
   }
 }
 
+const MODEL_NOT_FOUND_BANNER_PREFIX = 'the requested model was not found, or your project does not have access to it.'
+const MAX_BUFFERED_NOTICE_CHARS = 600
+
+export function mayStillBecomeUpstreamErrorNotice(text: string, toolCallSeen: boolean): boolean {
+  if (toolCallSeen) return false
+  const trimmedStart = text.replace(/^\s+/, '')
+  if (trimmedStart.length === 0) return text.length <= MAX_BUFFERED_NOTICE_CHARS
+  if (trimmedStart.length > MAX_BUFFERED_NOTICE_CHARS) return false
+  if (/\r?\n\s*\S/.test(trimmedStart)) return false
+  if (trimmedStart.startsWith('⚠')) return true
+  const lower = trimmedStart.toLowerCase()
+  return MODEL_NOT_FOUND_BANNER_PREFIX.startsWith(lower)
+    || lower.startsWith(MODEL_NOT_FOUND_BANNER_PREFIX)
+}
+
 export function isModelNotFoundErrorText(text: string): boolean {
   return /unknown model key\s+\S+\s*:\s*model not found|Unknown model ID\b/i.test(text)
+}
+
+/**
+ * [antigravity-acp team 2026-12-07 -06:00] 判定已被拦截的伪正文上游通告是否属于无副作用的瞬态故障。
+ *
+ * 现象：上游 daily-cloudcode-pa.googleapis.com 偶发在工具续轮或对话请求时返回瞬态 HTTP 404
+ * （`NOT_FOUND (code 404): Requested entity was not found.`）或 5xx/传输超时，agy 将其转为单行
+ * `⚠ ...` 正文并结束本轮；同会话下一请求立即命中缓存成功。
+ * 证据：acp-server-20261207_213544-63048.log:1582 与 DSH 会话 seq 2567/2575。
+ * 选择：仅放行明确可重试的瞬态传输/服务端错误（404 Requested entity was not found、408/409/5xx、
+ * 瞬态 executor 传输/超时错误）；账号验证、5 小时限额、429 quota、403 账单/封禁、模型目录缺失均不原地重试，
+ * 以便调用方或编排器立即换号或提示用户。
+ * 验证：tests/tool-schema-and-refusal.test.ts 与 tests/session-core.test.ts。
+ */
+export function isRetryableUpstreamErrorNotice(text: string): boolean {
+  if (/^\s*⚠\s*Verification Required\s*$/i.test(text)) return false
+  if (/^\s*⚠\s*5-hour usage limit reached\b[^\n]*$/i.test(text)) return false
+  if (/^\s*⚠?\s*The requested model was not found,\s*or your project does not have access to it\.?\s*$/i.test(text)) return false
+  if (/^\s*⚠\s+([^\n]*(?:account\s+(?:has been\s+)?(?:suspended|disabled)|billing|terms of service|appeal)[^\n]*)$/im.test(text)) return false
+
+  const executorMatch = /^\s*⚠\s+agent executor error\s*:\s*([^\n]+?)\s*$/i.exec(text)
+  if (executorMatch !== null) {
+    const detail = executorMatch[1] ?? ''
+    if (isModelNotFoundErrorText(detail)) return false
+    if (/Requested entity was not found/i.test(detail)) return true
+    if (/\b(?:HTTP\s+5\d\d|code\s+5\d\d|500|502|503|504|408|409)\b/i.test(detail)) return true
+    if (/(?:context deadline exceeded|DEADLINE_EXCEEDED|UNAVAILABLE|INTERNAL|BAD_GATEWAY|connection reset|ECONNRESET|ETIMEDOUT|unexpected EOF|\bEOF\b|stream error)/i.test(detail)) return true
+    if (/transport error/i.test(detail) && !/\b(?:400|401|403|INVALID_ARGUMENT|UNAUTHENTICATED|PERMISSION_DENIED)\b/i.test(detail)) {
+      return true
+    }
+    return false
+  }
+
+  const match = /^\s*⚠\s+([A-Z][A-Z0-9_]*)\s+\(code\s+(\d{3})\)\s*:\s*([^\n]*?)\s*$/.exec(text)
+  if (match === null) return false
+  const status = match[1] ?? ''
+  const code = Number(match[2] ?? '0')
+  const detail = match[3] ?? ''
+  if (code === 404 && status === 'NOT_FOUND' && /Requested entity was not found/i.test(detail)) return true
+  if (code === 408 || code === 409 || (code >= 500 && code <= 599)) return true
+  return false
 }
 
 export function describeUpstreamErrorNotice(text: string, toolCallSeen: boolean): string | undefined {

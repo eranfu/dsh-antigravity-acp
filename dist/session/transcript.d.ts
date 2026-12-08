@@ -9,6 +9,9 @@ export declare const CURRENT_REQUEST_CLOSE = "</dsh-current-request>";
 export declare const MID_TURN_EVENTS_OPEN = "<dsh-mid-turn-events>";
 export declare const MID_TURN_EVENTS_CLOSE = "</dsh-mid-turn-events>";
 export declare const MID_TURN_EVENTS_NOTICE_TEXT = "\u4EE5\u4E0B\u662F\u672C\u6B65\u5DE5\u5177\u6267\u884C\u671F\u95F4 DSH \u6295\u9012\u7684\u5BBF\u4E3B\u4E8B\u4EF6\u4E0E\u4E0A\u4E0B\u6587\u901A\u77E5\uFF08\u4F8B\u5982\u5B50\u667A\u80FD\u4F53\u5B8C\u6210\u6C47\u62A5\u3001\u540E\u53F0\u4EFB\u52A1\u7ED3\u679C\u3001\u6280\u80FD\u5185\u5BB9\u6216\u73AF\u5883\u66F4\u65B0\uFF09\uFF0C\u5B83\u4EEC\u5E76\u975E\u4E0A\u8FF0\u5DE5\u5177\u81EA\u8EAB\u7684\u8FD4\u56DE\u5185\u5BB9\uFF0C\u8BF7\u4E00\u5E76\u9605\u8BFB\u5E76\u5904\u7406\uFF1A";
+export declare const TRANSIENT_RETRY_OPEN = "<dsh-transient-retry>";
+export declare const TRANSIENT_RETRY_CLOSE = "</dsh-transient-retry>";
+export declare const TRANSIENT_RETRY_NOTICE_TEXT: string;
 export declare const TOOL_POLICY_TEXT: string;
 export declare const HISTORY_NOTICE_TEXT: string;
 export declare const CURRENT_REQUEST_NOTICE_TEXT: string;
@@ -73,6 +76,19 @@ export declare function fitMessagesToBudget(messages: readonly RequestMessage[],
 };
 export declare function buildFullPrompt(system: string | undefined, messages: readonly RequestMessage[], tools: readonly ToolSchema[], options: FullPromptOptions): Promise<ContentBlock[]>;
 export declare function buildDeltaPrompt(messages: readonly RequestMessage[], options: ImageContentOptions): Promise<ContentBlock[]>;
+/**
+ * [antigravity-acp team 2026-12-07 -06:00] 原会话上游瞬态错误自动重试续发提示。
+ *
+ * 现象：上游 daily-cloudcode-pa.googleapis.com 偶发返回瞬态 HTTP 404（Requested entity was not found.）
+ * 或 5xx/传输中断，agy 在已接收本步用户消息或 MCP 工具回包后以 `⚠ ...` 伪正文和 `end_turn` 结束 prompt。
+ * 证据：2026-12-07 21:59:19 acp-server 日志 errorreport.go:282 与 DSH 会话事件 seq 2567/2575 证实，
+ * 同一 ACP sessionId 仍存活且保留完整轨迹与 18.15 万提示缓存，下一条 session/prompt 可直接命中缓存继续。
+ * 为什么需要：复用原 ACP sessionId 重试时，本步增量消息或工具回包已写入 agy 轨迹，不能重复发送原消息体，
+ * 也不能冷重放丢掉缓存，需要一条最小续发指令驱动模型继续产出本步回复或下一步工具调用。
+ * 选择：以 `<dsh-transient-retry>` 显式包裹最小指令，明确禁止提及瞬态错误与重复执行已成功工具。
+ * 验证：`tests/session-core.test.ts` 覆盖工具续轮与复用首轮瞬态错误原会话自动重试。
+ */
+export declare function buildTransientRetryPrompt(): ContentBlock[];
 export declare function buildToolResultContent(blocks: readonly DshContentBlock[], options: ImageContentOptions): Promise<CallToolResult['content']>;
 /**
  * 将工具续轮步间到达的宿主事件/上下文消息编码为可随 MCP 工具回包附带透传的内容块。
