@@ -765,9 +765,6 @@ function renderInBodyPortal(children) {
 function joinClass(...parts) {
 	return parts.filter(Boolean).join(" ");
 }
-function hasRenderable$1(value) {
-	return value !== void 0 && value !== null && value !== "" && value !== false;
-}
 const Button = react.default.forwardRef(function Button({ variant = "default", size = "md", confirming, className, type = "button", ...rest }, ref) {
 	return react.default.createElement("button", {
 		ref,
@@ -779,61 +776,7 @@ const Button = react.default.forwardRef(function Button({ variant = "default", s
 		...rest
 	});
 });
-function ConfirmButton({ label, confirmLabel, onConfirm, disabled, resetMs = 3e3, variant = "danger", onKeyDown, ...rest }) {
-	const [confirming, setConfirming] = react.default.useState(false);
-	const timerRef = react.default.useRef(void 0);
-	const clearTimer = react.default.useCallback(() => {
-		if (timerRef.current !== void 0) {
-			clearTimeout(timerRef.current);
-			timerRef.current = void 0;
-		}
-	}, []);
-	react.default.useEffect(() => clearTimer, [clearTimer]);
-	react.default.useEffect(() => {
-		if (disabled && confirming) {
-			setConfirming(false);
-			clearTimer();
-		}
-	}, [
-		disabled,
-		confirming,
-		clearTimer
-	]);
-	const handleClick = () => {
-		if (disabled) return;
-		if (confirming) {
-			clearTimer();
-			setConfirming(false);
-			onConfirm();
-			return;
-		}
-		setConfirming(true);
-		clearTimer();
-		timerRef.current = setTimeout(() => {
-			timerRef.current = void 0;
-			setConfirming(false);
-		}, resetMs);
-	};
-	const handleKeyDown = (event) => {
-		if (confirming && event.key === "Escape") {
-			event.preventDefault();
-			event.stopPropagation();
-			clearTimer();
-			setConfirming(false);
-		}
-		onKeyDown?.(event);
-	};
-	return react.default.createElement(Button, {
-		variant,
-		confirming,
-		disabled,
-		"aria-live": "polite",
-		onClick: handleClick,
-		onKeyDown: handleKeyDown,
-		...rest
-	}, confirming ? confirmLabel : label);
-}
-const Card = react.default.forwardRef(function Card({ active, as = "section", className, children, ...rest }, ref) {
+react.default.forwardRef(function Card({ active, as = "section", className, children, ...rest }, ref) {
 	return react.default.createElement(as, {
 		...rest,
 		ref,
@@ -841,13 +784,6 @@ const Card = react.default.forwardRef(function Card({ active, as = "section", cl
 		"data-active": active ? "true" : void 0
 	}, children);
 });
-function Tag({ tone = "default", className, children, ...rest }) {
-	return react.default.createElement("span", {
-		className: joinClass("dpui-tag", className),
-		"data-tone": tone === "default" ? void 0 : tone,
-		...rest
-	}, children);
-}
 function StatusDot({ tone = "idle", className, ...rest }) {
 	return react.default.createElement("span", {
 		"aria-hidden": true,
@@ -864,7 +800,7 @@ function Notice({ kind = "info", className, children, role, ...rest }) {
 		...rest
 	}, children);
 }
-const Switch = react.default.forwardRef(function Switch({ checked, disabled, onChange, className, ...rest }, ref) {
+react.default.forwardRef(function Switch({ checked, disabled, onChange, className, ...rest }, ref) {
 	return react.default.createElement("button", {
 		ref,
 		type: "button",
@@ -878,55 +814,6 @@ const Switch = react.default.forwardRef(function Switch({ checked, disabled, onC
 		...rest
 	}, react.default.createElement("span", { className: "dpui-switch-thumb" }));
 });
-function SwitchRow({ label, ariaLabel, description, checked, disabled, onChange, className, ...rest }) {
-	const baseId = react.default.useId();
-	const switchId = `${baseId}-switch`;
-	const labelId = `${baseId}-label`;
-	const descId = `${baseId}-desc`;
-	const showDesc = hasRenderable$1(description);
-	const explicitAria = ariaLabel ?? (typeof label === "string" ? label : void 0);
-	return react.default.createElement("div", {
-		className: joinClass("dpui-switch-row", className),
-		"data-disabled": disabled ? "true" : void 0,
-		...rest
-	}, react.default.createElement("div", { className: "dpui-field" }, react.default.createElement("label", {
-		htmlFor: switchId,
-		id: labelId,
-		className: "dpui-field-label"
-	}, label), showDesc ? react.default.createElement("span", {
-		id: descId,
-		className: "dpui-field-desc"
-	}, description) : null), react.default.createElement(Switch, {
-		id: switchId,
-		checked,
-		disabled,
-		"aria-label": explicitAria,
-		"aria-labelledby": explicitAria ? void 0 : labelId,
-		"aria-describedby": showDesc ? descId : void 0,
-		onChange
-	}));
-}
-function Field({ label, description, error, htmlFor, as, className, children, ...rest }) {
-	const useDiv = as === "div" || htmlFor !== void 0;
-	const showError = hasRenderable$1(error);
-	const showDesc = hasRenderable$1(description);
-	const body = react.default.createElement(react.default.Fragment, null, useDiv && htmlFor !== void 0 ? react.default.createElement("label", {
-		htmlFor,
-		className: "dpui-field-label"
-	}, label) : react.default.createElement("span", { className: "dpui-field-label" }, label), children, showError ? react.default.createElement("span", {
-		className: "dpui-field-desc",
-		"data-error": "true",
-		role: "alert"
-	}, error) : showDesc ? react.default.createElement("span", { className: "dpui-field-desc" }, description) : null);
-	if (useDiv) return react.default.createElement("div", {
-		className: joinClass("dpui-field", className),
-		...rest
-	}, body);
-	return react.default.createElement("label", {
-		className: joinClass("dpui-field", className),
-		...rest
-	}, body);
-}
 const TextInput = react.default.forwardRef(function TextInput({ className, ...rest }, ref) {
 	return react.default.createElement("input", {
 		ref,
@@ -977,222 +864,6 @@ function KeyValueRow({ label, value, className, ...rest }) {
 		className: joinClass("dpui-kv", className),
 		...rest
 	}, react.default.createElement("span", { className: "dpui-kv-label" }, label), react.default.createElement("span", { className: "dpui-kv-value" }, value));
-}
-function DirtyBar({ dirty, saving = false, canSave = true, sticky = false, hint, saveLabel, savingLabel, discardLabel, resetLabel, onSave, onDiscard, onReset, className, ...rest }) {
-	const hasReset = Boolean(onReset && hasRenderable$1(resetLabel));
-	if (!dirty && !hasReset) return null;
-	return react.default.createElement("div", {
-		className: joinClass("dpui-dirty-bar", className),
-		"data-sticky": sticky ? "true" : void 0,
-		...rest
-	}, react.default.createElement("div", { className: "dpui-row" }, hasRenderable$1(hint) ? react.default.createElement("span", { className: "dpui-muted" }, hint) : null, hasReset ? react.default.createElement(Button, {
-		disabled: saving,
-		onClick: onReset
-	}, resetLabel) : null), react.default.createElement("div", { className: "dpui-row" }, dirty && onDiscard && hasRenderable$1(discardLabel) ? react.default.createElement(Button, {
-		disabled: saving,
-		onClick: onDiscard
-	}, discardLabel) : null, react.default.createElement(Button, {
-		variant: "primary",
-		disabled: saving || !dirty || !canSave,
-		onClick: onSave
-	}, saving ? savingLabel ?? saveLabel : saveLabel)));
-}
-//#endregion
-//#region node_modules/dsh-provider-ui/dist/components/ProviderShell.js
-function hasRenderable(value) {
-	return value !== void 0 && value !== null && value !== "" && value !== false;
-}
-function findNextEnabledIndex(items, fromIndex, step) {
-	const len = items.length;
-	if (len === 0) return -1;
-	for (let offset = 1; offset <= len; offset += 1) {
-		const idx = (fromIndex + step * offset + len) % len;
-		if (!items[idx]?.disabled) return idx;
-	}
-	return -1;
-}
-function findEdgeEnabledIndex(items, fromEnd) {
-	if (fromEnd) {
-		for (let i = items.length - 1; i >= 0; i -= 1) if (!items[i]?.disabled) return i;
-		return -1;
-	}
-	return items.findIndex((item) => !item.disabled);
-}
-function Tabs({ tabs, activeTab, onChange, ariaLabel }) {
-	const baseId = react.default.useId();
-	const tabRefs = react.default.useRef([]);
-	const firstEnabledIdx = findEdgeEnabledIndex(tabs, false);
-	const activeIdx = tabs.findIndex((tab) => tab.id === activeTab && !tab.disabled);
-	const focusableIdx = activeIdx !== -1 ? activeIdx : firstEnabledIdx;
-	const handleKeyDown = (event, idx) => {
-		let nextIdx = -1;
-		if (event.key === "ArrowRight") nextIdx = findNextEnabledIndex(tabs, idx, 1);
-		else if (event.key === "ArrowLeft") nextIdx = findNextEnabledIndex(tabs, idx, -1);
-		else if (event.key === "Home") nextIdx = findEdgeEnabledIndex(tabs, false);
-		else if (event.key === "End") nextIdx = findEdgeEnabledIndex(tabs, true);
-		if (nextIdx === -1) return;
-		event.preventDefault();
-		tabRefs.current[nextIdx]?.focus();
-		const target = tabs[nextIdx];
-		if (target && !target.disabled && target.id !== activeTab) onChange(target.id);
-	};
-	return react.default.createElement(react.default.Fragment, null, react.default.createElement("div", {
-		className: "dpui-tabs",
-		role: "tablist",
-		"aria-label": ariaLabel
-	}, tabs.map((tab, idx) => {
-		const isSelected = tab.id === activeTab;
-		return react.default.createElement("button", {
-			key: tab.id,
-			ref: (el) => {
-				tabRefs.current[idx] = el;
-			},
-			id: `${baseId}-tab-${idx}`,
-			type: "button",
-			role: "tab",
-			className: "dpui-tab",
-			"aria-selected": isSelected,
-			"aria-controls": `${baseId}-panel-${idx}`,
-			tabIndex: idx === focusableIdx ? 0 : -1,
-			disabled: tab.disabled,
-			onClick: () => {
-				if (!tab.disabled) onChange(tab.id);
-			},
-			onKeyDown: (e) => handleKeyDown(e, idx)
-		}, react.default.createElement("span", null, tab.label), hasRenderable(tab.badge) ? react.default.createElement("span", { className: "dpui-tag" }, tab.badge) : null);
-	})), tabs.map((tab, idx) => {
-		const isActive = tab.id === activeTab;
-		if (!isActive && !tab.keepMounted) return null;
-		return react.default.createElement("div", {
-			key: tab.id,
-			id: `${baseId}-panel-${idx}`,
-			role: "tabpanel",
-			"aria-labelledby": `${baseId}-tab-${idx}`,
-			className: "dpui-tabpanel",
-			hidden: !isActive
-		}, tab.content);
-	}));
-}
-function ProviderShell({ title, subtitle, headerExtra, tabs, activeTab, onTabChange, tablistAriaLabel, className, children }) {
-	react.default.useEffect(() => mountProviderUiStyles(), []);
-	const defaultTab = tabs?.find((t) => !t.disabled)?.id ?? tabs?.[0]?.id;
-	const [uncontrolledTab, setUncontrolledTab] = react.default.useState(defaultTab);
-	const candidateTab = activeTab ?? uncontrolledTab;
-	const currentTab = candidateTab !== void 0 && tabs?.some((t) => t.id === candidateTab) ? candidateTab : defaultTab;
-	const handleTabChange = (next) => {
-		if (activeTab === void 0) setUncontrolledTab(next);
-		onTabChange?.(next);
-	};
-	const showTitle = hasRenderable(title);
-	const showSubtitle = hasRenderable(subtitle);
-	const showHeaderExtra = hasRenderable(headerExtra);
-	return react.default.createElement("div", {
-		className: className ? `dpui-shell ${className}` : "dpui-shell",
-		"data-dpui": "v1"
-	}, showTitle || showSubtitle || showHeaderExtra ? react.default.createElement("header", { className: "dpui-header" }, react.default.createElement("div", { className: "dpui-header-text" }, showTitle ? react.default.createElement("h2", { className: "dpui-title" }, title) : null, showSubtitle ? react.default.createElement("p", { className: "dpui-subtitle" }, subtitle) : null), showHeaderExtra ? react.default.createElement("div", { className: "dpui-row" }, headerExtra) : null) : null, tabs && tabs.length > 0 && currentTab !== void 0 ? react.default.createElement(Tabs, {
-		tabs,
-		activeTab: currentTab,
-		onChange: handleTabChange,
-		ariaLabel: tablistAriaLabel
-	}) : null, children);
-}
-//#endregion
-//#region node_modules/dsh-provider-ui/dist/components/ModelList.js
-function ModelList({ items, onToggle, disabled = false, hint, emptyText, noMatchText = "No matching models.", clearSearchLabel = "Clear", searchPlaceholder = "Search models…", searchable, searchThreshold = 8, onRefresh, refreshing = false, refreshLabel = "Refresh", refreshingLabel = "Refreshing…", onSelectAll, onSelectNone, selectAllLabel = "All", selectNoneLabel = "None", switchAriaSuffix = "", warning, maxHeight, className }) {
-	const [query, setQuery] = react.default.useState("");
-	const showSearch = searchable ?? items.length > searchThreshold;
-	const trimmed = query.trim().toLowerCase();
-	const filtered = react.default.useMemo(() => {
-		if (!trimmed) return items;
-		return items.filter((item) => {
-			return [
-				item.id,
-				item.name,
-				item.description ?? "",
-				item.group ?? "",
-				...item.badges?.map((b) => b.label) ?? [],
-				...item.meta ?? []
-			].join(" ").toLowerCase().includes(trimmed);
-		});
-	}, [items, trimmed]);
-	const visibleIds = react.default.useMemo(() => filtered.map((item) => item.id), [filtered]);
-	const grouped = react.default.useMemo(() => {
-		if (!filtered.some((item) => Boolean(item.group))) return [{
-			group: "",
-			rows: filtered
-		}];
-		const order = [];
-		const map = /* @__PURE__ */ new Map();
-		for (const item of filtered) {
-			const key = item.group ?? "";
-			let list = map.get(key);
-			if (!list) {
-				list = [];
-				map.set(key, list);
-				order.push(key);
-			}
-			list.push(item);
-		}
-		return order.map((group) => ({
-			group,
-			rows: map.get(group)
-		}));
-	}, [filtered]);
-	const hasToolbar = Boolean(hint || onRefresh || onSelectAll || onSelectNone);
-	const scrollStyle = maxHeight === "none" ? {
-		maxHeight: "none",
-		overflowY: "visible"
-	} : maxHeight !== void 0 ? { maxHeight: typeof maxHeight === "number" ? `${maxHeight}px` : maxHeight } : void 0;
-	return react.default.createElement("div", { className: className ? `dpui-model-list ${className}` : "dpui-model-list" }, hasToolbar ? react.default.createElement("div", { className: "dpui-row-between" }, hint ? react.default.createElement("span", { className: "dpui-muted" }, hint) : react.default.createElement("span", null), react.default.createElement("div", { className: "dpui-row" }, onSelectAll ? react.default.createElement(Button, {
-		disabled: disabled || filtered.length === 0,
-		onClick: () => onSelectAll(visibleIds)
-	}, selectAllLabel) : null, onSelectNone ? react.default.createElement(Button, {
-		disabled: disabled || filtered.length === 0,
-		onClick: () => onSelectNone(visibleIds)
-	}, selectNoneLabel) : null, onRefresh ? react.default.createElement(Button, {
-		disabled: refreshing,
-		onClick: onRefresh
-	}, refreshing ? refreshingLabel : refreshLabel) : null)) : null, showSearch ? react.default.createElement(TextInput, {
-		type: "search",
-		placeholder: searchPlaceholder,
-		value: query,
-		onChange: (e) => setQuery(e.target.value)
-	}) : null, items.length === 0 ? react.default.createElement("p", {
-		className: "dpui-muted",
-		role: "status"
-	}, emptyText ?? "No models available.") : filtered.length === 0 ? react.default.createElement("div", {
-		className: "dpui-model-empty",
-		role: "status"
-	}, react.default.createElement("p", { className: "dpui-muted" }, noMatchText), trimmed ? react.default.createElement(Button, {
-		size: "sm",
-		onClick: () => setQuery("")
-	}, clearSearchLabel) : null) : react.default.createElement("div", {
-		className: "dpui-model-scroll",
-		style: scrollStyle
-	}, grouped.map((section) => react.default.createElement("section", {
-		key: section.group || "_default",
-		className: "dpui-model-group"
-	}, section.group ? react.default.createElement("div", { className: "dpui-model-group-head" }, react.default.createElement("span", null, section.group), react.default.createElement("span", { className: "dpui-muted" }, section.rows.length)) : null, section.rows.map((item) => {
-		const rowDisabled = disabled || item.disabled === true;
-		return react.default.createElement("div", {
-			key: item.id,
-			className: "dpui-model-row",
-			"data-enabled": item.enabled ? "true" : "false",
-			title: item.title ?? item.id
-		}, react.default.createElement("div", { className: "dpui-model-info" }, react.default.createElement("div", { className: "dpui-row" }, react.default.createElement("span", { className: "dpui-model-name" }, item.name), item.badges?.map((badge, idx) => react.default.createElement(Tag, {
-			key: `${badge.label}-${idx}`,
-			tone: badge.tone ?? "ok"
-		}, badge.label))), item.description ? react.default.createElement("span", { className: "dpui-field-desc" }, item.description) : null, item.meta && item.meta.length > 0 ? react.default.createElement("div", { className: "dpui-model-meta" }, item.meta.map((m, idx) => react.default.createElement("span", { key: `${m}-${idx}` }, m))) : null), react.default.createElement(Switch, {
-			checked: item.enabled,
-			disabled: rowDisabled,
-			"aria-label": switchAriaSuffix ? `${item.name} ${switchAriaSuffix}` : item.name,
-			onChange: (nextEnabled) => onToggle(item.id, nextEnabled)
-		}));
-	})))), warning ? react.default.createElement("p", {
-		className: "dpui-field-desc",
-		"data-warn": "true",
-		role: "status"
-	}, warning) : null);
 }
 //#endregion
 //#region node_modules/dsh-provider-ui/dist/components/Quota.js
@@ -1362,23 +1033,7 @@ function ComposerQuotaPill({ label, value, ariaLabel, title, tone = "default", d
 }
 //#endregion
 //#region node_modules/dsh-provider-ui/dist/slots.js
-const SETTINGS_SECTION_SLOT = "settings.section";
 const COMPOSER_QUOTA_SLOT = "conversation.input.right";
-/**
-* Register a provider settings panel into DSH's canonical `settings.section` slot
-* and ensure the shared stylesheet is mounted for the lifetime of `ctx`.
-*/
-function registerProviderSettings(ctx, options, component) {
-	ctx.effect(() => mountProviderUiStyles(), `${options.id}: provider-ui styles`);
-	ctx.effect(() => ctx.slots.inject(SETTINGS_SECTION_SLOT, () => ctx.slots.register({
-		name: SETTINGS_SECTION_SLOT,
-		id: options.id,
-		...options.order !== void 0 ? { order: options.order } : {},
-		label: options.label,
-		...options.locale !== void 0 ? { locale: options.locale } : {},
-		...options.inject !== void 0 ? { inject: options.inject } : {}
-	}, component)), `${options.id}: settings section`);
-}
 /**
 * Register a provider quota pill into DSH's canonical `conversation.input.right` slot.
 */
@@ -1399,11 +1054,6 @@ function registerComposerQuotaSlot(ctx, options, component) {
 const PACKAGE_NAME = "dsh-bundle-antigravity-acp";
 const REMOTE_SERVICE_NAME = "antigravity";
 const PROVIDER_ID = "antigravity-acp";
-/** 兼容精确 `llm-antigravity-acp` 与带前缀 `include:llm-antigravity-acp`。 */
-function matchSettingsNamespace(namespaces) {
-	if (!namespaces?.length) return void 0;
-	return namespaces.find((item) => item?.ns === "llm-antigravity-acp") ?? namespaces.find((item) => typeof item?.ns === "string" && item.ns.endsWith(`:llm-antigravity-acp`));
-}
 function isRecord(value) {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -1826,11 +1476,6 @@ const GENERIC_MODEL_TOKENS = /* @__PURE__ */ new Set([
 	"models",
 	"oss"
 ]);
-const DISPLAY_GROUP_PRIORITY = [
-	"gemini",
-	"claude",
-	"gpt"
-];
 const CANONICAL_DISPLAY_NAMES = {
 	gemini: "Gemini",
 	claude: "Claude",
@@ -1876,35 +1521,6 @@ function modelDisplayGroup(id, fallbackName = "其它") {
 		key: firstToken,
 		name: firstToken.charAt(0).toUpperCase() + firstToken.slice(1)
 	};
-}
-/** 设置页模型分组排序权重（常见厂商靠前，未知动态分组按字典序，other 垫底）。 */
-function compareModelDisplayGroups(a, b) {
-	if (a.key === b.key) return 0;
-	if (a.key === "other") return 1;
-	if (b.key === "other") return -1;
-	const ai = DISPLAY_GROUP_PRIORITY.indexOf(a.key);
-	const bi = DISPLAY_GROUP_PRIORITY.indexOf(b.key);
-	if (ai !== -1 && bi !== -1) return ai - bi;
-	if (ai !== -1) return -1;
-	if (bi !== -1) return 1;
-	return a.name.localeCompare(b.name);
-}
-/** 规范化隐藏模型列表：去空白、去重、字典序排序，确保脏值比较与序列化稳定。 */
-function canonicalHiddenModels(input) {
-	if (!Array.isArray(input)) return [];
-	const unique = /* @__PURE__ */ new Set();
-	for (const item of input) {
-		if (typeof item !== "string") continue;
-		const trimmed = item.trim();
-		if (trimmed) unique.add(trimmed);
-	}
-	return [...unique].sort();
-}
-function sameHiddenModels(a, b) {
-	const left = canonicalHiddenModels(a);
-	const right = canonicalHiddenModels(b);
-	if (left.length !== right.length) return false;
-	return left.every((value, index) => value === right[index]);
 }
 /**
 * 以上游返回的 `groups` 为准构建额度分组视图（按 id/名称合并同类项，保留空 buckets 组便于排障）。
@@ -2028,13 +1644,13 @@ function resolveQuotaGroupForModel(groups, model) {
 * - 额度药丸支持点击弹出 fixed popover（经 portal 挂载到 `document.body`）查看全部额度组与手动刷新。
 */
 const POLL_INTERVAL_MS = 3e5;
-const DEFAULT_T$1 = createStaticTranslator("zh");
+const DEFAULT_T = createStaticTranslator("zh");
 const SAFE_VERIFICATION_PREFIX = "https://accounts.google.com/v3/signin/continue?";
 function bucketPercentage(bucket) {
 	if (typeof bucket.remainingPct === "number" && Number.isFinite(bucket.remainingPct)) return Math.max(0, Math.min(100, bucket.remainingPct));
 	if (typeof bucket.remainingFraction === "number" && Number.isFinite(bucket.remainingFraction)) return Math.max(0, Math.min(100, bucket.remainingFraction * 100));
 }
-function windowLabel(bucket, t = DEFAULT_T$1) {
+function windowLabel(bucket, t = DEFAULT_T) {
 	const win = bucket.window?.toLowerCase();
 	if (win === "5h" || /five\s*hour|5\s*h/i.test(bucket.name)) return t("quota.window5h");
 	if (win === "weekly" || win === "7d" || /week/i.test(bucket.name)) return t("quota.windowWeekly");
@@ -2062,7 +1678,7 @@ function resetCountdown(resetTime, t) {
 /**
 * 将后端返回的额度组按预设家族聚合，同时保留未命中预设家族的原始组（绝不静默丢弃）。
 */
-function groupedQuotas(data, t = DEFAULT_T$1) {
+function groupedQuotas(data, t = DEFAULT_T) {
 	return groupedQuotas$1(data, t("quota.otherGroup"));
 }
 /**
@@ -2077,7 +1693,7 @@ function mergeQuotaUpdate(prev, next) {
 	};
 	return next;
 }
-function QuotaDetails({ data, t = DEFAULT_T$1 }) {
+function QuotaDetails({ data, t = DEFAULT_T }) {
 	const groups = groupedQuotas(data, t);
 	const verificationUrl = data?.error?.verificationUrl?.startsWith(SAFE_VERIFICATION_PREFIX) ? data.error.verificationUrl : void 0;
 	return /* @__PURE__ */ react.default.createElement("div", { style: {
@@ -2403,596 +2019,13 @@ function createAntigravityClientApi(ctx) {
 	};
 }
 //#endregion
-//#region src/client/settings/AdvancedTab.tsx
-/**
-* 设置页「连接与高级」标签：可视化编辑全部热更新配置项
-* （proxyUrl、agyCliPath、resumeSessions、idleRecycleMs、cancelGraceMs）
-* 及官方 CLI 会话磁盘维护（查看占用 / 压缩冗余 / 清理旧会话）。
-*/
-function extractAdvancedSettings(value) {
-	const idleRaw = typeof value?.idleRecycleMs === "number" && Number.isFinite(value.idleRecycleMs) ? String(Math.trunc(value.idleRecycleMs)) : "900000";
-	const graceRaw = typeof value?.cancelGraceMs === "number" && Number.isFinite(value.cancelGraceMs) ? String(Math.trunc(value.cancelGraceMs)) : "30000";
-	return {
-		proxyUrl: typeof value?.proxyUrl === "string" ? value.proxyUrl : "",
-		agyCliPath: typeof value?.agyCliPath === "string" ? value.agyCliPath : "",
-		resumeSessions: value?.resumeSessions !== false,
-		idleRecycleMs: idleRaw,
-		cancelGraceMs: graceRaw
-	};
-}
-function sameAdvancedSettings(a, b) {
-	return a.proxyUrl.trim() === b.proxyUrl.trim() && a.agyCliPath.trim() === b.agyCliPath.trim() && a.resumeSessions === b.resumeSessions && a.idleRecycleMs.trim() === b.idleRecycleMs.trim() && a.cancelGraceMs.trim() === b.cancelGraceMs.trim();
-}
-function parseBoundedInt(raw, min, max) {
-	const trimmed = raw.trim();
-	if (!/^\d+$/.test(trimmed)) return void 0;
-	const num = Number.parseInt(trimmed, 10);
-	if (!Number.isSafeInteger(num) || num < min || num > max) return void 0;
-	return num;
-}
-function AdvancedTab({ draft, disabled, onChange, api, active, t }) {
-	const idleValid = parseBoundedInt(draft.idleRecycleMs, 0, 36e5) !== void 0;
-	const graceValid = parseBoundedInt(draft.cancelGraceMs, 0, 6e4) !== void 0;
-	const [storage, setStorage] = react.default.useState(null);
-	const [storageBusy, setStorageBusy] = react.default.useState("idle");
-	const storageLoadedRef = react.default.useRef(false);
-	const aliveRef = react.default.useRef(true);
-	react.default.useEffect(() => {
-		aliveRef.current = true;
-		return () => {
-			aliveRef.current = false;
-		};
-	}, []);
-	const loadStorage = react.default.useCallback(async () => {
-		if (!api) return;
-		setStorageBusy("loading");
-		try {
-			const next = await api.getStorageStats();
-			if (aliveRef.current) setStorage(next);
-		} catch (error) {
-			if (aliveRef.current) setStorage({
-				status: "error",
-				count: 0,
-				totalSize: "0 B",
-				message: error instanceof Error ? error.message : String(error)
-			});
-		} finally {
-			if (aliveRef.current) setStorageBusy("idle");
-		}
-	}, [api]);
-	const runMaintenance = react.default.useCallback(async (action) => {
-		if (!api) return;
-		setStorageBusy(action);
-		try {
-			const next = await api.maintainStorage(action);
-			if (aliveRef.current) setStorage(next);
-		} catch (error) {
-			if (aliveRef.current) setStorage({
-				status: "error",
-				count: 0,
-				totalSize: "0 B",
-				message: error instanceof Error ? error.message : String(error)
-			});
-		} finally {
-			if (aliveRef.current) setStorageBusy("idle");
-		}
-	}, [api]);
-	react.default.useEffect(() => {
-		if (!api || !active) return;
-		if (!storageLoadedRef.current) {
-			storageLoadedRef.current = true;
-			loadStorage();
-		}
-		return api.subscribeAccountChanged(() => {
-			loadStorage();
-		});
-	}, [
-		api,
-		active,
-		loadStorage
-	]);
-	return /* @__PURE__ */ react.default.createElement("div", { style: {
-		display: "grid",
-		gap: "12px"
-	} }, /* @__PURE__ */ react.default.createElement("span", { className: "dpui-muted" }, t("advanced.hint")), /* @__PURE__ */ react.default.createElement(Field, {
-		label: t("advanced.proxyUrl.label"),
-		description: t("advanced.proxyUrl.desc")
-	}, /* @__PURE__ */ react.default.createElement(TextInput, {
-		type: "text",
-		disabled,
-		placeholder: t("advanced.proxyUrl.placeholder"),
-		value: draft.proxyUrl,
-		onChange: (e) => onChange({
-			...draft,
-			proxyUrl: e.target.value
-		})
-	})), /* @__PURE__ */ react.default.createElement(Field, { label: t("advanced.agyCliPath.label") }, /* @__PURE__ */ react.default.createElement(TextInput, {
-		type: "text",
-		disabled,
-		placeholder: t("advanced.agyCliPath.placeholder"),
-		value: draft.agyCliPath,
-		onChange: (e) => onChange({
-			...draft,
-			agyCliPath: e.target.value
-		})
-	})), /* @__PURE__ */ react.default.createElement(SwitchRow, {
-		label: t("advanced.resumeSessions.label"),
-		description: t("advanced.resumeSessions.desc"),
-		checked: draft.resumeSessions,
-		disabled,
-		onChange: (checked) => onChange({
-			...draft,
-			resumeSessions: checked
-		})
-	}), /* @__PURE__ */ react.default.createElement("div", { className: "dpui-grid-2" }, /* @__PURE__ */ react.default.createElement(Field, {
-		label: t("advanced.idleRecycleMs.label"),
-		description: t("advanced.idleRecycleMs.desc"),
-		error: !idleValid ? t("advanced.invalidRange") : void 0
-	}, /* @__PURE__ */ react.default.createElement(TextInput, {
-		type: "number",
-		min: 0,
-		max: 36e5,
-		step: 6e4,
-		disabled,
-		"aria-invalid": !idleValid,
-		value: draft.idleRecycleMs,
-		onChange: (e) => onChange({
-			...draft,
-			idleRecycleMs: e.target.value
-		})
-	})), /* @__PURE__ */ react.default.createElement(Field, {
-		label: t("advanced.cancelGraceMs.label"),
-		description: t("advanced.cancelGraceMs.desc"),
-		error: !graceValid ? t("advanced.invalidRange") : void 0
-	}, /* @__PURE__ */ react.default.createElement(TextInput, {
-		type: "number",
-		min: 0,
-		max: 6e4,
-		step: 1e3,
-		disabled,
-		"aria-invalid": !graceValid,
-		value: draft.cancelGraceMs,
-		onChange: (e) => onChange({
-			...draft,
-			cancelGraceMs: e.target.value
-		})
-	}))), api ? /* @__PURE__ */ react.default.createElement(Card, { "aria-label": t("advanced.storage.title") }, /* @__PURE__ */ react.default.createElement("div", { style: {
-		display: "grid",
-		gap: "8px"
-	} }, /* @__PURE__ */ react.default.createElement("div", { style: { fontWeight: 600 } }, t("advanced.storage.title")), /* @__PURE__ */ react.default.createElement("span", { className: "dpui-muted" }, t("advanced.storage.desc")), storageBusy === "loading" && !storage ? /* @__PURE__ */ react.default.createElement("span", { className: "dpui-muted" }, t("advanced.storage.loading")) : storage?.status === "error" ? /* @__PURE__ */ react.default.createElement(Notice, { kind: "error" }, storage.message || "读取失败") : storage ? /* @__PURE__ */ react.default.createElement("div", { style: {
-		display: "grid",
-		gap: "4px"
-	} }, /* @__PURE__ */ react.default.createElement("div", null, storage.backupsSize ? t("advanced.storage.summaryWithBackups", {
-		count: storage.count,
-		size: storage.totalSize,
-		backups: storage.backupsSize
-	}) : t("advanced.storage.summary", {
-		count: storage.count,
-		size: storage.totalSize
-	})), storage.message ? /* @__PURE__ */ react.default.createElement(Notice, { kind: "ok" }, storage.message) : null) : null, /* @__PURE__ */ react.default.createElement("div", { style: {
-		display: "flex",
-		flexWrap: "wrap",
-		gap: "8px"
-	} }, /* @__PURE__ */ react.default.createElement(Button, {
-		disabled: storageBusy !== "idle",
-		onClick: () => {
-			loadStorage();
-		}
-	}, t("advanced.storage.refresh")), /* @__PURE__ */ react.default.createElement(Button, {
-		disabled: storageBusy !== "idle",
-		onClick: () => {
-			runMaintenance("compact");
-		}
-	}, storageBusy === "compact" ? t("advanced.storage.compacting") : t("advanced.storage.compact")), /* @__PURE__ */ react.default.createElement(ConfirmButton, {
-		label: storageBusy === "clean-old" ? t("advanced.storage.cleaning") : t("advanced.storage.cleanOld"),
-		confirmLabel: t("advanced.storage.confirmCleanOld"),
-		disabled: storageBusy !== "idle",
-		onConfirm: () => {
-			runMaintenance("clean-old");
-		}
-	})))) : null);
-}
-//#endregion
-//#region src/client/settings/ModelsTab.tsx
-/**
-* 设置页「模型」标签：按动态推导的厂商/主前缀分组的模型显示/隐藏开关（读写 `hiddenModels`）。
-*/
-const DEFAULT_T = createStaticTranslator("zh");
-function ModelsTab({ models, hiddenModels, disabled, refreshing, onToggle, onSelectAll, onSelectNone, onRefresh, t = DEFAULT_T }) {
-	const hiddenSet = new Set(hiddenModels);
-	const known = new Set(models.map((m) => m.id));
-	const rows = [...models.map((m) => ({
-		...m,
-		inCatalog: true
-	})), ...hiddenModels.filter((id) => !known.has(id)).map((id) => ({
-		id,
-		name: id,
-		inCatalog: false
-	}))];
-	const otherName = t("models.otherFamily");
-	const grouped = /* @__PURE__ */ new Map();
-	for (const row of rows) {
-		const meta = modelDisplayGroup(row.id, otherName);
-		const existing = grouped.get(meta.key);
-		if (existing) existing.rows.push(row);
-		else grouped.set(meta.key, {
-			meta,
-			rows: [row]
-		});
-	}
-	const orderedGroups = [...grouped.values()].sort((a, b) => compareModelDisplayGroups(a.meta, b.meta));
-	const items = [];
-	for (const { meta, rows: groupRows } of orderedGroups) for (const row of groupRows) items.push({
-		id: row.id,
-		name: row.name,
-		group: meta.name,
-		enabled: !hiddenSet.has(row.id),
-		title: row.inCatalog ? row.id : `${row.id} · ${t("models.notInCatalog")}`,
-		meta: row.inCatalog ? [row.id] : [row.id, t("models.notInCatalog")]
-	});
-	const hiddenCount = rows.filter((row) => hiddenSet.has(row.id)).length;
-	return /* @__PURE__ */ react.default.createElement(ModelList, {
-		items,
-		disabled,
-		hint: t("models.hint"),
-		emptyText: t("models.empty"),
-		onRefresh,
-		refreshing,
-		refreshLabel: t("models.refresh"),
-		refreshingLabel: t("models.refreshing"),
-		onToggle: (id) => onToggle(id),
-		onSelectAll,
-		onSelectNone,
-		selectAllLabel: t("models.selectAll"),
-		selectNoneLabel: t("models.selectNone"),
-		warning: rows.length > 0 && hiddenCount === rows.length ? t("models.allHiddenWarn") : void 0
-	});
-}
-//#endregion
-//#region src/client/settings/SettingsCard.tsx
-/**
-* Antigravity ACP 设置卡片（模型 / 连接与高级 两分页；账号由团队「模型账号」页统一管理）。
-*
-* - 兼容带前缀的设置命名空间（如 `include:llm-antigravity-acp` 与 `llm-antigravity-acp`）；
-* - 切账号后自动联动刷新模型目录；隐藏账号分页时停止后台额度请求；
-* - 经 `remote.settings.mutate` 原子提交 `hiddenModels` 与全部热更新高级配置。
-*/
-function isMatchingNamespaceId(ns, activeNs) {
-	if (!ns) return true;
-	if (activeNs && ns === activeNs) return true;
-	return ns === "llm-antigravity-acp" || ns.endsWith(`:llm-antigravity-acp`);
-}
-const DEFAULT_ADVANCED = extractAdvancedSettings(void 0);
-function AntigravitySettingsCard({ remote, api, locale }) {
-	const t = useClientTranslator(locale);
-	const [tab, setTab] = react.default.useState("models");
-	const [models, setModels] = react.default.useState([]);
-	const [refreshingModels, setRefreshingModels] = react.default.useState(false);
-	const [matchedNs, setMatchedNs] = react.default.useState(null);
-	const [revision, setRevision] = react.default.useState(null);
-	const [writable, setWritable] = react.default.useState(false);
-	const [settingsLoaded, setSettingsLoaded] = react.default.useState(false);
-	const [draft, setDraft] = react.default.useState([]);
-	const [advBaseline, setAdvBaseline] = react.default.useState(DEFAULT_ADVANCED);
-	const [advDraft, setAdvDraft] = react.default.useState(DEFAULT_ADVANCED);
-	const [saving, setSaving] = react.default.useState(false);
-	const [modelsError, setModelsError] = react.default.useState(null);
-	const [status, setStatus] = react.default.useState(null);
-	const alive = react.default.useRef(true);
-	const baselineRef = react.default.useRef([]);
-	const desiredHiddenRef = react.default.useRef([]);
-	const hiddenFlushingRef = react.default.useRef(false);
-	const advBaselineRef = react.default.useRef(DEFAULT_ADVANCED);
-	const matchedNsRef = react.default.useRef(null);
-	const revisionRef = react.default.useRef(null);
-	const writableRef = react.default.useRef(false);
-	react.default.useEffect(() => {
-		alive.current = true;
-		return () => {
-			alive.current = false;
-		};
-	}, []);
-	const loadSettings = react.default.useCallback(async () => {
-		if (!remote?.settings?.describe) {
-			const msg = t("settings.noDescribe");
-			setStatus({
-				kind: "error",
-				text: msg
-			});
-			setModelsError(msg);
-			return;
-		}
-		try {
-			const doc = unwrapEnvelope(await remote.settings.describe());
-			if (!alive.current) return;
-			const ns = matchSettingsNamespace(doc.namespaces);
-			const nsId = typeof ns?.ns === "string" ? ns.ns : null;
-			const nextWritable = doc.writable === true && nsId !== null;
-			const nextRevision = typeof ns?.revision === "number" ? ns.revision : null;
-			matchedNsRef.current = nsId;
-			writableRef.current = nextWritable;
-			revisionRef.current = nextRevision;
-			setMatchedNs(nsId);
-			setWritable(nextWritable);
-			setRevision(nextRevision);
-			setSettingsLoaded(true);
-			const hidden = canonicalHiddenModels(ns?.value?.hiddenModels);
-			const prevBaseline = baselineRef.current;
-			baselineRef.current = hidden;
-			if (!hiddenFlushingRef.current && sameHiddenModels(desiredHiddenRef.current, prevBaseline)) {
-				desiredHiddenRef.current = hidden;
-				setDraft(hidden);
-			}
-			const nextAdv = extractAdvancedSettings(ns?.value);
-			const prevAdvBaseline = advBaselineRef.current;
-			advBaselineRef.current = nextAdv;
-			setAdvBaseline(nextAdv);
-			setAdvDraft((prev) => sameAdvancedSettings(prev, prevAdvBaseline) ? nextAdv : prev);
-		} catch (error) {
-			if (alive.current) setStatus({
-				kind: "error",
-				text: error instanceof Error ? error.message : String(error)
-			});
-		}
-	}, [remote, t]);
-	const loadModels = react.default.useCallback(async (force = false) => {
-		setRefreshingModels(true);
-		try {
-			const result = await api.listModels(force);
-			if (!alive.current) return;
-			setModels(result.models);
-			if (result.status === "error" && result.message) setModelsError(result.message);
-			else setModelsError(null);
-		} catch (error) {
-			if (alive.current) setModelsError(error instanceof Error ? error.message : String(error));
-		} finally {
-			if (alive.current) setRefreshingModels(false);
-		}
-	}, [api]);
-	react.default.useEffect(() => {
-		loadSettings();
-		loadModels(false);
-		const offSettings = remote?.$on?.("settings/document-updated", (ns) => {
-			if (isMatchingNamespaceId(ns, matchedNsRef.current)) loadSettings();
-		});
-		const offAccount = api.subscribeAccountChanged(() => {
-			loadModels(false);
-		});
-		return () => {
-			if (typeof offSettings === "function") offSettings();
-			offAccount();
-		};
-	}, [
-		api,
-		loadSettings,
-		loadModels,
-		remote
-	]);
-	const advDirty = !sameAdvancedSettings(advDraft, advBaseline);
-	const idleParsed = parseBoundedInt(advDraft.idleRecycleMs, 0, 36e5);
-	const graceParsed = parseBoundedInt(advDraft.cancelGraceMs, 0, 6e4);
-	const advValid = idleParsed !== void 0 && graceParsed !== void 0;
-	const mutateWithRevision = react.default.useCallback(async (ns, ops, rev) => {
-		const mutated = unwrapEnvelope(await remote.settings.mutate(ns, ops, rev));
-		if (mutated && typeof mutated === "object" && typeof mutated.revision === "number") {
-			revisionRef.current = mutated.revision;
-			if (alive.current) setRevision(mutated.revision);
-			return true;
-		}
-		return false;
-	}, [remote]);
-	const flushHiddenModels = react.default.useCallback(async () => {
-		if (hiddenFlushingRef.current) return;
-		hiddenFlushingRef.current = true;
-		try {
-			while (alive.current) {
-				const target = desiredHiddenRef.current;
-				if (sameHiddenModels(target, baselineRef.current)) break;
-				const ns = matchedNsRef.current;
-				const rev = revisionRef.current;
-				if (!writableRef.current || !ns || rev === null || !remote?.settings?.mutate) break;
-				try {
-					const gotRevision = await mutateWithRevision(ns, [{
-						op: "set",
-						path: ["hiddenModels"],
-						value: target
-					}], rev);
-					if (!alive.current) return;
-					baselineRef.current = target;
-					setModelsError(null);
-					if (!gotRevision) await loadSettings();
-				} catch (firstError) {
-					await loadSettings();
-					if (!alive.current) return;
-					const retryNs = matchedNsRef.current;
-					const retryRev = revisionRef.current;
-					if (retryNs && retryRev !== null && retryRev !== rev && typeof remote?.settings?.mutate === "function") try {
-						const latestTarget = desiredHiddenRef.current;
-						const gotRevision = await mutateWithRevision(retryNs, [{
-							op: "set",
-							path: ["hiddenModels"],
-							value: latestTarget
-						}], retryRev);
-						if (!alive.current) return;
-						baselineRef.current = latestTarget;
-						setModelsError(null);
-						if (!gotRevision) await loadSettings();
-						continue;
-					} catch (retryError) {
-						if (alive.current) {
-							desiredHiddenRef.current = baselineRef.current;
-							setDraft(baselineRef.current);
-							setModelsError(retryError instanceof Error ? retryError.message : String(retryError));
-						}
-						break;
-					}
-					if (alive.current) {
-						desiredHiddenRef.current = baselineRef.current;
-						setDraft(baselineRef.current);
-						setModelsError(firstError instanceof Error ? firstError.message : String(firstError));
-					}
-					break;
-				}
-			}
-		} finally {
-			hiddenFlushingRef.current = false;
-		}
-	}, [
-		loadSettings,
-		mutateWithRevision,
-		remote
-	]);
-	const applyHiddenModelsImmediate = react.default.useCallback((nextHidden) => {
-		if (!writableRef.current) return;
-		const canonical = canonicalHiddenModels(nextHidden);
-		if (sameHiddenModels(canonical, desiredHiddenRef.current)) return;
-		desiredHiddenRef.current = canonical;
-		setDraft(canonical);
-		setModelsError(null);
-		flushHiddenModels();
-	}, [flushHiddenModels]);
-	const toggleModel = (id) => {
-		const set = new Set(desiredHiddenRef.current);
-		if (set.has(id)) set.delete(id);
-		else set.add(id);
-		applyHiddenModelsImmediate([...set]);
-	};
-	const selectAllModels = (visibleIds) => {
-		const set = new Set(desiredHiddenRef.current);
-		for (const id of visibleIds) set.delete(id);
-		applyHiddenModelsImmediate([...set]);
-	};
-	const selectNoneModels = (visibleIds) => {
-		const set = new Set(desiredHiddenRef.current);
-		for (const id of visibleIds) set.add(id);
-		applyHiddenModelsImmediate([...set]);
-	};
-	const commitOps = async (ops, onSuccess) => {
-		const ns = matchedNs ?? matchedNsRef.current;
-		const rev = revisionRef.current ?? revision;
-		if (!writable || !ns || rev === null || !remote?.settings?.mutate || saving) return;
-		setSaving(true);
-		setStatus({
-			kind: "busy",
-			text: t("settings.saving")
-		});
-		try {
-			await mutateWithRevision(ns, ops, rev);
-			if (!alive.current) return;
-			onSuccess();
-			setStatus({
-				kind: "ok",
-				text: t("settings.saved")
-			});
-			await loadSettings();
-		} catch (error) {
-			if (alive.current) {
-				setStatus({
-					kind: "error",
-					text: error instanceof Error ? error.message : String(error)
-				});
-				await loadSettings();
-			}
-		} finally {
-			if (alive.current) setSaving(false);
-		}
-	};
-	const saveAdvanced = () => {
-		if (!advDirty || !advValid || idleParsed === void 0 || graceParsed === void 0) return;
-		const ops = [];
-		if (advDraft.proxyUrl.trim() !== advBaseline.proxyUrl.trim()) ops.push({
-			op: "set",
-			path: ["proxyUrl"],
-			value: advDraft.proxyUrl.trim()
-		});
-		if (advDraft.agyCliPath.trim() !== advBaseline.agyCliPath.trim()) ops.push({
-			op: "set",
-			path: ["agyCliPath"],
-			value: advDraft.agyCliPath.trim()
-		});
-		if (advDraft.resumeSessions !== advBaseline.resumeSessions) ops.push({
-			op: "set",
-			path: ["resumeSessions"],
-			value: advDraft.resumeSessions
-		});
-		if (advDraft.idleRecycleMs.trim() !== advBaseline.idleRecycleMs.trim()) ops.push({
-			op: "set",
-			path: ["idleRecycleMs"],
-			value: idleParsed
-		});
-		if (advDraft.cancelGraceMs.trim() !== advBaseline.cancelGraceMs.trim()) ops.push({
-			op: "set",
-			path: ["cancelGraceMs"],
-			value: graceParsed
-		});
-		if (ops.length === 0) return;
-		const normalized = {
-			proxyUrl: advDraft.proxyUrl.trim(),
-			agyCliPath: advDraft.agyCliPath.trim(),
-			resumeSessions: advDraft.resumeSessions,
-			idleRecycleMs: String(idleParsed),
-			cancelGraceMs: String(graceParsed)
-		};
-		commitOps(ops, () => {
-			advBaselineRef.current = normalized;
-			setAdvBaseline(normalized);
-			setAdvDraft(normalized);
-		});
-	};
-	return /* @__PURE__ */ react.default.createElement(ProviderShell, {
-		className: "antigravity-settings-card",
-		activeTab: tab,
-		onTabChange: setTab,
-		tablistAriaLabel: t("settings.tablist"),
-		tabs: [{
-			id: "models",
-			label: t("settings.tab.models"),
-			keepMounted: true,
-			content: /* @__PURE__ */ react.default.createElement(react.default.Fragment, null, modelsError ? /* @__PURE__ */ react.default.createElement(Notice, { kind: "error" }, modelsError) : null, settingsLoaded && !writable ? /* @__PURE__ */ react.default.createElement(Notice, { kind: "busy" }, t("settings.readonly")) : null, /* @__PURE__ */ react.default.createElement(ModelsTab, {
-				models,
-				hiddenModels: draft,
-				disabled: !writable,
-				refreshing: refreshingModels,
-				onToggle: toggleModel,
-				onSelectAll: selectAllModels,
-				onSelectNone: selectNoneModels,
-				onRefresh: () => {
-					loadModels(true);
-				},
-				t
-			}))
-		}, {
-			id: "advanced",
-			label: t("settings.tab.advanced"),
-			keepMounted: true,
-			content: /* @__PURE__ */ react.default.createElement(react.default.Fragment, null, status ? /* @__PURE__ */ react.default.createElement(Notice, { kind: status.kind }, status.text) : null, settingsLoaded && !writable ? /* @__PURE__ */ react.default.createElement(Notice, { kind: "busy" }, t("settings.readonly")) : null, /* @__PURE__ */ react.default.createElement(AdvancedTab, {
-				draft: advDraft,
-				disabled: !writable || saving,
-				onChange: setAdvDraft,
-				api,
-				active: tab === "advanced",
-				t
-			}), /* @__PURE__ */ react.default.createElement(DirtyBar, {
-				dirty: advDirty,
-				saving,
-				canSave: advValid && writable,
-				saveLabel: t("settings.saveAdvanced"),
-				savingLabel: t("settings.saving"),
-				discardLabel: t("settings.discard"),
-				onSave: saveAdvanced,
-				onDiscard: () => setAdvDraft(advBaseline)
-			}))
-		}]
-	});
-}
-//#endregion
 //#region src/client/index.tsx
 /**
 * Web Client 插件入口（经 rolldown 打包成单文件 `dist/client.js`）。
 *
 * 硬契约：
 * - 不得导入任何 Node 原生模块（`tsconfig.client.json` 编译期锁定）；
-* - `remote.settings` 显式声明在 `inject` 中；
+* - 不注册 `settings.section` 设置标签页，亦不声明未使用的 `remote.settings` 依赖；
 * - `remote.antigravity` 绝不写进 `inject`（贡献型 remote 须在 `$mount` 后按需查询）。
 */
 const CLIENT_MOUNT_RETRY_MS = 100;
@@ -3003,11 +2036,7 @@ function isAlreadyRegisteredError(error) {
 }
 const clientPlugin = {
 	name: PACKAGE_NAME,
-	inject: [
-		"slots",
-		"remote",
-		"remote.settings"
-	],
+	inject: ["slots", "remote"],
 	__setOptionalRequire: setPortalRequire,
 	apply(ctx) {
 		const getLocale = () => ctx.get?.("locale");
@@ -3048,16 +2077,6 @@ const clientPlugin = {
 			};
 		}, "antigravity-acp: mount remote");
 		const api = createAntigravityClientApi(ctx);
-		registerProviderSettings(ctx, {
-			id: "antigravity-acp",
-			order: 42,
-			label: () => "Antigravity ACP",
-			inject: () => ({
-				remote: ctx.remote,
-				api,
-				locale: getLocale()
-			})
-		}, AntigravitySettingsCard);
 		ctx.inject(["slots", "modelDirectories"], (scope) => {
 			registerComposerQuotaSlot(scope, {
 				id: "antigravity-quota",

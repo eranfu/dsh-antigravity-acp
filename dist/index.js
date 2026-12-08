@@ -288,7 +288,7 @@ export function apply(ctx, rawConfig = {}) {
         },
         log,
     });
-    // 抑制自动表单生成，由自定义客户端卡片接管设置页。
+    // [dsh-bundle-antigravity-acp 2026-12-07 -06:00] 保持 auto: false 抑制宿主自动生成 Schema 设置标签页；客户端亦不再注册 settings.section，避免在设置侧栏出现冗余的「Antigravity ACP」标签位（验证：dist/index.js 保留 configure({ auto: false }) 且 dist/client.js 零 settings.section 注册）。
     ctx.inject(['settings'], (settingsCtx) => {
         const settings = settingsCtx.get('settings');
         settingsCtx.effect(() => settings.configure({ auto: false }, ctx.fiber), 'antigravity-acp: custom settings card');
