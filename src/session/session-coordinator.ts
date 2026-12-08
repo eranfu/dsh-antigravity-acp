@@ -53,6 +53,7 @@ export interface LiveSession {
   routeVersion: number
   accountId?: string
   accountRevision?: number
+  agent?: string
   systemDigest?: string
   systemViaMeta: boolean
   cancelled?: boolean
@@ -87,6 +88,7 @@ export interface EvaluatedRecord {
   routeSystem?: string
   routeVersion: number
   accountId?: string
+  agent?: string
   cancelled?: boolean
   inFlight?: boolean
 }
@@ -389,6 +391,7 @@ export class SessionCoordinator {
     configOptions?: readonly SessionConfigOption[]
     accountId?: string
     accountRevision?: number
+    agent?: string
   }): LiveSession {
     this.#recoverableFreshResets.delete(input.key)
     const core = coreMessages(input.options.messages)
@@ -408,6 +411,7 @@ export class SessionCoordinator {
       routeVersion: ROUTE_FINGERPRINT_VERSION,
       ...(input.accountId === undefined ? {} : { accountId: input.accountId }),
       ...(input.accountRevision === undefined ? {} : { accountRevision: input.accountRevision }),
+      ...(input.agent === undefined ? {} : { agent: input.agent }),
       systemDigest: systemMessagesDigest(input.options.messages),
       systemViaMeta: input.systemViaMeta,
       ...(input.configOptions ? { configOptions: input.configOptions } : {}),
@@ -455,6 +459,7 @@ export class SessionCoordinator {
       routeVersion: input.entry.routeVersion,
       ...(resolvedAccountId === undefined ? {} : { accountId: resolvedAccountId }),
       ...(input.accountRevision === undefined ? {} : { accountRevision: input.accountRevision }),
+      ...(input.entry.agent === undefined ? {} : { agent: input.entry.agent }),
       ...(input.systemDigest === undefined ? {} : { systemDigest: input.systemDigest }),
       systemViaMeta: true,
       ...(input.configOptions ? { configOptions: input.configOptions } : {}),
@@ -476,6 +481,7 @@ export class SessionCoordinator {
     systemDigest?: string
     accountId?: string
     accountRevision?: number
+    agent?: string
   }): LiveSession {
     this.#recoverableFreshResets.delete(input.key)
     const resolvedAccountId = input.parentEntry.accountId ?? input.accountId
@@ -496,6 +502,7 @@ export class SessionCoordinator {
       routeVersion: ROUTE_FINGERPRINT_VERSION,
       ...(resolvedAccountId === undefined ? {} : { accountId: resolvedAccountId }),
       ...(input.accountRevision === undefined ? {} : { accountRevision: input.accountRevision }),
+      ...(input.agent === undefined ? {} : { agent: input.agent }),
       ...(input.systemDigest === undefined ? {} : { systemDigest: input.systemDigest }),
       systemViaMeta: true,
       ...(input.configOptions ? { configOptions: input.configOptions } : {}),
@@ -573,6 +580,7 @@ export class SessionCoordinator {
       ...(live.routeSystem === undefined ? {} : { routeSystem: live.routeSystem }),
       routeVersion: live.routeVersion,
       ...(live.accountId === undefined ? {} : { accountId: live.accountId }),
+      ...(live.agent === undefined ? {} : { agent: live.agent }),
       updatedAt: Date.now(),
       ...(live.cancelled === true ? { cancelled: true } : {}),
       inFlight: true,
@@ -641,6 +649,7 @@ export class SessionCoordinator {
       ...(live.routeSystem === undefined ? {} : { routeSystem: live.routeSystem }),
       routeVersion: live.routeVersion,
       ...(live.accountId === undefined ? {} : { accountId: live.accountId }),
+      ...(live.agent === undefined ? {} : { agent: live.agent }),
       updatedAt: Date.now(),
       ...(live.cancelled === true ? { cancelled: true } : {}),
     })

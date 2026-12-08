@@ -33,6 +33,8 @@ export interface SessionMapEntry {
   routeVersion: number
   /** 建立该 ACP 会话时所属的账号 ID；切账号时走 `reset-fresh` 而非跨账号 resume。 */
   accountId?: string
+  /** 建立或迁移该 ACP 会话时生效的插件托管 bridge agent 名；缺省表示升级前旧会话，首次恢复时经 `session/fork` 迁移。 */
+  agent?: string
   updatedAt: number
   cancelled?: boolean
   /** prompt 已发出但尚未正常收尾（用于崩溃/重启或取消超时后安全 `reset-fresh`，避免复用脏会话也避免误报无映射）。 */
@@ -147,6 +149,9 @@ export async function readSessionMap(cacheDir: string): Promise<Record<string, S
         : undefined
       const coreSentHash = isHash(row.coreSentHash) ? row.coreSentHash : undefined
       const sentDeveloperDigests = parseDeveloperDigests(row.sentDeveloperDigests)
+      const agent = typeof row.agent === 'string' && row.agent.trim() !== '' && row.agent.trim().length <= 128
+        ? row.agent.trim()
+        : undefined
       entries[key] = {
         sessionId: row.sessionId,
         cwd: row.cwd,
@@ -162,6 +167,7 @@ export async function readSessionMap(cacheDir: string): Promise<Record<string, S
         ...(isHash(row.routeSystem) ? { routeSystem: row.routeSystem } : {}),
         routeVersion,
         ...(typeof row.accountId === 'string' && row.accountId.trim() !== '' ? { accountId: row.accountId.trim() } : {}),
+        ...(agent !== undefined ? { agent } : {}),
         updatedAt: typeof row.updatedAt === 'number' && Number.isFinite(row.updatedAt) ? row.updatedAt : 0,
         ...(row.cancelled === true ? { cancelled: true } : {}),
         ...(row.inFlight === true ? { inFlight: true } : {}),

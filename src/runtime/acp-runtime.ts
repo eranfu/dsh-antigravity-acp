@@ -411,6 +411,7 @@ export class AcpRuntimeManager {
         requestTimeoutMs: config.requestTimeoutMs ?? 30_000,
         handshakeTimeoutMs: config.handshakeTimeoutMs ?? 120_000,
         handlers,
+        ...(bridgeAgent ? { bridgeAgent } : {}),
       })
       link.start()
 

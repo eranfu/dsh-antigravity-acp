@@ -133,6 +133,8 @@ export interface AgentLinkOptions {
   handlers?: AgentLinkHandlers
   /** 关闭仅等待有界时间；进程回收仍由宿主负责。 */
   closeTimeoutMs?: number
+  /** 本链路启动时附加的插件托管自定义 bridge agent 名（如 `dsh-antigravity-acp-bridge`）；用户显式传 `--agent` 或回退默认 agent 时为空。 */
+  bridgeAgent?: string
 }
 
 /** 在途请求的活跃超时控制器：用于长耗时流式 RPC（如 session/prompt）按进展续期与等待工具期间暂停。 */
@@ -208,6 +210,7 @@ export class AgentLink {
   #handshakeTimeoutMs: number
   #handlers: AgentLinkHandlers
   #closeTimeoutMs: number
+  #bridgeAgent?: string
   /** 无法路由的畸形帧只留痕并丢弃，不据此关闭链路（见 #route）。 */
   #onProtocolViolation: ((detail: string) => void) | undefined
   #closePromise?: Promise<void>
@@ -231,12 +234,18 @@ export class AgentLink {
     this.#handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS
     this.#handlers = options.handlers ?? {}
     this.#closeTimeoutMs = options.closeTimeoutMs ?? 250
+    this.#bridgeAgent = options.bridgeAgent
     this.#onProtocolViolation = options.handlers?.onProtocolViolation
   }
 
   /** 链路是否已关闭（主动 close 或对端断流会置位）；已关闭的链路不可复用。 */
   get closed(): boolean {
     return this.#closed
+  }
+
+  /** 本链路是否以插件托管的自定义 bridge agent 启动（用于识别并迁移旧默认 agent 会话）。 */
+  get bridgeAgent(): string | undefined {
+    return this.#bridgeAgent
   }
 
   /** 补齐或更新入站回调（共享链路复用时确保 adapter 回调挂载生效）。 */

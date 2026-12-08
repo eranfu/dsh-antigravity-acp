@@ -579,8 +579,11 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         live = await this.#resumeSession(
           chatKey, bridgeOwner, decision.entry, options, settings, account, decision.needsConfigUpdate, round.explicit,
         )
-        reused = true
-        deltaStartIndex = decision.deltaStartIndex
+        reused = live !== undefined
+        if (reused) deltaStartIndex = decision.deltaStartIndex
+        else if (priorHistory) {
+          this.#options.log?.info('antigravity-acp: 当前 ACP 服务端不支持 session/fork 迁移旧会话，将新建 bridge agent 会话并重放当前历史')
+        }
       } else if (decision.kind === 'fork') {
         live = await this.#forkSession(
           chatKey, bridgeOwner, decision.parentEntry, options, settings, account, decision.needsConfigUpdate, round.explicit,
@@ -618,6 +621,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           configOptions: prepared.configOptions,
           accountId: account?.id,
           accountRevision: account?.revision,
+          agent: link.bridgeAgent,
         })
       }
     }
@@ -1353,14 +1357,76 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     account: AdapterAccountRef | undefined,
     needsConfigUpdate = false,
     explicit?: ResolvedAccount,
-  ): Promise<LiveSession> {
+  ): Promise<LiveSession | undefined> {
     const link = await this.#options.getLink(this.#handlers, options.signal, explicit)
     this.#observeLink(link)
 
+    // [antigravity-acp team 2026-12-08 -06:00]
+    // 现象：升级前的旧 ACP 会话（无 `entry.agent` 标记）直接 `session/resume` 时，`agy 1.5.26`
+    // 会忽略进程级 `--agent dsh-antigravity-acp-bridge` 并沿用默认 agent：17 个内置工具继续暴露，
+    // 工作区内 `read_file` 更会在不触发 `session/request_permission` 的情况下直接执行（绕过 DSH
+    // 权限边界），工作区外或写工具被 `reject_once` 后则直接空 `end_turn`。
+    // 证据：Windows x64 `agy 1.5.26` 真机 A/B 实测（见 `docs/claims.md` #52）：`session/resume`
+    // 保留全部内置工具且 `read_file` 绕过权限握手；同一旧会话走 `session/fork` 时日志记录
+    // `Forking conversation from <id> (agentOverride=true)`，完整保留原上下文且彻底移除 17 个
+    // 内置工具，仅保留 `dsh-tools` MCP 桥入口。
+    // 选择：链路启用自定义 bridge agent 且持久化条目缺少/不匹配该 `agent` 时，支持 `session/fork`
+    // 则原位分叉迁移（免重放）并持久化新 `sessionId` 与 `agent`（后续恢复回到普通 `session/resume`）；
+    // 若服务端不支持 `session/fork` 则丢弃旧映射回退新建 bridge 会话，绝不静默恢复到默认 agent。
+    const targetBridgeAgent = link.bridgeAgent
+    const needsBridgeMigration = Boolean(targetBridgeAgent) && entry.agent !== targetBridgeAgent
+    if (needsBridgeMigration && (typeof link.supportsForkSession !== 'function' || !link.supportsForkSession())) {
+      this.#options.log?.warn(
+        `antigravity-acp: 检测到升级前旧 ACP 会话 session=${entry.sessionId}，但服务端未声明 session/fork；`
+        + '为保持 bridge agent 权限边界不沿用默认 agent，改为新建会话并重放历史',
+      )
+      this.#coordinator.drop(chatKey, true)
+      return undefined
+    }
+
     const tools = options.tools ?? []
+    let forkedSessionId: string | undefined
     try {
       const mcpServers = await this.#prepareBridgeRegistration(tools, bridgeOwner, options.signal)
       const timeoutMs = Math.min(settings.promptTimeoutMs ?? 1_800_000, 120_000)
+
+      if (needsBridgeMigration && targetBridgeAgent) {
+        const response = await link.forkSession({
+          sessionId: entry.sessionId,
+          cwd: this.#cwd,
+          mcpServers,
+          _meta: { disableBuiltInTools: true },
+        }, { signal: options.signal, timeoutMs })
+        forkedSessionId = response.sessionId
+        throwIfAborted(options.signal)
+
+        const configOptions = await this.#syncOpenedSession({
+          link,
+          sessionId: forkedSessionId,
+          response,
+          options,
+          authoritative: false,
+        })
+        this.#options.log?.info(
+          `antigravity-acp: 已通过 session/fork 将旧 ACP 会话迁移到自定义 bridge agent（${entry.sessionId} -> ${forkedSessionId}，agent=${targetBridgeAgent}，sent=${entry.sentCount}`
+          + `${needsConfigUpdate ? `，同步配置 model=${options.model} effort=${options.reasoningEffort?.toString() ?? 'default'}` : ''}，免重放）`,
+        )
+        return this.#coordinator.registerForked({
+          key: chatKey,
+          sessionId: forkedSessionId,
+          parentEntry: entry,
+          link,
+          route: routeFingerprint(options),
+          routeBase: routeBaseFingerprint(options),
+          routeSystem: routeSystemFingerprint(options),
+          configOptions,
+          systemDigest: systemMessagesDigest(options.messages),
+          accountId: account?.id,
+          accountRevision: account?.revision,
+          agent: targetBridgeAgent,
+        })
+      }
+
       const response = await link.resumeSession({
         sessionId: entry.sessionId,
         cwd: this.#cwd,
@@ -1396,6 +1462,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         this.#coordinator.markLinkConfigDirty(link)
       }
       this.#bridge.invalidateScope(bridgeOwner, '恢复失败')
+      void this.#closeSessionQuietly(link, forkedSessionId)
       if (options.signal?.aborted) {
         this.#coordinator.drop(chatKey, false)
         throwIfAborted(options.signal)
@@ -1408,9 +1475,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         throw error
       }
       this.#coordinator.drop(chatKey, true)
+      const opLabel = needsBridgeMigration ? '旧会话迁移到 bridge agent（session/fork）失败' : 'session/resume 失败'
       const detail = isResourceNotFoundError(error)
         ? `远端 ACP 会话不存在或已失效（-32002）：${error instanceof Error ? error.message : String(error)}`
-        : `session/resume 失败：${error instanceof Error ? error.message : String(error)}`
+        : `${opLabel}：${error instanceof Error ? error.message : String(error)}`
       throw new LlmError(
         `无法接上原 ACP 会话（${detail}）。请新开会话后再试。`,
         AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE,
@@ -1471,6 +1539,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         systemDigest: systemMessagesDigest(options.messages),
         accountId: account?.id,
         accountRevision: account?.revision,
+        agent: link.bridgeAgent,
       })
     } catch (error) {
       if (isModelNotFoundErrorText(error instanceof Error ? error.message : String(error))) {
