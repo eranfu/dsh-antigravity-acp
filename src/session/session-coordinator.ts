@@ -5,7 +5,7 @@
  * 所有决策走同一个纯函数 `evaluateRecordContinuity`，结果显式分为四种：
  * - `reuse`：当前内存连接、账号与桥作用域均有效，直接增量发送（模型或思考档位变化时先原位 `session/set_config_option`，免重放）；
  * - `resume`：历史合法，走 `session/resume` 接回原 ACP 会话并同步当前模型/档位（免重放）；
- * - `reset-fresh`：账号切换 / 无工具切有工具 / 前缀压缩 / 异常中断 / 指纹升级 / 上轮失效会话清理后重试，
+ * - `reset-fresh`：账号切换 / 前缀压缩 / 异常中断 / 指纹升级 / 上轮失效会话清理后重试，
  *   丢弃旧映射并明确重开新会话（保留历史）；
  * - `unrecoverable`：系统提示变化、历史不合法或映射缺失，直接报 `AGY_SESSION_UNRECOVERABLE`。
  */
@@ -33,7 +33,6 @@ import {
   routeSystemFingerprint,
   shouldSkipToolResultsForRecord,
   systemMessagesDigest,
-  toolsDigest,
 } from './session-reuse.js'
 import type { SessionMapEntry, SessionStore } from './session-store.js'
 
@@ -54,8 +53,6 @@ export interface LiveSession {
   routeVersion: number
   accountId?: string
   accountRevision?: number
-  usesTools: boolean
-  toolsDigest?: string
   systemDigest?: string
   systemViaMeta: boolean
   cancelled?: boolean
@@ -275,22 +272,9 @@ export class SessionCoordinator {
         if (check.kind === 'reset-fresh') this.drop(key, true)
         return { kind: check.kind, reason: check.reason }
       }
-      // 第 1 轮未挂 MCP 桥，本轮首次带上工具：旧 ACP 会话上没有 dsh-tools server，必须重建挂载。
-      const needsTools = (options.tools?.length ?? 0) > 0
-      if (!live.usesTools && needsTools) {
-        this.drop(key, true)
-        return { kind: 'reset-fresh', reason: '当前会话首次启用工具，需新建 ACP 会话以挂载 MCP 桥' }
-      }
       const linkAlive = !live.link.closed
-      const bridgeValid = !live.usesTools || hasValidBridgeScope(key)
+      const bridgeValid = hasValidBridgeScope(key)
       if (linkAlive && bridgeValid) {
-        const currentTools = toolsDigest(options.tools)
-        if (live.toolsDigest !== undefined && live.toolsDigest !== currentTools) {
-          log?.info(
-            `antigravity-acp: 工具目录已变化（${live.toolsDigest.slice(0, 8)} → ${currentTools.slice(0, 8)}），`
-            + '本轮仍复用原 ACP 会话；新工具从下一个新会话开始可用',
-          )
-        }
         const currentSystem = systemMessagesDigest(options.messages)
         if (live.systemDigest !== undefined && live.systemDigest !== currentSystem) {
           live.systemDigest = currentSystem
@@ -424,8 +408,6 @@ export class SessionCoordinator {
       routeVersion: ROUTE_FINGERPRINT_VERSION,
       ...(input.accountId === undefined ? {} : { accountId: input.accountId }),
       ...(input.accountRevision === undefined ? {} : { accountRevision: input.accountRevision }),
-      usesTools: (input.options.tools?.length ?? 0) > 0,
-      toolsDigest: toolsDigest(input.options.tools),
       systemDigest: systemMessagesDigest(input.options.messages),
       systemViaMeta: input.systemViaMeta,
       ...(input.configOptions ? { configOptions: input.configOptions } : {}),
@@ -438,7 +420,6 @@ export class SessionCoordinator {
     key: string
     entry: SessionMapEntry
     link: AgentLink
-    usesTools: boolean
     /** 恢复时已完成原位模型/档位同步的新路由指纹（优先覆盖旧映射）。 */
     route?: string
     /** 恢复时已完成原位模型同步的新 routeBase（优先覆盖旧映射，旧映射缺省时顺便补齐）。 */
@@ -474,7 +455,6 @@ export class SessionCoordinator {
       routeVersion: input.entry.routeVersion,
       ...(resolvedAccountId === undefined ? {} : { accountId: resolvedAccountId }),
       ...(input.accountRevision === undefined ? {} : { accountRevision: input.accountRevision }),
-      usesTools: input.usesTools,
       ...(input.systemDigest === undefined ? {} : { systemDigest: input.systemDigest }),
       systemViaMeta: true,
       ...(input.configOptions ? { configOptions: input.configOptions } : {}),
@@ -489,7 +469,6 @@ export class SessionCoordinator {
     sessionId: string
     parentEntry: EvaluatedRecord
     link: AgentLink
-    usesTools: boolean
     route: string
     routeBase: string
     routeSystem: string
@@ -517,7 +496,6 @@ export class SessionCoordinator {
       routeVersion: ROUTE_FINGERPRINT_VERSION,
       ...(resolvedAccountId === undefined ? {} : { accountId: resolvedAccountId }),
       ...(input.accountRevision === undefined ? {} : { accountRevision: input.accountRevision }),
-      usesTools: input.usesTools,
       ...(input.systemDigest === undefined ? {} : { systemDigest: input.systemDigest }),
       systemViaMeta: true,
       ...(input.configOptions ? { configOptions: input.configOptions } : {}),

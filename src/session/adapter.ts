@@ -193,15 +193,6 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     this.#catalog = options.catalog
     this.#cwd = options.cwd ?? process.cwd()
     this.#bridge = new McpToolBridge({
-      onToolsListed: (diag) => {
-        if (diag.compacted || diag.routedTools > 0) {
-          this.#options.log?.info(
-            `antigravity-acp: MCP tools/list total=${diag.totalTools} exposed=${diag.exposedTools}`
-            + ` routed=${diag.routedTools} bytes=${diag.rawBytes}→${diag.exposedBytes}B`
-            + ` estAgy=${diag.estimatedAgyBytes}B (~${diag.estimatedAgyTokens} tok)`,
-          )
-        }
-      },
       onError: (context, error) => {
         this.#options.log?.warn(`antigravity-acp: MCP 桥 ${context}`, error)
       },
@@ -581,8 +572,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           }
         }
         if (live) {
-          if (tools.length > 0) this.#bridge.activateRound(tools, bridgeOwner)
-          else this.#bridge.resetPending('已切换 ACP 回合', bridgeOwner)
+          this.#bridge.activateRound(tools, bridgeOwner)
         }
       } else if (decision.kind === 'resume') {
         live = await this.#resumeSession(
@@ -872,9 +862,6 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       },
       onBridgePermission: (tool) => {
         this.#options.log?.info(`antigravity-acp: 私有 MCP 桥放行 tool=${tool}（审批与执行由 DSH 负责）`)
-      },
-      onArgumentIssues: (info) => {
-        this.#options.log?.warn(`antigravity-acp: 工具参数预检 tool=${info.tool} missing=[${info.missing.join(',')}] unknown=${info.unknownCount}`)
       },
       onPermissionDiagnostic: (diag) => {
         this.#options.log?.warn(`antigravity-acp: 权限请求诊断 ${JSON.stringify(diag)}`)
@@ -1251,7 +1238,6 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     bridgeOwner: string,
     signal?: AbortSignal,
   ): Promise<AcpMcpServer[]> {
-    if (tools.length === 0) return []
     this.#bridge.beginRound(tools, bridgeOwner)
     if (!this.#bridge.listening) await this.#bridge.start()
     throwIfAborted(signal)
@@ -1316,7 +1302,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     let sessionId: string | undefined
     try {
       const mcpServers = await this.#prepareBridgeRegistration(tools, bridgeOwner, options.signal)
-      bridgeBegun = tools.length > 0
+      bridgeBegun = true
 
       // 仅显式 one-shot `options.system` 走 `_meta.antigravity.systemPrompt.append`。
       // 严禁将 DSH 主循环的前导 `role === 'system'` 提升进 `systemPrompt.append`（见 claims.md #39）。
@@ -1390,7 +1376,6 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         key: chatKey,
         entry,
         link,
-        usesTools: tools.length > 0,
         route: routeFingerprint(options),
         routeBase: routeBaseFingerprint(options),
         routeSystem: routeSystemFingerprint(options),
@@ -1444,7 +1429,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     let forkedSessionId: string | undefined
     try {
       const mcpServers = await this.#prepareBridgeRegistration(tools, bridgeOwner, options.signal)
-      bridgeBegun = tools.length > 0
+      bridgeBegun = true
 
       const timeoutMs = Math.min(settings.promptTimeoutMs ?? 1_800_000, 120_000)
       const response = await link.forkSession({
@@ -1472,7 +1457,6 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         sessionId: forkedSessionId,
         parentEntry,
         link,
-        usesTools: tools.length > 0,
         route: routeFingerprint(options),
         routeBase: routeBaseFingerprint(options),
         routeSystem: routeSystemFingerprint(options),

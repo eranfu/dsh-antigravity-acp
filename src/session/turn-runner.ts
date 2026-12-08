@@ -23,10 +23,11 @@ import {
   describePermissionRequest,
   extractAutoReviewMeta,
   isBridgeMcpToolCallUpdate,
+  isBridgeDiscoverToolCallUpdate,
   parsePermissionHandoff,
 } from './permission.js'
 import type { AutoReviewDiagnostic, PermissionDiagnostic } from './permission.js'
-import { inspectToolArguments, safeKeyNames } from './tool-args.js'
+import { BRIDGE_DISCOVER_TOOL_NAME } from './tool-args.js'
 import { TurnUsageAccounting } from './usage-accounting.js'
 
 export const AGY_TURN_ERROR = {
@@ -67,7 +68,6 @@ export interface PromptTurnOptions {
   onNativeAutoApproved?(info: { toolCallId?: string; toolName?: string; autoReview: AutoReviewDiagnostic }): void
   onPermissionDiagnostic?(diagnostic: PermissionDiagnostic): void
   onBridgePermission?(tool: string): void
-  onArgumentIssues?(info: { tool: string; missing: string[]; unknown: string[]; unknownCount: number }): void
 }
 
 export class PromptTurn {
@@ -96,8 +96,12 @@ export class PromptTurn {
   #promptTimer: RequestTimerControl | undefined
   #abortCleanup: (() => void) | undefined
   #terminated = false
-  #hasOutput = false
-  #nativeRefusals = 0
+  // [antigravity-acp 2026-12-08 -06:00] A parked call counted as output even after resume,
+  // masking a later empty end_turn. Track visible output and refusals per DSH step.
+  readonly #discoveryIds = new Set<string>()
+  #betweenStepRefusals = 0
+  #stepHasOutput = false
+  #stepRefusals = 0
   #stepTextParts: string[] = []
   #pendingNoticeText: Array<{ messageId: string | undefined; text: string }> = []
   #bufferingPotentialNotice = true
@@ -111,7 +115,7 @@ export class PromptTurn {
   #deferred: Array<{ kind: 'call'; call: BridgeParkedCall } | { kind: 'update'; update: SessionUpdate }> = []
   readonly #callbacks: Pick<
     PromptTurnOptions,
-    'onConfigOptions' | 'onUsageUpdate' | 'onTerminate' | 'onPromptSettled' | 'onNativeRefusal' | 'onNativeAutoApproved' | 'onPermissionDiagnostic' | 'onBridgePermission' | 'onArgumentIssues'
+    'onConfigOptions' | 'onUsageUpdate' | 'onTerminate' | 'onPromptSettled' | 'onNativeRefusal' | 'onNativeAutoApproved' | 'onPermissionDiagnostic' | 'onBridgePermission'
   >
 
   constructor(sessionId: string, options: PromptTurnOptions) {
@@ -165,13 +169,12 @@ export class PromptTurn {
     const handoff = parsePermissionHandoff(request, {
       sessionId: this.sessionId,
       serverName: BRIDGE_MCP_SERVER_NAME,
-      tools: this.#bridge.exposedToolSchemas(this.bridgeOwner),
     })
     const allowance = request.options.find((option) => option.kind === 'allow_once')
-    if (handoff && allowance) {
+    if (handoff && allowance && this.#bridge.hasScope(this.bridgeOwner)) {
       if (this.#permissionIds.has(request.toolCall.toolCallId)) return { outcome: { outcome: 'cancelled' } }
       this.#permissionIds.add(request.toolCall.toolCallId)
-      this.#reportArgumentIssues(handoff)
+      if (handoff.name === BRIDGE_DISCOVER_TOOL_NAME) this.#discoveryIds.add(request.toolCall.toolCallId)
       this.#callbacks.onBridgePermission?.(handoff.name)
       return { outcome: { outcome: 'selected', optionId: allowance.optionId } }
     }
@@ -235,7 +238,10 @@ export class PromptTurn {
     this.#bufferingPotentialNotice = true
     this.#hasEmittedChunks = false
     this.#retryableUpstreamFailure = false
-    this.#stepPermissionActivity = false
+    this.#stepHasOutput = false
+    this.#stepRefusals = this.#betweenStepRefusals
+    this.#betweenStepRefusals = 0
+    this.#stepPermissionActivity = this.#stepRefusals > 0
     this.#abortCleanup?.()
     this.#abortCleanup = undefined
     if (signal) this.#attachAbort(signal)
@@ -326,32 +332,15 @@ export class PromptTurn {
 
   #recordNativeRefusal(kind: 'permission' | 'request', detail: string): void {
     this.#stepPermissionActivity = true
-    this.#nativeRefusals += 1
-    this.#callbacks.onNativeRefusal?.({ kind, detail, count: this.#nativeRefusals })
+    const count = this.#roundEnded ? ++this.#betweenStepRefusals : ++this.#stepRefusals
+    this.#callbacks.onNativeRefusal?.({ kind, detail, count })
   }
 
   #reportPermissionDiagnostic(request: RequestPermissionRequest): void {
     this.#callbacks.onPermissionDiagnostic?.(describePermissionRequest(request, {
       sessionId: this.sessionId,
       serverName: BRIDGE_MCP_SERVER_NAME,
-      toolNames: this.#bridge.exposedToolNames(this.bridgeOwner),
     }))
-  }
-
-  #reportArgumentIssues(handoff: { name: string; arguments: string }): void {
-    if (!this.#callbacks.onArgumentIssues) return
-    const tool = this.#bridge.exposedToolSchemas(this.bridgeOwner).find((item) => item.name === handoff.name)
-    if (!tool) return
-    let args: unknown
-    try { args = JSON.parse(handoff.arguments) } catch { return }
-    const { missing, unknown } = inspectToolArguments(tool, args)
-    if (missing.length === 0 && unknown.length === 0) return
-    this.#callbacks.onArgumentIssues({
-      tool: handoff.name,
-      missing: safeKeyNames(missing),
-      unknown: safeKeyNames(unknown),
-      unknownCount: unknown.length,
-    })
   }
 
   async #drive(prompt: Promise<PromptResponse>): Promise<void> {
@@ -387,13 +376,13 @@ export class PromptTurn {
       this.#fail(reason, true)
       return
     }
-    if (response.stopReason === 'end_turn' && !this.#hasOutput) {
+    if (response.stopReason === 'end_turn' && !this.#stepHasOutput) {
       this.#pendingNoticeText = []
       this.#bufferingPotentialNotice = false
-      if (this.#nativeRefusals > 0) {
+      if (this.#stepRefusals > 0) {
         this.#fail({
           code: AGY_TURN_ERROR.NATIVE_ACTIVITY_REFUSED,
-          message: `Antigravity ACP 本轮因拒绝了 ${this.#nativeRefusals} 次非预期原生能力或未识别工具权限请求而空结束回合`,
+          message: `Antigravity ACP 本轮因拒绝了 ${this.#stepRefusals} 次非预期原生能力或未识别工具权限请求而空结束回合`,
         }, true)
         return
       }
@@ -507,6 +496,11 @@ export class PromptTurn {
           }
         }
         if (toolCallId !== undefined && this.#priorStepToolCallIds.has(toolCallId)) return
+        if (isBridgeDiscoverToolCallUpdate(update, BRIDGE_MCP_SERVER_NAME) || (toolCallId && this.#discoveryIds.has(toolCallId))) {
+          if (toolCallId) this.#discoveryIds.add(toolCallId)
+          this.#stepPermissionActivity = true
+          return
+        }
         if (toolCallId !== undefined) this.#stepToolCallIds.add(toolCallId)
         this.#stepToolCallSeen = true
         this.#flushPendingNoticeText()
@@ -526,7 +520,7 @@ export class PromptTurn {
     if (text === undefined) return
     if (blockType === 'text') {
       this.#stepTextParts.push(text)
-      if (text.trim().length > 0) this.#hasOutput = true
+      if (text.trim().length > 0) this.#stepHasOutput = true
       if (this.#bufferingPotentialNotice) {
         this.#pendingNoticeText.push({ messageId, text })
         if (mayStillBecomeUpstreamErrorNotice(this.#stepTextParts.join(''), this.#stepToolCallSeen)) return
@@ -564,7 +558,7 @@ export class PromptTurn {
   }
 
   #emitToolCallBlock(call: BridgeParkedCall): void {
-    this.#hasOutput = true
+    this.#stepHasOutput = true
     this.#stepToolCallSeen = true
     this.#flushPendingNoticeText()
     this.closeOpenBlock()

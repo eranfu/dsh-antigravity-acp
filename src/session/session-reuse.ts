@@ -3,7 +3,7 @@
  *
  * v1.0 关键修复：
  * - `ContinuationState` 与 `SessionCoordinator` 共享同一个 `routeFingerprint`；
- * - 工具目录不参与任何路由或续轮指纹（只作 `toolsDigest` 诊断日志），彻底解决
+ * - 工具目录不参与任何路由或续轮指纹，彻底解决
  *   回合中途或跨轮动态注入工具（如 `bcdp_*`）导致会话或工具续轮中断的问题；
  * - `messages` 中 `role === 'system'` 的系统提示消息只锚定槽位角色，不锁死动态内容与
  *   消息 ID，彻底避免其他插件（如搜索/技能目录）刷新系统提示时中断正在执行的工具续轮
@@ -45,7 +45,7 @@ export function reusableSessionKey(options: Pick<GenerateOptions, 'sessionId' | 
 
 /**
  * 唯一路由指纹：只覆盖建会话后不可热改的维度（provider / model / effort / system）。
- * 工具目录刻意不参与，由 `toolsDigest` 单独记诊断日志。
+ * 工具目录刻意不参与。
  */
 export function routeFingerprint(
   options: Pick<GenerateOptions, 'provider' | 'model' | 'reasoningEffort' | 'system'>,
@@ -88,12 +88,6 @@ export function routeSystemFingerprint(
     provider: options.provider,
     system: options.system ?? '',
   })).digest('hex')
-}
-
-export function toolsDigest(tools: GenerateOptions['tools'] | undefined): string {
-  return createHash('sha256').update(stableJson(
-    [...(tools ?? [])].sort((a, b) => a.name.localeCompare(b.name)),
-  )).digest('hex')
 }
 
 /** 仅用于诊断日志：汇总 `messages` 中所有 `role === 'system'` 消息的内容摘要。 */

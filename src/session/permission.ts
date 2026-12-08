@@ -1,9 +1,9 @@
 /**
- * ACP 权限请求识别（私有 MCP 桥放行）与固定词表脱敏诊断。
- * 合并原 permission-handoff.ts 与 permission-diagnostic.ts。
+ * ACP 权限请求识别（仅放行私有 MCP 桥的 2 个固定入口）与固定词表脱敏诊断。
  */
 import type { RequestPermissionRequest } from '@agentclientprotocol/sdk'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
+import { BRIDGE_DISCOVER_TOOL_NAME, BRIDGE_EXPOSED_TOOL_SCHEMAS } from './tool-args.js'
 
 const TOOL_KINDS = new Set(['read', 'edit', 'delete', 'move', 'search', 'execute', 'think', 'fetch', 'switch_mode', 'other'])
 const OPTION_KINDS = ['allow_once', 'allow_always', 'reject_once', 'reject_always'] as const
@@ -16,46 +16,55 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined
 }
 
+function stripBridgePrefix(candidate: string, serverName: string): string | undefined {
+  const prefix = `mcp_${serverName}_`
+  if (!candidate.startsWith(prefix)) return undefined
+  const rest = candidate.slice(prefix.length)
+  const hashed = SCOPED_HASH_PREFIX_RE.exec(rest)
+  return hashed ? hashed[1] : rest
+}
+
 /**
- * 匹配 `agy 1.5+` 暴露给模型的私有 MCP 桥工具名：
+ * 匹配 `agy 1.5+` 暴露给模型的私有 MCP 桥固定工具入口：
  * - `mcp_<serverName>_<tool>`（单会话默认）
  * - `mcp_<serverName>_<8位hex>_<tool>`（多会话隔离哈希后缀）
  */
 function matchBridgePrefixedTool(
   candidate: string,
   serverName: string,
-  tools: readonly ToolSchema[],
+  allowedTools: readonly ToolSchema[],
 ): ToolSchema | undefined {
   const prefix = `mcp_${serverName}_`
   if (!candidate.startsWith(prefix)) return undefined
   const rest = candidate.slice(prefix.length)
-  const direct = tools.find((item) => item.name === rest)
+  const direct = allowedTools.find((item) => item.name === rest)
   if (direct) return direct
   const hashed = SCOPED_HASH_PREFIX_RE.exec(rest)
   if (!hashed) return undefined
-  return tools.find((item) => item.name === hashed[1])
+  return allowedTools.find((item) => item.name === hashed[1])
 }
 
 function matchBridgeTitle(
   title: string | null | undefined,
   serverName: string,
-  tools: readonly ToolSchema[],
+  allowedTools: readonly ToolSchema[],
 ): ToolSchema | undefined {
   if (!title || !title.startsWith('Run ')) return undefined
-  return matchBridgePrefixedTool(title.slice(4), serverName, tools)
+  return matchBridgePrefixedTool(title.slice(4), serverName, allowedTools)
 }
 
 export function parsePermissionHandoff(
   request: RequestPermissionRequest,
-  context: { sessionId: string; serverName: string; tools: readonly ToolSchema[] },
+  context: { sessionId: string; serverName: string },
 ): { name: string; arguments: string } | undefined {
   if (request.sessionId !== context.sessionId || !request.toolCall.toolCallId) return undefined
+  const allowedTools = BRIDGE_EXPOSED_TOOL_SCHEMAS
   const input = asRecord(request.toolCall.rawInput) ?? {}
   const name = request.toolCall.name
 
   const matched = name != null
-    ? matchBridgePrefixedTool(name, context.serverName, context.tools)
-    : matchBridgeTitle(request.toolCall.title, context.serverName, context.tools)
+    ? matchBridgePrefixedTool(name, context.serverName, allowedTools)
+    : matchBridgeTitle(request.toolCall.title, context.serverName, allowedTools)
   if (!matched) return undefined
   return { name: matched.name, arguments: JSON.stringify(input) }
 }
@@ -106,9 +115,22 @@ export function isBridgeMcpToolCallUpdate(update: unknown, serverName: string): 
   return false
 }
 
+/** 判断 ACP `tool_call` 通知是否为桥本地只读发现入口 `dsh_discover_tools`。 */
+export function isBridgeDiscoverToolCallUpdate(update: unknown, serverName: string): boolean {
+  const rec = asRecord(update)
+  if (!rec) return false
+  const name = typeof rec.name === 'string' ? rec.name : undefined
+  if (name && stripBridgePrefix(name, serverName) === BRIDGE_DISCOVER_TOOL_NAME) return true
+  const title = typeof rec.title === 'string' ? rec.title : undefined
+  if (title && title.startsWith('Run ') && stripBridgePrefix(title.slice(4), serverName) === BRIDGE_DISCOVER_TOOL_NAME) {
+    return true
+  }
+  return false
+}
+
 export function describePermissionRequest(
   request: RequestPermissionRequest,
-  context: { sessionId: string; serverName: string; toolNames: readonly string[] },
+  context: { sessionId: string; serverName: string },
 ) {
   const call = request.toolCall
   const autoReview = extractAutoReviewMeta(call._meta) ?? extractAutoReviewMeta(request._meta)

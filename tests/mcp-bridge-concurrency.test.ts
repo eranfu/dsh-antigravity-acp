@@ -6,15 +6,10 @@ import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import { AGY_BRIDGE_ERROR, McpToolBridge } from '../src/bridge/mcp-bridge.js'
 import type { BridgeParkedCall } from '../src/bridge/mcp-bridge.js'
 import {
-  BRIDGE_ROUTER_TOOL_NAME,
-  MCP_TOOL_OVERHEAD_BYTES,
-  MCP_TOOLS_HARD_BUDGET_BYTES,
-  MCP_TOOLS_SAFE_BUDGET_BYTES,
-  planExposedTools,
+  BRIDGE_CALL_TOOL_NAME,
+  BRIDGE_DISCOVER_TOOL_NAME,
   renderToolSignature,
-  renderToolSignatures,
 } from '../src/session/tool-args.js'
-import { parsePermissionHandoff } from '../src/session/permission.js'
 
 const READ_TOOL: ToolSchema = {
   name: 'read_note',
@@ -62,8 +57,8 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
     const clientB = await connectClient(bridge.url!, bridge.tokenFor('conv-B::chat'))
 
     // 同时发起两个对话的工具调用
-    const callA = clientA.callTool({ name: 'read_note', arguments: { file_path: 'a.txt' } })
-    const callB = clientB.callTool({ name: 'read_note', arguments: { file_path: 'b.txt' } })
+    const callA = clientA.callTool({ name: BRIDGE_CALL_TOOL_NAME, arguments: { name: 'read_note', arguments: { file_path: 'a.txt' } } })
+    const callB = clientB.callTool({ name: BRIDGE_CALL_TOOL_NAME, arguments: { name: 'read_note', arguments: { file_path: 'b.txt' } } })
 
     await new Promise((r) => setTimeout(r, 30))
     expect(parkedA).toHaveLength(1)
@@ -93,7 +88,7 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
     bridge.onParked('conv-C::chat', (call) => parked.push(call))
 
     const client = await connectClient(bridge.url!, bridge.tokenFor('conv-C::chat'))
-    const result = await client.callTool({ name: 'read_note', arguments: {} })
+    const result = await client.callTool({ name: BRIDGE_CALL_TOOL_NAME, arguments: { name: 'read_note', arguments: {} } })
     expect(result.isError).toBe(true)
     expect(JSON.stringify(result.content)).toContain(AGY_BRIDGE_ERROR.INVALID_ARGUMENTS)
     expect(parked).toHaveLength(0)
@@ -113,10 +108,10 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
     const client = await connectClient(boundUrl!, bridge.tokenFor('conv-D::chat'))
     bridge.invalidateScope('conv-D::chat', 'session invalidated')
     expect(bridge.hasScope('conv-D::chat')).toBe(false)
-    await expect(client.callTool({ name: 'read_note', arguments: { file_path: 'x.txt' } })).rejects.toThrow()
+    await expect(client.callTool({ name: BRIDGE_CALL_TOOL_NAME, arguments: { name: 'read_note', arguments: { file_path: 'x.txt' } } })).rejects.toThrow()
   })
 
-  it('compacts oversized MCP tool lists within safe budget while preserving schema structure and description params', async () => {
+  it('lists only the two bridge entries and discovers and calls tools from an oversized catalog', async () => {
     const longProse = 'Detailed instructions for executing commands safely. '.repeat(25)
     const bashLike: ToolSchema = {
       name: 'bash',
@@ -131,35 +126,11 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
         required: ['description', 'command'],
       },
     }
-    // 小规模工具集不应被裁剪
-    expect(planExposedTools([READ_TOOL, bashLike], { allowOverflowRouter: false }).exposed).toEqual([READ_TOOL, bashLike])
-
-    // 1. 55 工具（Issue #8 规模）：全部一等直出、不触发路由，总估算字节（含 agy 每工具 340 B 注入开销）严格 <= 40 KB
-    const medium55: ToolSchema[] = [
-      bashLike,
-      ...Array.from({ length: 54 }, (_, idx) => ({
-        name: `tool_${idx}`,
-        description: `Tool ${idx}: ${'verbose description text '.repeat(18)}`,
-        parameters: {
-          type: 'object',
-          properties: {
-            target: { type: 'string', description: `Target parameter ${idx}: ${'details '.repeat(20)}` },
-          },
-          required: ['target'],
-        },
-      })),
-    ]
-    const plan55 = planExposedTools(medium55)
-    expect(plan55.routedNames).toEqual([])
-    expect(plan55.exposed).toHaveLength(55)
-    expect(plan55.estimatedAgyBytes).toBeLessThanOrEqual(MCP_TOOLS_SAFE_BUDGET_BYTES)
-
-    // 2. 150 工具（远超 agy 64 KiB 物理上限）：自动激活溢出路由 dsh_call_tool，
-    //    核心工具 bash 保持一等直出且结构字段完整，长尾工具经 dsh_call_tool 透明解包路由到真实 DSH 工具名
+    const target = 'mcp__jadx__get_main_application_classes_names'
     const oversized: ToolSchema[] = [
       bashLike,
       ...Array.from({ length: 149 }, (_, idx) => ({
-        name: idx < 60 ? `mcp__jadx__tool_${idx}` : `extra_tool_${idx}`,
+        name: idx === 0 ? target : idx === 1 ? 'bad tool/name' : `extra_tool_${idx}`,
         description: `Tool ${idx}: ${'verbose description text '.repeat(18)}`,
         parameters: {
           type: 'object',
@@ -170,7 +141,6 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
         },
       })),
     ]
-    expect(Buffer.byteLength(JSON.stringify(oversized), 'utf8')).toBeGreaterThan(MCP_TOOLS_HARD_BUDGET_BYTES)
 
     const bridge = new McpToolBridge()
     bridges.push(bridge)
@@ -181,58 +151,33 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
 
     const client = await connectClient(bridge.url!, bridge.tokenFor('conv-E::chat'))
     const listed = await client.listTools()
-    const plan = bridge.exposedToolsPlan('conv-E::chat')
-    expect(plan.routedNames.length).toBeGreaterThan(0)
-    expect(plan.estimatedAgyBytes).toBeLessThanOrEqual(MCP_TOOLS_SAFE_BUDGET_BYTES + MCP_TOOL_OVERHEAD_BYTES)
-    expect(listed.tools.some((t) => t.name === BRIDGE_ROUTER_TOOL_NAME)).toBe(true)
+    expect(listed.tools.map((t) => t.name)).toEqual(['dsh_discover_tools', 'dsh_call_tool'])
+    for (const tool of listed.tools) expect(tool._meta).toEqual({ 'antigravity/alwaysLoad': true })
 
-    const listedBash = listed.tools.find((t) => t.name === 'bash')
-    expect(listedBash).toBeDefined()
-    expect((listedBash as { _meta?: Record<string, unknown> })._meta).toEqual({ 'antigravity/alwaysLoad': true })
-    const props = (listedBash!.inputSchema as { properties?: Record<string, Record<string, unknown>>; required?: string[] }).properties
-    expect(Object.keys(props ?? {})).toEqual(['description', 'command', 'sandbox_permissions'])
-    expect(props?.sandbox_permissions?.enum).toEqual(['workspace-write', 'danger-full-access'])
-    expect((listedBash!.inputSchema as { required?: string[] }).required).toEqual(['description', 'command'])
-
-    // 签名块必须明确标注哪些工具走 dsh_call_tool
-    const signatures = renderToolSignatures(oversized)!
-    const firstRouted = plan.routedNames[0]!
-    expect(signatures).toContain(`[via ${BRIDGE_ROUTER_TOOL_NAME}]`)
-    expect(signatures).toContain(`- ${firstRouted}(target: string) [via ${BRIDGE_ROUTER_TOOL_NAME}]`)
-    expect(signatures).not.toContain(`- bash(description: string, command: string, sandbox_permissions?: "workspace-write"|"danger-full-access") [via ${BRIDGE_ROUTER_TOOL_NAME}]`)
-
-    // 权限识别层必须放行 mcp_dsh-tools_dsh_call_tool
-    const handoff = parsePermissionHandoff({
-      sessionId: 'sess-router',
-      options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }],
-      toolCall: {
-        toolCallId: 'tc-1',
-        name: `mcp_dsh-tools_${BRIDGE_ROUTER_TOOL_NAME}`,
-        title: `Run mcp_dsh-tools_${BRIDGE_ROUTER_TOOL_NAME}`,
-        rawInput: { name: firstRouted, arguments: { target: 'hello' } },
-      },
-    }, {
-      sessionId: 'sess-router',
-      serverName: 'dsh-tools',
-      tools: bridge.exposedToolSchemas('conv-E::chat'),
+    const details = await client.callTool({
+      name: BRIDGE_DISCOVER_TOOL_NAME,
+      arguments: { names: ['bash', 'bad tool/name'] },
     })
-    expect(handoff?.name).toBe(BRIDGE_ROUTER_TOOL_NAME)
+    expect(details.isError).not.toBe(true)
+    const text = (details.content as Array<{ text: string }>).map((b) => b.text).join('\n')
+    expect(text).toContain(JSON.stringify(bashLike.parameters, null, 2))
+    expect(text).toContain('bad tool/name(target: string)')
+    expect(parked).toHaveLength(0)
 
-    // 通过 dsh_call_tool 调用溢出工具：支持剥离误带前缀、缺参拦截、以及透明解包还原真实工具名
     const missingArgRes = await client.callTool({
-      name: BRIDGE_ROUTER_TOOL_NAME,
-      arguments: { name: firstRouted, arguments: {} },
+      name: BRIDGE_CALL_TOOL_NAME,
+      arguments: { name: target, arguments: {} },
     })
     expect(missingArgRes.isError).toBe(true)
     expect(JSON.stringify(missingArgRes.content)).toContain('缺少必填参数 target')
 
     const routedCall = client.callTool({
-      name: BRIDGE_ROUTER_TOOL_NAME,
-      arguments: { name: `mcp_dsh-tools_${firstRouted}`, arguments: { target: 'ok-val' } },
+      name: BRIDGE_CALL_TOOL_NAME,
+      arguments: { name: target, arguments: { target: 'ok-val' } },
     })
     await new Promise((r) => setTimeout(r, 30))
     expect(parked).toHaveLength(1)
-    expect(parked[0]!.name).toBe(firstRouted)
+    expect(parked[0]!.name).toBe(target)
     expect(JSON.parse(parked[0]!.arguments)).toEqual({ target: 'ok-val' })
     await bridge.deliverResults([{ callId: parked[0]!.callId, text: 'routed-ok', isError: false }])
     const routedRes = await routedCall
@@ -240,38 +185,7 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
     expect(JSON.stringify(routedRes.content)).toContain('routed-ok')
   })
 
-  it('compacts deferLoading tools before touching core tool descriptions', () => {
-    const coreTool: ToolSchema = {
-      name: 'bash',
-      description: 'Core shell execution tool with full instructions that must stay readable.',
-      parameters: {
-        type: 'object',
-        properties: { command: { type: 'string', description: 'Exact shell command to execute' } },
-        required: ['command'],
-      },
-    }
-    const deferredTools: ToolSchema[] = Array.from({ length: 40 }, (_, idx) => ({
-      deferLoading: true as const,
-      name: `deferred_plugin_${idx}`,
-      description: `Verbose deferred tool ${idx}: ${'long plugin documentation text '.repeat(15)}`,
-      parameters: {
-        type: 'object',
-        properties: { arg: { type: 'string', description: `Detailed deferred param ${idx}: ${'details '.repeat(15)}` } },
-      },
-    }))
-    const all = [coreTool, ...deferredTools]
-    const rawBytes = Buffer.byteLength(JSON.stringify(all), 'utf8')
-    const coreBytes = Buffer.byteLength(JSON.stringify([coreTool]), 'utf8')
-    // 选一个足够容纳完整 coreTool + 压缩后的 deferredTools、但小于 rawBytes 的预算
-    const targetBudget = Math.max(25_000, Math.floor((rawBytes + coreBytes) / 2))
-    const compacted = planExposedTools(all, { maxBytes: targetBudget, perToolOverheadBytes: 0, allowOverflowRouter: false }).exposed
-    const compactedCore = compacted.find((t) => t.name === 'bash')
-    const compactedDeferred = compacted.find((t) => t.name === 'deferred_plugin_0')
-    expect(compactedCore).toEqual(coreTool)
-    expect(compactedDeferred!.description.length).toBeLessThan(deferredTools[0]!.description.length)
-  })
-
-  it('emits inline notifications/tools/list_changed on active tools/call stream when tools change mid-turn', async () => {
+  it('keeps MCP entries stable while discovery reflects mid-turn changes on the same client', async () => {
     const bridge = new McpToolBridge()
     bridges.push(bridge)
     await bridge.start()
@@ -288,9 +202,13 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
     })
 
     const initial = await client.listTools()
-    expect(initial.tools.map((t) => t.name)).toEqual(['read_note'])
+    expect(initial.tools.map((t) => t.name)).toEqual(['dsh_discover_tools', 'dsh_call_tool'])
+    const before = await client.callTool({ name: BRIDGE_DISCOVER_TOOL_NAME })
+    expect(before.isError).not.toBe(true)
+    expect(JSON.stringify(before.content)).toContain('read_note')
+    expect(JSON.stringify(before.content)).not.toContain('office_render')
 
-    const inFlight = client.callTool({ name: 'read_note', arguments: { file_path: 'doc.md' } })
+    const inFlight = client.callTool({ name: BRIDGE_CALL_TOOL_NAME, arguments: { name: 'read_note', arguments: { file_path: 'doc.md' } } })
     await new Promise((r) => setTimeout(r, 30))
     expect(parked).toHaveLength(1)
 
@@ -307,13 +225,17 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
     await bridge.deliverResults([{ callId: parked[0]!.callId, text: 'loaded', isError: false }])
     const callRes = await inFlight
     expect(callRes.isError).not.toBe(true)
-    expect(listChangedCount).toBe(1)
+    expect(listChangedCount).toBe(0)
 
     const updated = await client.listTools()
-    expect(updated.tools.map((t) => t.name)).toEqual(['read_note', 'office_render'])
+    expect(updated.tools).toEqual(initial.tools)
+    const after = await client.callTool({ name: BRIDGE_DISCOVER_TOOL_NAME })
+    expect(after.isError).not.toBe(true)
+    expect(JSON.stringify(after.content)).toContain('read_note')
+    expect(JSON.stringify(after.content)).toContain('office_render')
   })
 
-  it('renders JSON Schema constraints in signatures and serves full uncompressed schemas locally via dsh_call_tool(describe)', async () => {
+  it('renders JSON Schema constraints in signatures and serves full uncompressed schemas locally via dsh_discover_tools(names)', async () => {
     const constrained: ToolSchema = {
       name: 'memory_image',
       description: '读取记忆图片。格式：image 必须填完整占位符 [图片 <id> <mime> <宽>×<高> <字节>字节]。',
@@ -349,30 +271,17 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
     expect(sig).toContain('limit?: integer(1..8)')
     expect(sig).toContain('tags?: string(uri)[](1..5)')
 
-    // 1. 溢出路由场景：dsh_call_tool({ name, describe: true }) 本地即时返回完整未压缩 schema，绝不 park
-    const oversized: ToolSchema[] = [
-      constrained,
-      ...Array.from({ length: 149 }, (_, idx) => ({
-        name: `mcp__world__tool_${idx}`,
-        description: `World tool ${idx}: ${'verbose docs '.repeat(20)}`,
-        parameters: {
-          type: 'object',
-          properties: { q: { type: 'string', description: `Query ${idx}: ${'details '.repeat(20)}` } },
-          required: ['q'],
-        },
-      })),
-    ]
     const bridge = new McpToolBridge()
     bridges.push(bridge)
     await bridge.start()
-    bridge.beginRound(oversized, 'conv-schema-router')
+    bridge.beginRound([constrained], 'conv-schema-router')
     const parked: BridgeParkedCall[] = []
     bridge.onParked('conv-schema-router', (call) => parked.push(call))
     const client = await connectClient(bridge.url!, bridge.tokenFor('conv-schema-router'))
 
     const descRes = await client.callTool({
-      name: BRIDGE_ROUTER_TOOL_NAME,
-      arguments: { name: 'memory_image', describe: true },
+      name: BRIDGE_DISCOVER_TOOL_NAME,
+      arguments: { names: ['memory_image'] },
     })
     expect(descRes.isError).not.toBe(true)
     const descText = (descRes.content as Array<{ text?: string }>).map((b) => b.text ?? '').join('\n')
@@ -382,7 +291,7 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
 
     // 缺参报错同步带出缺失参数的原始说明
     const missingRes = await client.callTool({
-      name: BRIDGE_ROUTER_TOOL_NAME,
+      name: BRIDGE_CALL_TOOL_NAME,
       arguments: { name: 'memory_image', arguments: {} },
     })
     expect(missingRes.isError).toBe(true)

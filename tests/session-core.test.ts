@@ -867,19 +867,7 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
   })
 
   it('parsePermissionHandoff accepts agy 1.5+ mcp_<server>[_<hash>]_<tool> bridge requests and rejects native or foreign tools', () => {
-    const tools: ToolSchema[] = [
-      {
-        name: 'glob',
-        description: 'find files',
-        parameters: { type: 'object', properties: { pattern: { type: 'string' } }, required: ['pattern'] },
-      },
-      {
-        name: 'working_directory',
-        description: 'get cwd',
-        parameters: { type: 'object', properties: {} },
-      },
-    ]
-    const ctx = { sessionId: 'sess-1', serverName: 'dsh-tools', tools }
+    const ctx = { sessionId: 'sess-1', serverName: 'dsh-tools' }
     const options = [
       { optionId: 'allow', name: 'Allow', kind: 'allow_once' as const },
       { optionId: 'deny', name: 'Deny', kind: 'reject_once' as const },
@@ -890,18 +878,18 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
       sessionId: 'sess-1',
       toolCall: {
         toolCallId: 'call-1',
-        name: 'mcp_dsh-tools_glob',
+        name: 'mcp_dsh-tools_dsh_call_tool',
         kind: 'other' as const,
-        title: 'Run mcp_dsh-tools_glob',
-        rawInput: { pattern: '*.ts', toolSummary: 'Find TS files' },
+        title: 'Run mcp_dsh-tools_dsh_call_tool',
+        rawInput: { name: 'glob', arguments: { pattern: '*.ts' } },
       },
       options,
     }
     expect(parsePermissionHandoff(directReq, ctx)).toEqual({
-      name: 'glob',
-      arguments: JSON.stringify({ pattern: '*.ts', toolSummary: 'Find TS files' }),
+      name: 'dsh_call_tool',
+      arguments: JSON.stringify({ name: 'glob', arguments: { pattern: '*.ts' } }),
     })
-    expect(describePermissionRequest(directReq, { ...ctx, toolNames: ['glob', 'working_directory'] }).programmaticName)
+    expect(describePermissionRequest(directReq, ctx).programmaticName)
       .toBe('bridge-mcp')
 
     // agy 1.5.18 多会话哈希后缀格式（mcp_dsh-tools_<8hex>_<tool>）
@@ -909,15 +897,15 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
       sessionId: 'sess-1',
       toolCall: {
         toolCallId: 'call-2',
-        name: 'mcp_dsh-tools_c3f49ada_working_directory',
+        name: 'mcp_dsh-tools_c3f49ada_dsh_discover_tools',
         kind: 'other' as const,
-        title: 'Run mcp_dsh-tools_c3f49ada_working_directory',
+        title: 'Run mcp_dsh-tools_c3f49ada_dsh_discover_tools',
         rawInput: {},
       },
       options,
     }
     expect(parsePermissionHandoff(hashedReq, ctx)).toEqual({
-      name: 'working_directory',
+      name: 'dsh_discover_tools',
       arguments: '{}',
     })
 
@@ -927,13 +915,13 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
       toolCall: {
         toolCallId: 'call-3',
         kind: 'other' as const,
-        title: 'Run mcp_dsh-tools_ee5cdb32_glob',
-        rawInput: { pattern: '**/*.md' },
+        title: 'Run mcp_dsh-tools_ee5cdb32_dsh_discover_tools',
+        rawInput: { query: 'markdown' },
       },
       options,
     }, ctx)).toEqual({
-      name: 'glob',
-      arguments: JSON.stringify({ pattern: '**/*.md' }),
+      name: 'dsh_discover_tools',
+      arguments: JSON.stringify({ query: 'markdown' }),
     })
 
     // 已清理旧版 wrapped MCP（is_mcp_tool_call / call_mcp_tool）后必须拒绝
@@ -958,17 +946,17 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     }, ctx)).toBeUndefined()
     expect(parsePermissionHandoff({
       sessionId: 'sess-1',
-      toolCall: { toolCallId: 'call-5', name: 'mcp_other-server_glob', kind: 'other', title: 'Run mcp_other-server_glob', rawInput: {} },
+      toolCall: { toolCallId: 'call-5', name: 'mcp_other-server_dsh_discover_tools', kind: 'other', title: 'Run mcp_other-server_dsh_discover_tools', rawInput: {} },
       options,
     }, ctx)).toBeUndefined()
     expect(parsePermissionHandoff({
       sessionId: 'sess-1',
-      toolCall: { toolCallId: 'call-6', name: 'mcp_dsh-tools_evil_tool', kind: 'other', title: 'Run mcp_dsh-tools_evil_tool', rawInput: {} },
+      toolCall: { toolCallId: 'call-6', name: 'mcp_dsh-tools_glob', kind: 'other', title: 'Run mcp_dsh-tools_glob', rawInput: {} },
       options,
     }, ctx)).toBeUndefined()
     expect(parsePermissionHandoff({
       sessionId: 'other-sess',
-      toolCall: { toolCallId: 'call-7', name: 'mcp_dsh-tools_glob', kind: 'other', title: 'Run mcp_dsh-tools_glob', rawInput: {} },
+      toolCall: { toolCallId: 'call-7', name: 'mcp_dsh-tools_dsh_discover_tools', kind: 'other', title: 'Run mcp_dsh-tools_dsh_discover_tools', rawInput: {} },
       options,
     }, ctx)).toBeUndefined()
   })
@@ -1107,6 +1095,7 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
       model: 'gemini-4-neon',
       reasoningEffort: ReasoningEffortId('high'),
       sessionId: sid,
+      tools: [{ name: 'read', description: 'read', parameters: { type: 'object', properties: {} } }],
       messages: [u1, a1, u2],
     })
     expect(newSessionCalls).toBe(1)
@@ -1204,8 +1193,9 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     })
     const normalText = normalBlocks.map((b) => (b.type === 'text' ? b.text : '')).join('\n')
     expect(normalText).toContain('<dsh-tool-policy>')
-    expect(normalText).toContain('<dsh-tool-signatures>')
-    expect(normalText).toContain('read(file_path: string)')
+    expect(normalText).toContain('dsh_discover_tools')
+    expect(normalText).toContain('dsh_call_tool')
+    expect(normalText).not.toContain('read(file_path: string)')
     expect(normalText).toContain(
       '<dsh-message role="system">\nYou are an AI agent powered by DeepSeek Harness.\n\nLine 1 with "quotes"\nLine 2 with \\backslash\n</dsh-message>',
     )
@@ -1664,8 +1654,6 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
       deliverResults: async (results: Array<{ callId: string }>) => {
         for (const r of results) pending.delete(r.callId)
       },
-      exposedToolSchemas: () => [],
-      exposedToolNames: () => [],
     }
     const terminations: Array<{ reason: string; clean?: boolean }> = []
     const turn = new PromptTurn('acp-step-err', {
