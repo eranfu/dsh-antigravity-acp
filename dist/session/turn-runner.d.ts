@@ -77,16 +77,10 @@ export declare class PromptTurn {
 export declare function mayStillBecomeUpstreamErrorNotice(text: string, toolCallSeen: boolean): boolean;
 export declare function isModelNotFoundErrorText(text: string): boolean;
 /**
- * [antigravity-acp team 2026-12-07 -06:00] 判定已被拦截的伪正文上游通告是否属于无副作用的瞬态故障。
- *
- * 现象：上游 daily-cloudcode-pa.googleapis.com 偶发在工具续轮或对话请求时返回瞬态 HTTP 404
- * （`NOT_FOUND (code 404): Requested entity was not found.`）或 5xx/传输超时，agy 将其转为单行
- * `⚠ ...` 正文并结束本轮；同会话下一请求立即命中缓存成功。
- * 证据：acp-server-20261207_213544-63048.log:1582 与 DSH 会话 seq 2567/2575。
- * 选择：仅放行明确可重试的瞬态传输/服务端错误（404 Requested entity was not found、408/409/5xx、
- * 瞬态 executor 传输/超时错误）；账号验证、5 小时限额、429 quota、403 账单/封禁、模型目录缺失均不原地重试，
- * 以便调用方或编排器立即换号或提示用户。
- * 验证：tests/tool-schema-and-refusal.test.ts 与 tests/session-core.test.ts。
+ * [antigravity-acp team 2026-12-08 -06:00] A finished prompt can contain only an
+ * upstream error banner (see docs/claims.md). Match the observed generic 404
+ * and explicit gateway/service failures, not refusal, quota or unknown transport
+ * outcomes. Offline regression exercises eligible and excluded notices.
  */
 export declare function isRetryableUpstreamErrorNotice(text: string): boolean;
 export declare function describeUpstreamErrorNotice(text: string, toolCallSeen: boolean): string | undefined;

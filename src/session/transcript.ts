@@ -371,14 +371,12 @@ export async function buildDeltaPrompt(
 /**
  * [antigravity-acp team 2026-12-07 -06:00] 原会话上游瞬态错误自动重试续发提示。
  *
- * 现象：上游 daily-cloudcode-pa.googleapis.com 偶发返回瞬态 HTTP 404（Requested entity was not found.）
- * 或 5xx/传输中断，agy 在已接收本步用户消息或 MCP 工具回包后以 `⚠ ...` 伪正文和 `end_turn` 结束 prompt。
- * 证据：2026-12-07 21:59:19 acp-server 日志 errorreport.go:282 与 DSH 会话事件 seq 2567/2575 证实，
- * 同一 ACP sessionId 仍存活且保留完整轨迹与 18.15 万提示缓存，下一条 session/prompt 可直接命中缓存继续。
+ * 现象：已接收本步输入的 ACP prompt 有时以 `⚠ ...` 上游通告与 `end_turn` 结束。
+ * 证据：见 docs/claims.md 中的上游错误通告记录。
  * 为什么需要：复用原 ACP sessionId 重试时，本步增量消息或工具回包已写入 agy 轨迹，不能重复发送原消息体，
  * 也不能冷重放丢掉缓存，需要一条最小续发指令驱动模型继续产出本步回复或下一步工具调用。
  * 选择：以 `<dsh-transient-retry>` 显式包裹最小指令，明确禁止提及瞬态错误与重复执行已成功工具。
- * 验证：`tests/session-core.test.ts` 覆盖工具续轮与复用首轮瞬态错误原会话自动重试。
+ * 验证：离线 ACP/MCP 回归验证工具续轮与复用首步在同一会话恢复。
  */
 export function buildTransientRetryPrompt(): ContentBlock[] {
   return [textBlock(`${TRANSIENT_RETRY_OPEN}\n${TRANSIENT_RETRY_NOTICE_TEXT}\n${TRANSIENT_RETRY_CLOSE}`)]

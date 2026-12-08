@@ -103,6 +103,7 @@ export class PromptTurn {
   #bufferingPotentialNotice = true
   #hasEmittedChunks = false
   #retryableUpstreamFailure = false
+  #stepPermissionActivity = false
   #stepToolCallSeen = false
   readonly #stepToolCallIds = new Set<string>()
   readonly #priorStepToolCallIds = new Set<string>()
@@ -158,6 +159,7 @@ export class PromptTurn {
       return { outcome: { outcome: 'cancelled' } }
     }
     this.#promptTimer?.touch()
+    this.#stepPermissionActivity = true
     const rejection = request.options.find((option) => option.kind === 'reject_once')
       ?? request.options.find((option) => option.kind === 'reject_always')
     const handoff = parsePermissionHandoff(request, {
@@ -233,6 +235,7 @@ export class PromptTurn {
     this.#bufferingPotentialNotice = true
     this.#hasEmittedChunks = false
     this.#retryableUpstreamFailure = false
+    this.#stepPermissionActivity = false
     this.#abortCleanup?.()
     this.#abortCleanup = undefined
     if (signal) this.#attachAbort(signal)
@@ -322,6 +325,7 @@ export class PromptTurn {
   }
 
   #recordNativeRefusal(kind: 'permission' | 'request', detail: string): void {
+    this.#stepPermissionActivity = true
     this.#nativeRefusals += 1
     this.#callbacks.onNativeRefusal?.({ kind, detail, count: this.#nativeRefusals })
   }
@@ -406,12 +410,12 @@ export class PromptTurn {
         // [antigravity-acp team 2026-12-07 -06:00] 丢弃已缓冲的伪正文上游错误通告，不再向 DSH 流出 text-delta。
         // 现象：agy 在上游 HTTP 404/5xx 失败时先发 agent_message_chunk("⚠ NOT_FOUND (code 404): ...") 再以 end_turn 结束，
         // 旧逻辑立即流出了 block-start/text-delta/block-end，既污染会话记录又阻断了适配器内透明重试。
-        // 证据：DSH 事件 seq 2567 与 acp-server-20261207_213544-63048.log:1582。
+        // 证据：见 docs/claims.md 中的上游错误通告记录。
         // 选择：仅对可能成为单行上游通告的前缀做短缓冲，命中通告时整段抑制并标记是否可瞬态重试；正常回复首字即直通放行。
-        // 验证：tests/session-core.test.ts 与 tests/tool-schema-and-refusal.test.ts。
+        // 验证：离线模拟切片、工具续轮及权限拒绝。
         this.#pendingNoticeText = []
         this.#bufferingPotentialNotice = false
-        this.#retryableUpstreamFailure = isRetryableUpstreamErrorNotice(stepText)
+        this.#retryableUpstreamFailure = !this.#stepPermissionActivity && isRetryableUpstreamErrorNotice(stepText)
         this.#fail({ code: AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE, message: notice }, true)
         return
       }
@@ -606,7 +610,7 @@ export function mayStillBecomeUpstreamErrorNotice(text: string, toolCallSeen: bo
   if (toolCallSeen) return false
   const trimmedStart = text.replace(/^\s+/, '')
   if (trimmedStart.length === 0) return text.length <= MAX_BUFFERED_NOTICE_CHARS
-  if (trimmedStart.length > MAX_BUFFERED_NOTICE_CHARS) return false
+  if (text.length > MAX_BUFFERED_NOTICE_CHARS) return false
   if (/\r?\n\s*\S/.test(trimmedStart)) return false
   if (trimmedStart.startsWith('⚠')) return true
   const lower = trimmedStart.toLowerCase()
@@ -619,43 +623,25 @@ export function isModelNotFoundErrorText(text: string): boolean {
 }
 
 /**
- * [antigravity-acp team 2026-12-07 -06:00] 判定已被拦截的伪正文上游通告是否属于无副作用的瞬态故障。
- *
- * 现象：上游 daily-cloudcode-pa.googleapis.com 偶发在工具续轮或对话请求时返回瞬态 HTTP 404
- * （`NOT_FOUND (code 404): Requested entity was not found.`）或 5xx/传输超时，agy 将其转为单行
- * `⚠ ...` 正文并结束本轮；同会话下一请求立即命中缓存成功。
- * 证据：acp-server-20261207_213544-63048.log:1582 与 DSH 会话 seq 2567/2575。
- * 选择：仅放行明确可重试的瞬态传输/服务端错误（404 Requested entity was not found、408/409/5xx、
- * 瞬态 executor 传输/超时错误）；账号验证、5 小时限额、429 quota、403 账单/封禁、模型目录缺失均不原地重试，
- * 以便调用方或编排器立即换号或提示用户。
- * 验证：tests/tool-schema-and-refusal.test.ts 与 tests/session-core.test.ts。
+ * [antigravity-acp team 2026-12-08 -06:00] A finished prompt can contain only an
+ * upstream error banner (see docs/claims.md). Match the observed generic 404
+ * and explicit gateway/service failures, not refusal, quota or unknown transport
+ * outcomes. Offline regression exercises eligible and excluded notices.
  */
 export function isRetryableUpstreamErrorNotice(text: string): boolean {
-  if (/^\s*⚠\s*Verification Required\s*$/i.test(text)) return false
-  if (/^\s*⚠\s*5-hour usage limit reached\b[^\n]*$/i.test(text)) return false
-  if (/^\s*⚠?\s*The requested model was not found,\s*or your project does not have access to it\.?\s*$/i.test(text)) return false
-  if (/^\s*⚠\s+([^\n]*(?:account\s+(?:has been\s+)?(?:suspended|disabled)|billing|terms of service|appeal)[^\n]*)$/im.test(text)) return false
-
-  const executorMatch = /^\s*⚠\s+agent executor error\s*:\s*([^\n]+?)\s*$/i.exec(text)
-  if (executorMatch !== null) {
-    const detail = executorMatch[1] ?? ''
-    if (isModelNotFoundErrorText(detail)) return false
-    if (/Requested entity was not found/i.test(detail)) return true
-    if (/\b(?:HTTP\s+5\d\d|code\s+5\d\d|500|502|503|504|408|409)\b/i.test(detail)) return true
-    if (/(?:context deadline exceeded|DEADLINE_EXCEEDED|UNAVAILABLE|INTERNAL|BAD_GATEWAY|connection reset|ECONNRESET|ETIMEDOUT|unexpected EOF|\bEOF\b|stream error)/i.test(detail)) return true
-    if (/transport error/i.test(detail) && !/\b(?:400|401|403|INVALID_ARGUMENT|UNAUTHENTICATED|PERMISSION_DENIED)\b/i.test(detail)) {
-      return true
-    }
-    return false
-  }
-
-  const match = /^\s*⚠\s+([A-Z][A-Z0-9_]*)\s+\(code\s+(\d{3})\)\s*:\s*([^\n]*?)\s*$/.exec(text)
-  if (match === null) return false
-  const status = match[1] ?? ''
-  const code = Number(match[2] ?? '0')
-  const detail = match[3] ?? ''
-  if (code === 404 && status === 'NOT_FOUND' && /Requested entity was not found/i.test(detail)) return true
-  if (code === 408 || code === 409 || (code >= 500 && code <= 599)) return true
+  const notice = text.trim()
+  const direct = /^⚠\s+([A-Z][A-Z0-9_]*)\s+\(code\s+(\d{3})\)\s*:\s*([^\r\n]*)$/.exec(notice)
+  const wrapped = /^⚠\s+agent executor error:\s*(?:generating and executing:\s*)?transport error \(([A-Za-z_]+), HTTP (\d{3})\):\s*([^\r\n]*)$/i.exec(notice)
+  const match = direct ?? wrapped
+  if (!match) return false
+  const [, status = '', code, detail = ''] = match
+  if (isModelNotFoundErrorText(detail) || /\b(?:billing|quota|permission denied|verification required|account suspended)\b/i.test(detail)) return false
+  const normalized = status.replace(/_/g, '').toUpperCase()
+  if (code === '404') return normalized === 'NOTFOUND' && /^Requested entity was not found\.?$/i.test(detail.trim())
+  if (code === '500') return normalized === 'INTERNAL'
+  if (code === '502') return normalized === 'BADGATEWAY'
+  if (code === '503') return normalized === 'UNAVAILABLE' || normalized === 'SERVICEUNAVAILABLE'
+  if (code === '504') return normalized === 'DEADLINEEXCEEDED' || normalized === 'GATEWAYTIMEOUT'
   return false
 }
 

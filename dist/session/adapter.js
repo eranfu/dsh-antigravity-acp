@@ -528,7 +528,6 @@ export class AntigravityAcpAdapter extends LlmAdapter {
             });
             const { turn, continuation } = active;
             let retryWithFreshSession = false;
-            let retryFailureMessage = '';
             let deferredFinish;
             try {
                 if (currentLive)
@@ -569,7 +568,6 @@ export class AntigravityAcpAdapter extends LlmAdapter {
                         if (canRetry && !reused && freshAttempt < retryDelays.length) {
                             // 全新会话（含 one-shot）：尚无缓存，直接关闭未生效会话并重建干净 session/new 重发原始 prompt。
                             retryWithFreshSession = true;
-                            retryFailureMessage = chunk.reason.kind === 'error' ? chunk.reason.failure.message : '';
                             deferredFinish = chunk;
                             break;
                         }
@@ -600,7 +598,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
             if (!retryWithFreshSession)
                 return;
             const delayMs = retryDelays[freshAttempt] ?? 0;
-            this.#options.log?.warn(`antigravity-acp: 检测到上游瞬态错误（${retryFailureMessage}），将在 ${delayMs}ms 后重建 ACP 会话自动重试`
+            this.#options.log?.warn(`antigravity-acp: 收到可重试的上游错误通告，将在 ${delayMs}ms 后重建 ACP 会话自动重试`
                 + `（第 ${freshAttempt + 1}/${retryDelays.length} 次） oldSession=${currentSessionId}`);
             try {
                 await sleepWithAbort(delayMs, options.signal);
@@ -778,11 +776,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
      * [antigravity-acp team 2026-12-07 -06:00] 在原 ACP 会话上原地自动重试上游瞬态错误。
      *
      * 现象：复用会话的首步增量或工具续轮步遭遇 daily-cloudcode-pa.googleapis.com 瞬态 HTTP 404 / 5xx 时，
-     * agy 已经把本步输入/工具结果写入轨迹并以 end_turn 结束 prompt，原会话与提示缓存依然完整可用。
-     * 证据：2026-12-07 21:59:19 acp-server 日志与 DSH 会话 seq 2567/2575（同 session 下一步命中 18.15 万缓存）。
+     * agy 可以在收到输入后以 end_turn 结束 prompt 并保留会话。观察与验证边界见 docs/claims.md。
      * 选择：仅在尚未向 DSH 产出任何可见块（!turn.hasEmittedChunks）且错误属于瞬态白名单时，按有限退避在原
      * sessionId 发起新 PromptTurn 并发送 buildTransientRetryPrompt()；若重试产出工具调用则自然停泊等待后续续轮。
-     * 验证：tests/session-core.test.ts 覆盖工具续轮/复用首轮瞬态重试成功、耗尽回退与中途取消。
+     * 验证：离线 ACP/MCP 回归覆盖工具续轮、复用首步与重试耗尽；未强制触发线上 404。
      */
     async *#runTransientRetryOnSession(input) {
         const delays = this.#transientRetryDelays();
@@ -792,8 +789,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
             if (this.#disposed || input.link.closed)
                 break;
             const delayMs = delays[attempt] ?? 0;
-            const failureMessage = lastFinishChunk.reason.kind === 'error' ? lastFinishChunk.reason.failure.message : '';
-            this.#options.log?.warn(`antigravity-acp: ${input.failureLabel}检测到上游瞬态错误（${failureMessage}），将在 ${delayMs}ms 后在原 ACP 会话自动重试`
+            this.#options.log?.warn(`antigravity-acp: ${input.failureLabel}收到可重试的上游错误通告，将在 ${delayMs}ms 后在原 ACP 会话自动重试`
                 + `（第 ${attempt + 1}/${delays.length} 次） session=${input.sessionId}`);
             try {
                 await sleepWithAbort(delayMs, input.options.signal);
