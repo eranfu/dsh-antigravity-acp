@@ -41,6 +41,9 @@ import {
   incrementalMessages,
   isUserTaskInput,
   messageSourceKind,
+  outputHash,
+  prefixMatches,
+  resolveDeveloperRetirementOffset,
   reusableSessionKey,
   rotateContinuation,
   routeBaseFingerprint,
@@ -524,26 +527,23 @@ export class AntigravityAcpAdapter extends LlmAdapter {
 
   /**
    * [dsh-bundle-antigravity-acp 2026-12-08 -06:00] 退休实例在热更新排空期间遇到合法输入偏离时，
-   * 安全取消并排空旧挂起回合，再移交新实例按正常 `#runNewRound` 接管。
+   * 安全取消并排空旧挂起回合，再移交新实例按正常 `#runNewRound` 接管；所有缺待结算工具结果或夹带非法
+   * 工具结果的异常请求严格保持 fail-closed，绝不误停在途回合或重放结果未知的副作用调用。
    *
-   * 现象与证据：在线热更新进入 `reload.retired` 排空期后，两次真机长对话在步骤间触发
-   * `无法验证热更新前挂起回合的账号或工具结果。`（`AGY_SESSION_UNRECOVERABLE`）直接中断整轮：
-   * (1) 编排器同账号半路从执行模型升级切到规划模型（`routeFingerprint` 变化致 `continuation.accepts()` 为假）；
-   * (2) 宿主触发 `compaction/prune` 裁剪早期工具结果导致前缀哈希变化（同路由仍致 `accepts()` 为假）。
-   * 原因：旧 `continueParked` 把所有不匹配一刀切硬抛 `SESSION_UNRECOVERABLE`，既未区分合法偏离
-   * （切模型/档位、上下文压缩/裁剪、步间新任务/转向输入、切账号/重登录）与非法请求，也缺少跨代等待
-   * 旧 `session/cancel` 收敛并关闭旧进程会话句柄的机制。
-   * 选择：新增异步 `handoffParked`（保留 `continueParked` 兼容旧代退休实例）：精确匹配仍原地续轮；
-   * 不匹配时先复用 `evaluateRecordContinuity({ ...live, cancelled: true })` 与身份/任务输入校验做
-   * 无副作用预判——非法请求（伪造 toolCallId、同 revision 异常 dir、陈旧重复前缀、
-   * 仅含被动宿主上下文而无工具结果或任务输入）仍直接 fail-closed 且不破坏原挂起回合；合法偏离
-   * （含切模型/档位、系统提示变化且携带合法工具结果或任务输入、上下文压缩/裁剪、切账号/重登录）则先
-   * `abort` 旧回合、等待 `pendingCancel` 收敛（使 `onPromptSettled` 落盘 `cancelled: true`）并
-   * 关闭旧链路上的 ACP 会话，再交还新实例走 `session/resume` + `session/set_config_option` 或
-   * `reset-fresh` 接管，同时对前一次取消未决的 `pendingCancel` 串行等待，避免新旧进程并发写同一会话。
-   * 验证：临时回归覆盖 15 项场景（切模型/档位、compaction/prune、步间转向、切账号/重登录、
-   * 各类非法不匹配 fail-closed、等待取消期间 abort、取消超时、双会话并发排空、旧代兼容与 `finishConversation` 竞态）
-   * 及仓库 `typecheck` / `build` / 单元测试；真实在线多代热更新仍需实机观测。
+   * 现象与证据：在线热更新进入 `reload.retired` 排空期后，工具执行等待窗口内若同时发生：
+   * (1) 编排器或宿主动态刷新 `options.system` / 切换模型与思考档位，并在 `tool/result` 后附带 `time-context` 与 `developer` 上下文；
+   * (2) 宿主触发 `compaction/prune` 裁剪早期工具结果导致前缀哈希变化；
+   * 旧实现曾因 `system` 指纹变化硬抛 `无法验证热更新前挂起回合的账号或工具结果。`（`AGY_SESSION_UNRECOVERABLE`），
+   * 而后续放宽 `reset-fresh` 时在「账号/登录态变化、前缀裁剪（`deltaStartIndex === undefined`）、并行挂起工具仅部分返回、
+   * 转向输入夹带伪造 `toolCallId`」四条分支跳过了挂起工具结算完备性校验，而新实例收到 `resetFresh: true` 后会通过
+   * `allowFreshRetry` 直接重开会话冷重放，存在中断在途回合并重放未结算工具调用的风险。
+   * 选择：在 `#planRetiredHandoff` 统一前置 `verifyParkedTurnHandoff`，先锚定挂起步骤的 `outputHash`（覆盖原前缀、
+   * 历史 `developer` 退休、`compaction/prune` 前缀改写与 `compact-checkpoint`），再逐条校验范围内容零伪造/零重复
+   * `toolCallId`，且必须满足「全部挂起工具调用均已结算」或「最后一段助手输出后包含真实任务输入」二者之一，随后再结合账号身份与
+   * `evaluateRecordContinuity` 决定 `session/resume` 原位切配置或 `reset-fresh` 重建。
+   * 验证：临时回归覆盖同模型热更续轮、中途 `system` 变化、切模型/档位、`compaction/prune`、跨服务方中间步骤、
+   * `/compact` 压缩及上述全部非法账号/缺失或部分工具结果/伪造 `toolCallId` 反例与恢复续航，连同 `typecheck` / `build` / 既有测试通过；
+   * 当前在 Windows 实机验证，macOS 在线多代热更新待对应环境实机观测。
    */
   async handoffParked(
     key: string,
@@ -609,6 +609,11 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     const live = this.#coordinator.getLive(key)
     if (!live) return { allow: false }
 
+    const verified = verifyParkedTurnHandoff(options.messages, live, active, this.#bridge)
+    if (!verified.ok) {
+      return { allow: false }
+    }
+
     if (!sameAccountId) {
       return { allow: true, resetFresh: true, reason: '账号已切换' }
     }
@@ -624,33 +629,15 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     )
     if (!check.ok) {
       if (check.kind === 'reset-fresh') {
-        if (check.deltaStartIndex !== undefined) {
-          const skipTools = shouldSkipToolResultsForRecord(options.messages, check.deltaStartIndex, true)
-          const deltaItems = incrementalMessages(options.messages, check.deltaStartIndex, { skipToolResults: skipTools })
-          const verifiedTool = !skipTools && deltaItems.some((message) => message.role === 'tool')
-          const taskInput = deltaItems.some((message) => isUserTaskInput(message))
-          if (!verifiedTool && !taskInput) {
-            return { allow: false }
-          }
-        }
         return { allow: true, resetFresh: true, reason: check.reason }
       }
-      return { allow: false }
-    }
-
-    const startIndex = check.deltaStartIndex ?? live.sentCount
-    const skipToolResults = shouldSkipToolResultsForRecord(options.messages, startIndex, true)
-    const delta = incrementalMessages(options.messages, startIndex, { skipToolResults })
-    const hasVerifiedToolResult = !skipToolResults && delta.some((message) => message.role === 'tool')
-    const hasTaskInput = delta.some((message) => isUserTaskInput(message))
-    if (!hasVerifiedToolResult && !hasTaskInput) {
       return { allow: false }
     }
 
     const resumeEnabled = this.#options.readSettings().resumeSessions !== false
     const reason = check.needsConfigUpdate
       ? '同账号模型或思考档位已切换'
-      : (hasTaskInput ? '收到步间新任务/转向输入' : '工具续轮状态已偏离')
+      : (verified.hasTaskInput ? '收到步间新任务/转向输入' : '工具续轮状态已偏离')
     return { allow: true, resetFresh: !resumeEnabled, reason }
   }
 
@@ -807,6 +794,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     if (existing && !existing.turn.terminated && !existing.turn.promptSettled) {
       const tail = trailingToolResults(options.messages, existing.continuation)
       const sameAccount = existing.account.id === round.account.id
+        && existing.account.dir === round.account.dir
+        && existing.account.revision === round.account.revision
       if (sameAccount && matchesParkedCalls(existing.turn, tail, this.#bridge) && existing.continuation.accepts(options, tail.length)) {
         // 必须在 rotateContinuation 刷新 #knownIds 前提取步间新增的宿主消息，避免被静默吞掉（Issue #10）。
         const midTurnHostMessages = existing.continuation.collectMidTurnHostMessages(options, tail.length)
@@ -2437,4 +2426,153 @@ function matchesParkedCalls(turn: PromptTurn, tail: readonly RequestMessage[], b
   if (parked.length !== tail.length) return false
   const remaining = new Set(parked.map((call) => call.callId))
   return tail.every((message) => message.role === 'tool' && remaining.delete(message.toolCallId))
+}
+
+function leadingAssistantOutputMatches(
+  messages: readonly RequestMessage[],
+  startIndex: number,
+  continuation: ContinuationState,
+  expectedOutputHash: string | undefined,
+): { readonly matched: true; readonly assistantStart: number } | { readonly matched: false } {
+  if (expectedOutputHash === undefined) return { matched: false }
+  let cursor = startIndex
+  while (cursor < messages.length && continuation.isHostContext(messages[cursor]!)) {
+    cursor += 1
+  }
+  if (cursor >= messages.length || messages[cursor]!.role !== 'assistant') {
+    return { matched: false }
+  }
+  const blocks: ContentBlock[] = []
+  let end = cursor
+  while (end < messages.length && messages[end]!.role === 'assistant') {
+    blocks.push(...messages[end]!.content)
+    end += 1
+  }
+  return outputHash(blocks) === expectedOutputHash
+    ? { matched: true, assistantStart: cursor }
+    : { matched: false }
+}
+
+function findMatchingAssistantSegmentFromEnd(
+  messages: readonly RequestMessage[],
+  expectedOutputHash: string | undefined,
+): number | undefined {
+  if (expectedOutputHash === undefined) return undefined
+  let cursor = messages.length - 1
+  while (cursor >= 0) {
+    if (messages[cursor]!.role !== 'assistant') {
+      cursor -= 1
+      continue
+    }
+    const segEnd = cursor + 1
+    let segStart = cursor
+    while (segStart > 0 && messages[segStart - 1]!.role === 'assistant') {
+      segStart -= 1
+    }
+    const blocks: ContentBlock[] = []
+    for (let i = segStart; i < segEnd; i += 1) {
+      blocks.push(...messages[i]!.content)
+    }
+    if (outputHash(blocks) === expectedOutputHash) {
+      return segStart
+    }
+    cursor = segStart - 1
+  }
+  return undefined
+}
+
+function resolveParkedHandoffScope(
+  messages: readonly RequestMessage[],
+  live: LiveSession,
+  continuation: ContinuationState,
+): { readonly scopeStart: number; readonly fromCompactionCheckpoint: boolean } | undefined {
+  if (messages.length > live.sentCount && prefixMatches(messages, live.sentCount, live.sentHash)) {
+    const lead = leadingAssistantOutputMatches(messages, live.sentCount, continuation, live.outputHash)
+    return lead.matched ? { scopeStart: lead.assistantStart, fromCompactionCheckpoint: false } : undefined
+  }
+
+  const retiredOffset = resolveDeveloperRetirementOffset(messages, live)
+  if (retiredOffset !== undefined && retiredOffset < messages.length) {
+    const lead = leadingAssistantOutputMatches(messages, retiredOffset, continuation, live.outputHash)
+    return lead.matched ? { scopeStart: lead.assistantStart, fromCompactionCheckpoint: false } : undefined
+  }
+
+  const matchedSeg = findMatchingAssistantSegmentFromEnd(messages, live.outputHash)
+  if (matchedSeg !== undefined) {
+    return { scopeStart: matchedSeg, fromCompactionCheckpoint: false }
+  }
+
+  let lastCheckpoint = -1
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messageSourceKind(messages[i]!) === 'compact-checkpoint') {
+      lastCheckpoint = i
+      break
+    }
+  }
+  if (lastCheckpoint >= 0 && lastCheckpoint + 1 < messages.length) {
+    return { scopeStart: lastCheckpoint + 1, fromCompactionCheckpoint: true }
+  }
+
+  return undefined
+}
+
+function verifyParkedTurnHandoff(
+  messages: readonly RequestMessage[],
+  live: LiveSession,
+  active: ActiveConversation,
+  bridge: McpToolBridge,
+): { readonly ok: true; readonly allParkedSettled: boolean; readonly hasTaskInput: boolean } | { readonly ok: false } {
+  const resolved = resolveParkedHandoffScope(messages, live, active.continuation)
+  if (!resolved) return { ok: false }
+
+  const rawParked = active.turn.parkedCalls
+  const pendingParked = rawParked.filter((call) => bridge.hasPending(call.callId))
+  const requiredParkedIds = new Set(
+    (pendingParked.length > 0 ? pendingParked : rawParked).map((call) => String(call.callId)),
+  )
+
+  const scope = messages.slice(resolved.scopeStart)
+  const pendingInScope = new Set<string>()
+  const consumedCallIds = new Set<string>()
+  const settledParkedIds = new Set<string>()
+  let lastAssistantIndex = -1
+
+  for (let i = 0; i < scope.length; i += 1) {
+    const message = scope[i]!
+    if (message.role === 'assistant') {
+      if (i > 0 && scope[i - 1]!.role !== 'assistant' && pendingInScope.size > 0) {
+        return { ok: false }
+      }
+      lastAssistantIndex = i
+      for (const block of message.content) {
+        if (block.type === 'tool-call') {
+          pendingInScope.add(String(block.id))
+        }
+      }
+      continue
+    }
+    if (message.role === 'tool') {
+      const callId = String(message.toolCallId ?? '')
+      if (callId === '' || consumedCallIds.has(callId) || !pendingInScope.has(callId)) {
+        return { ok: false }
+      }
+      pendingInScope.delete(callId)
+      consumedCallIds.add(callId)
+      if (requiredParkedIds.has(callId)) {
+        settledParkedIds.add(callId)
+      }
+    }
+  }
+
+  const afterLastAssistant = scope.slice(lastAssistantIndex + 1)
+  const hasTaskInput = afterLastAssistant.some((message) => isUserTaskInput(message))
+  const allParkedSettled = !resolved.fromCompactionCheckpoint
+    && requiredParkedIds.size > 0
+    && settledParkedIds.size === requiredParkedIds.size
+    && pendingInScope.size === 0
+
+  if (!allParkedSettled && !hasTaskInput) {
+    return { ok: false }
+  }
+  return { ok: true, allParkedSettled, hasTaskInput }
 }
