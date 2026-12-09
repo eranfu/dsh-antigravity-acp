@@ -8,7 +8,7 @@ import type { ImageAttachmentRef, StoredImageAttachment } from '@deepseek-ai/dsh
 import type { ContentBlock } from '@agentclientprotocol/sdk'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { withAbort } from '../runtime/abort.js'
-import { isUserTaskInput } from './session-reuse.js'
+import { isUserTaskInput, messageSourceKind } from './session-reuse.js'
 import { BRIDGE_CALL_TOOL_NAME, BRIDGE_DISCOVER_TOOL_NAME } from './tool-args.js'
 
 const MESSAGE_OPEN_PREFIX = '<dsh-message role="'
@@ -278,12 +278,27 @@ function isRuntimeSnapshot(message: RequestMessage): boolean {
   return message.role === 'user' && source?.kind === 'runtime-context' && source.form === 'snapshot'
 }
 
+// [dsh-bundle-antigravity-acp 2026-12-08 -06:00] 现象：宿主维护重启投递 `maintenance` 续办消息后触发
+// 150KB 冷重放裁剪，`fitMessagesToBudget` 在缩减本轮旧工具结果之前就从 index=0 整条丢弃全部更早消息，
+// 把原始任务需求（`agent-message`/`user`）与各轮用户反馈一并裁掉，导致连续多次重启后每次都失去任务范围并
+// 反复翻查历史事件日志。选择：先缩减当前请求前后的非末条工具结果，再优先丢弃中间工具/助手/宿主上下文及旧
+// 续办提示，保留实质任务与反馈消息；仅当实质消息本身仍超预算时才从最旧回退裁剪以守住 150KB 硬上限。
+// 验证：临时回归用例覆盖 150KB 重启冷重放（原始转交需求 + 用户反馈 + 80 条中间步骤 + 30 条本轮工具结果）
+// 及超大用户粘贴硬上限边界，外加仓库 `typecheck`、`build` 与 `session-core.test.ts`。
+const CONTINUATION_TASK_KINDS = new Set(['maintenance', 'goal', 'retry'])
+
+function isSubstantiveTaskInput(message: RequestMessage): boolean {
+  if (!isUserTaskInput(message)) return false
+  const kind = messageSourceKind(message)
+  return kind === undefined || !CONTINUATION_TASK_KINDS.has(kind)
+}
+
 /**
  * 在字节预算内挑选要重放的消息：
- * 1. 优先省略已被后续完整快照替换的运行环境，再按需缩短「当前请求之前」的工具结果；
- * 2. 仍超出则从最旧开始整条省略当前请求之前的非 system 消息，并插入一条省略说明；
- * 3. 仍超出再省略当前请求之后（本轮）较早的工具结果，最后一条工具结果保留。
- * 系统消息、最新用户请求及其后的 assistant 消息永不丢弃；短对话原样返回。
+ * 1. 优先省略已被后续完整快照替换的运行环境，再按需缩短「当前请求之前」及「本轮较早（非末条）」的工具结果；
+ * 2. 仍超出则从最旧开始优先省略当前请求之前的中间步骤（助手、工具、宿主上下文、旧续办提示），保留实质任务与反馈输入；
+ * 3. 仍超出再按硬预算从最旧回退省略剩余非 system 消息，并插入一条省略说明。
+ * 系统消息、最新用户请求及其后的 assistant 消息与末条工具结果永不丢弃；短对话原样返回。
  */
 export function fitMessagesToBudget(
   messages: readonly RequestMessage[],
@@ -329,18 +344,24 @@ export function fitMessagesToBudget(
 
   for (let index = 0; index < latestIndex && overBudget(); index += 1) elide(index)
 
+  let lastTool = -1
+  for (let index = messages.length - 1; index > latestIndex; index -= 1) {
+    if (messages[index]?.role === 'tool') { lastTool = index; break }
+  }
+  for (let index = latestIndex + 1; index < lastTool && overBudget(); index += 1) elide(index)
+
+  for (let index = 0; index < latestIndex && overBudget(); index += 1) {
+    const message = working[index]
+    if (!message || message.role === 'system' || isSubstantiveTaskInput(message)) continue
+    drop(index)
+  }
+
   for (let index = 0; index < latestIndex && overBudget(); index += 1) {
     const message = working[index]
     if (!message || message.role === 'system') continue
     drop(index)
   }
   total += markerBytes()
-
-  let lastTool = -1
-  for (let index = messages.length - 1; index > latestIndex; index -= 1) {
-    if (messages[index]?.role === 'tool') { lastTool = index; break }
-  }
-  for (let index = latestIndex + 1; index < lastTool && total > budget; index += 1) elide(index)
 
   const result: RequestMessage[] = []
   let markerInserted = false
