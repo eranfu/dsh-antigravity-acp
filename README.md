@@ -28,7 +28,7 @@ dsh plugin --profile <profile> add dsh-bundle-antigravity-acp@rc
 
 > 如需从源码本地安装，先克隆仓库并执行 `npm ci && npm run build`，再以 `dsh plugin --profile <profile> add file:/path/to/dsh-antigravity-acp` 安装（仓库不提交 `dist/`，不支持直接通过 `github:` 安装）。
 
-> **本分支（`1.3.10-team.4`）**：不再注册「设置 → Antigravity ACP」标签页（同时保持宿主自动表单抑制），账号登录、按请求隔离路由与额度由「模型账号」页统一管理；并包含迟到工具结果会话续接、按请求指定隔离账号以及跨适配器重载唯一工具调用 ID 修复。宿主 ACP 桥、`remote.antigravity` 与输入框额度药丸保持可用；该分支仅分发源码；团队安装时，Bootstrap 复用本分支的构建命令生成 `dist/` 并打包。
+> **本分支（`1.3.15-team.1`）**：基于上游 1.3.15 的团队版本。账号登录、按请求隔离路由与额度由「模型账号」页统一管理，账号插件已列出账号时选择器不再重复显示 `Antigravity (ACP)` 分组，也不列 Orchestrator；不注册「设置 → Antigravity ACP」标签页。团队修复的完整清单见 [更新记录](docs/changelog.md)。宿主 ACP 桥、`remote.antigravity` 与输入框额度药丸保持可用；该分支仅分发源码；团队安装时，Bootstrap 复用本分支的构建命令生成 `dist/` 并打包。
 
 安装后重载 DSH 服务，在「设置 → Antigravity ACP」里完成账号登录或使用本机 CLI 登录态即可开始对话。
 

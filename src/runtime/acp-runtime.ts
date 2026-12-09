@@ -62,6 +62,19 @@ export interface AcpRuntimeManagerOptions {
   checkLowIntegrity?: (executable: string) => Promise<boolean>
 }
 
+/**
+ * [antigravity-acp team 2026-12-07 -06:00] `origin` 记录这条链路是为哪一类请求启动的。
+ *
+ * 现象：所有 DSH 会话曾共用一条活动账号链路，`retireIfAccountChanged()` 也只判断「当前那一条」。
+ * 为什么需要：团队账号插件按请求点名 Google 账号，这些账号 id 来自它自己，从不等于本插件
+ * `AccountsManager` 的 id；若仍按「活动账号」回收全部链路，一次登录/切换就会连带杀掉别的账号
+ * 正在跑的对话。选择：账号变更只回收 `default` 链路，显式链路交给空闲回收与卸载闭环。
+ * [antigravity-acp team 2026-12-09 -06:00] 1.3.14-team.1 快照式整合退回单槽 `#current`（第二个账号的请求
+ * 会把第一个账号的进程当成旧账号排空）；1.3.15-team.1 按 80c79f9 恢复，并保留上游 1.3.14 的托管
+ * `dsh-bridge` CustomAgent。临时探针：两个显式账号并存两条链路、同账号共享一条、账号切换只回收默认链路。
+ */
+type LinkOrigin = 'default' | 'explicit'
+
 interface ManagedRuntime {
   readonly link: AgentLink
   readonly handle: SubprocessHandle
@@ -69,19 +82,28 @@ interface ManagedRuntime {
   readonly accountId: string
   readonly accountRevision: number
   readonly proxyKey: string
+  readonly origin: LinkOrigin
+  readonly key: string
 }
 
 interface InflightLaunch {
   readonly accountId: string
   readonly accountRevision: number
   readonly proxyKey: string
+  readonly origin: LinkOrigin
   readonly abort: AbortController
   readonly promise: Promise<ManagedRuntime>
   waiters: number
 }
 
+/** 链路键：同一账号同一次登录状态、同一代理配置才允许共享同一条进程。 */
+function linkKey(accountId: string, accountRevision: number, proxyKey: string): string {
+  return `${accountId}\u0000${accountRevision}\u0000${proxyKey}`
+}
+
 export class AcpRuntimeManager {
-  #current: ManagedRuntime | undefined
+  /** 按 `(accountId, revision, proxyKey)` 索引的常驻链路：不同账号各自一条，同账号共享一条。 */
+  readonly #links = new Map<string, ManagedRuntime>()
   readonly #retired = new Map<AgentLink, ManagedRuntime>()
   readonly #inflights = new Set<InflightLaunch>()
   #disposed = false
@@ -95,25 +117,30 @@ export class AcpRuntimeManager {
     return this.#retired.size
   }
 
-  /** 获取当前账号对应的可用 `AgentLink`（按需冷启动，同账号并发调用汇聚到同一次启动）。 */
+  /** 当前常驻链路数量（诊断使用）。 */
+  get heldCount(): number {
+    return this.#links.size
+  }
+
+  /** 获取指定账号（省略时取当前活动账号）对应的可用 `AgentLink`（同账号并发调用汇聚到同一次启动）。 */
   async getLink(handlers: AgentLinkHandlers, signal?: AbortSignal, explicit?: ResolvedAccount): Promise<AgentLink> {
     if (this.#disposed) throw new LlmError('Antigravity ACP 插件已卸载', AGY_LINK_ERROR.LINK_CLOSED)
     signal?.throwIfAborted()
 
     const account = explicit ?? this.#options.resolveAccount()
-    const origin = explicit ? 'explicit' : 'default'
+    const origin: LinkOrigin = explicit ? 'explicit' : 'default'
     const proxyKey = this.#currentProxyKey()
+    const key = linkKey(account.id, account.revision, proxyKey)
 
-    // 1. 当前链路与账号、代理均一致且存活：直接复用并补齐调用方回调。
-    if (
-      this.#current
-      && !this.#current.link.closed
-      && this.#current.accountId === account.id
-      && this.#current.accountRevision === account.revision
-      && this.#current.proxyKey === proxyKey
-    ) {
-      this.#current.link.setHandlers(handlers)
-      return this.#current.link
+    // 1. 该账号已有存活链路：直接复用并补齐调用方回调。
+    const held = this.#links.get(key)
+    if (held) {
+      if (!held.link.closed) {
+        held.link.setHandlers(handlers)
+        return held.link
+      }
+      this.#links.delete(key)
+      this.#retire(held)
     }
 
     // 2. 已有同一 `(accountId, revision, proxyKey)` 的在途启动：共享等待，单方取消不误伤他人。
@@ -124,34 +151,29 @@ export class AcpRuntimeManager {
       return managed.link
     }
 
-    // 3. 若已有旧链路（已断连、属于旧账号或代理已变更）：先移入 retired（空闲立即回收，在途则等排空）。
-    if (this.#current) {
-      this.#retireCurrent()
-    }
-
-    // 4. 同步登记新的 `#inflights` 条目（在任何 await 之前完成，杜绝并发双 spawn 与切账号脱离管控）。
+    // 3. 同步登记新的 `#inflights` 条目（在任何 await 之前完成，杜绝并发双 spawn）。
     const abort = new AbortController()
     const inflight: InflightLaunch = {
       accountId: account.id,
       accountRevision: account.revision,
       proxyKey,
+      origin,
       abort,
       waiters: 0,
       promise: Promise.resolve(undefined as unknown as ManagedRuntime),
     }
-    const promise = this.#launch(handlers, account, proxyKey, abort.signal).then(
+    const promise = this.#launch(handlers, account, proxyKey, origin, abort.signal).then(
       (managed) => {
         if (this.#disposed) {
           void this.#recycleManaged(managed).catch(() => undefined)
           throw new LlmError('Antigravity ACP 插件已卸载', AGY_LINK_ERROR.LINK_CLOSED)
         }
-        const latest = this.#options.resolveAccount()
-        const latestProxyKey = this.#currentProxyKey()
-        if (origin === 'explicit' || (latest.id === managed.accountId && latest.revision === managed.accountRevision && latestProxyKey === managed.proxyKey)) {
-          if (this.#current && this.#current !== managed) this.#retireCurrent()
-          this.#current = managed
+        if (managed.origin === 'explicit' || this.#isDefaultTargetCurrent(managed)) {
+          const previous = this.#links.get(managed.key)
+          this.#links.set(managed.key, managed)
+          if (previous && previous !== managed) this.#retire(previous)
         } else {
-          // 启动期间账号或代理又切换了：先登记为 retired，让本次调用方用完后自然排空回收。
+          // 启动期间活动账号或代理又切换了：先登记为 retired，让本次调用方用完后自然排空回收。
           this.#retired.set(managed.link, managed)
           if (inflight.waiters === 0) void this.drainRetired()
         }
@@ -169,37 +191,50 @@ export class AcpRuntimeManager {
     return managed.link
   }
 
-  /** 账号变更或重新登录后调用：立即将旧账号链路转入排空队列，空闲即回收。 */
+  /** 账号变更或重新登录后调用：只把按活动账号解析出来的旧链路转入排空队列；每请求显式账号链路不受影响。 */
   async retireIfAccountChanged(): Promise<void> {
-    if (!this.#current) return
     const account = this.#options.resolveAccount()
-    if (this.#current.accountId !== account.id || this.#current.accountRevision !== account.revision) {
-      this.#retireCurrent()
-      await this.drainRetired()
+    const stale: ManagedRuntime[] = []
+    for (const [key, managed] of this.#links) {
+      if (managed.origin !== 'default') continue
+      if (managed.accountId === account.id && managed.accountRevision === account.revision) continue
+      this.#links.delete(key)
+      stale.push(managed)
     }
+    if (stale.length === 0) return
+    for (const managed of stale) this.#retire(managed)
+    await this.drainRetired()
   }
 
-  /** 热修改 `proxyUrl` 后调用：将携带旧代理环境变量的共享进程优雅排空，新回合按新代理冷启动。 */
+  /** 热修改 `proxyUrl` 后调用：把携带旧代理环境变量的全部常驻进程优雅排空，新回合按新代理冷启动。 */
   async retireIfProxyChanged(): Promise<void> {
-    if (!this.#current) return
     const proxyKey = this.#currentProxyKey()
-    if (this.#current.proxyKey !== proxyKey) {
-      this.#retireCurrent()
-      await this.drainRetired()
+    const stale: ManagedRuntime[] = []
+    for (const [key, managed] of this.#links) {
+      if (managed.proxyKey === proxyKey) continue
+      this.#links.delete(key)
+      stale.push(managed)
     }
+    if (stale.length === 0) return
+    for (const managed of stale) this.#retire(managed)
+    await this.drainRetired()
   }
 
   /**
    * 优雅退位指定链路（如检测到常驻 ACP 进程模型目录残缺时）：
-   * - 仅当 `link` 仍是当前活跃链路时将其移入 `#retired`，不中断同一进程上其它在途并发对话；
+   * - 仅当 `link` 仍是活动表或排空队列中的链路时将其转入 `#retired`，不中断其它在途并发对话，也不碰其它账号链路；
    * - 对同一污染链路的并发调用天然幂等，后续 `getLink()` 共享单飞冷启新进程；
    * - 空闲时立即经 `drainRetired()` 回收，繁忙时待其它回合结束由 `onLinkIdle` 回收。
    */
   async retireLink(link: AgentLink): Promise<boolean> {
-    const managed = this.#current?.link === link ? this.#current : this.#retired.get(link)
-    if (!managed) return false
-    if (this.#current?.link === link) this.#current = undefined
-    this.#retired.set(link, managed)
+    for (const [key, held] of this.#links) {
+      if (held.link !== link) continue
+      this.#links.delete(key)
+      this.#retired.set(link, held)
+      await this.drainRetired()
+      return true
+    }
+    if (!this.#retired.has(link)) return false
     await this.drainRetired()
     return true
   }
@@ -220,10 +255,13 @@ export class AcpRuntimeManager {
   /** 回收指定链路及其受管进程；旧链接调用不能误伤后来者。 */
   async recycle(link: AgentLink): Promise<void> {
     let managed: ManagedRuntime | undefined
-    if (this.#current?.link === link) {
-      managed = this.#current
-      this.#current = undefined
-    } else if (this.#retired.has(link)) {
+    for (const [key, held] of this.#links) {
+      if (held.link !== link) continue
+      managed = held
+      this.#links.delete(key)
+      break
+    }
+    if (!managed && this.#retired.has(link)) {
       managed = this.#retired.get(link)
       this.#retired.delete(link)
     }
@@ -243,11 +281,8 @@ export class AcpRuntimeManager {
       inflight.abort.abort(new Error('插件已卸载'))
     }
 
-    const toRecycle: ManagedRuntime[] = []
-    if (this.#current) {
-      toRecycle.push(this.#current)
-      this.#current = undefined
-    }
+    const toRecycle: ManagedRuntime[] = [...this.#links.values()]
+    this.#links.clear()
     for (const managed of this.#retired.values()) toRecycle.push(managed)
     this.#retired.clear()
 
@@ -268,12 +303,18 @@ export class AcpRuntimeManager {
     return undefined
   }
 
-  #retireCurrent(): void {
-    const prev = this.#current
-    if (!prev) return
-    this.#current = undefined
-    this.#retired.set(prev.link, prev)
-    if (prev.link.closed || !this.#options.isLinkBusy?.(prev.link)) {
+  /** 启动结算时判断这条默认链路是否仍对应当前活动账号与代理。 */
+  #isDefaultTargetCurrent(managed: ManagedRuntime): boolean {
+    const latest = this.#options.resolveAccount()
+    return latest.id === managed.accountId
+      && latest.revision === managed.accountRevision
+      && this.#currentProxyKey() === managed.proxyKey
+  }
+
+  /** 把链路转入排空队列：空闲立即回收，在途则等回合结束后由 `drainRetired()` 回收。 */
+  #retire(managed: ManagedRuntime): void {
+    this.#retired.set(managed.link, managed)
+    if (managed.link.closed || !this.#options.isLinkBusy?.(managed.link)) {
       void this.drainRetired()
     }
   }
@@ -306,6 +347,7 @@ export class AcpRuntimeManager {
     handlers: AgentLinkHandlers,
     account: ResolvedAccount,
     proxyKey: string,
+    origin: LinkOrigin,
     launchSignal: AbortSignal,
   ): Promise<ManagedRuntime> {
     const config = this.#options.readConfig()
@@ -367,6 +409,11 @@ export class AcpRuntimeManager {
         requestTimeoutMs: config.requestTimeoutMs ?? 30_000,
         handshakeTimeoutMs: config.handshakeTimeoutMs ?? 120_000,
         handlers,
+        // [antigravity-acp team 2026-12-09 -06:00] 把实际生效的托管 agent 名交给链路，供会话映射记录并在恢复
+        // 升级前的旧默认 agent 会话时改走 `session/fork` 迁移（claims #55：旧会话 `session/resume` 会沿用
+        // 默认 agent，工作区内 `read_file` 免审执行）。上游 1.3.14 改用托管 `dsh-bridge` 后快照式整合漏传了
+        // 这个字段，迁移条件永远不成立；临时探针覆盖旧映射恢复走 fork、新映射走 resume。
+        ...(managedAgent ? { bridgeAgent: managedAgent.agentName } : {}),
       })
       link.start()
 
@@ -374,7 +421,9 @@ export class AcpRuntimeManager {
 
       if (this.#disposed) throw new LlmError('Antigravity ACP 插件已卸载', AGY_LINK_ERROR.LINK_CLOSED)
 
-      this.#options.log?.info(`antigravity-acp: 共享 ACP 进程就绪（账号=${account.id}，来源=${binary.source}）`)
+      this.#options.log?.info(
+        `antigravity-acp: 共享 ACP 进程就绪（账号=${account.id}，来源=${binary.source}，${origin === 'explicit' ? '按请求指定' : '活动账号'}）`,
+      )
       return {
         link,
         handle,
@@ -382,6 +431,8 @@ export class AcpRuntimeManager {
         accountId: account.id,
         accountRevision: account.revision,
         proxyKey,
+        origin,
+        key: linkKey(account.id, account.revision, proxyKey),
       }
     } catch (error) {
       handle?.terminate()

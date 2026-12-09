@@ -49,6 +49,11 @@ const USER_TASK_INPUT_KINDS = new Set<string>([
   'maintenance',
   'retry',
   'user-question-reply',
+  // [antigravity-acp team 2026-12-09 -06:00] 上游 1.3.15 在 `latestUserRequest` 中把 `im` / `webhook`
+  // 纳入直接触发来源（定时/外部触发冷重放时不再把上一轮旧命令塞进 `<dsh-current-request>`）。团队版以本谓词
+  // 统一判定真实任务输入，整合时把这两类并入白名单，保留上游修复；宿主上下文形态仍按 HOST_CONTEXT_FORMS 排除。
+  'im',
+  'webhook',
 ])
 
 const HOST_CONTEXT_FORMS = new Set<string>([

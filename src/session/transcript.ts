@@ -9,7 +9,7 @@ import type { ContentBlock } from '@agentclientprotocol/sdk'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { withAbort } from '../runtime/abort.js'
 import { renderToolSignatures } from './tool-args.js'
-import { isUserTaskInput } from './session-reuse.js'
+import { isUserTaskInput, messageSourceKind } from './session-reuse.js'
 
 const MESSAGE_OPEN_PREFIX = '<dsh-message role="'
 const MESSAGE_OPEN_SUFFIX = '">'
@@ -27,6 +27,8 @@ export const CURRENT_REQUEST_CLOSE = '</dsh-current-request>'
 export const MID_TURN_EVENTS_OPEN = '<dsh-mid-turn-events>'
 export const MID_TURN_EVENTS_CLOSE = '</dsh-mid-turn-events>'
 export const MID_TURN_EVENTS_NOTICE_TEXT = '以下是本步工具执行期间 DSH 投递的宿主事件与上下文通知（例如子智能体完成汇报、后台任务结果、技能内容或环境更新），它们并非上述工具自身的返回内容，请一并阅读并处理：'
+export const COMPACTION_SCOPE_OPEN = '<dsh-compaction-scope>'
+export const COMPACTION_SCOPE_CLOSE = '</dsh-compaction-scope>'
 
 export const OFFLOADED_MEDIA_HINT_TEXT = '[DSH 图像查看提示：仅当你无法直接看到图像像素且结果被 agy 卸载为 `[Resource offloaded to file://.../.system_generated/steps/.../media_*]` 时，才调用原生 `read_file` 只读打开该落盘图片路径查看像素，不要重复调用 DSH `read_image`。]'
 
@@ -47,6 +49,17 @@ export const HISTORY_NOTICE_TEXT = [
 export const CURRENT_REQUEST_NOTICE_TEXT = [
   '当前需要回应的最新用户消息如下（以此为准，优先级高于上面的历史）。',
   '请直接回应它；只有它明确要求继续时，才续做历史里未完成的工作。',
+].join('\n')
+
+// [antigravity-acp team 2026-12-09 -06:00] 现象：冷重放历史里最新用户请求之后已有本轮前序工具调用与结果时，
+// `<dsh-current-request>` 仍用「直接回应、不要续做历史」的通用提示，模型可能重复执行已成功的工具调用。
+// 证据：临时探针 p-continuity「mid-turn current-request notice」在 80c79f9 通过；1.3.14-team.1（fcb2ef9 快照整合）
+// 丢失了 7bfa29a 引入的这段提示与分支，整合候选同样缺失。为什么需要：编排器半路切模型/路由后会冷重放含在途工具步骤的历史。
+// 选择：原样恢复 7bfa29a 的提示文本与 `currentRequestBlock` 分支，只在最新任务输入之后已有 assistant/tool 步骤时切换。
+// 验证：探针在整合候选通过，既有离线套件保持通过。
+export const MID_TURN_CURRENT_REQUEST_NOTICE_TEXT = [
+  '当前需要完成的最新用户请求如下；上文该条用户消息之后已包含本轮前序步骤完成的工具调用与结果。',
+  '请直接基于本轮已有的工具结果继续完成当前请求，不要重复执行已经成功的工具调用。',
 ].join('\n')
 
 export type ImageReader = (ref: ImageAttachmentRef, signal?: AbortSignal) => Promise<StoredImageAttachment>
@@ -154,6 +167,10 @@ export function currentRequestHasToolActivity(messages: readonly RequestMessage[
 export function currentRequestBlock(messages: readonly RequestMessage[]): ContentBlock | undefined {
   const latest = latestUserRequest(messages)
   if (!latest) return undefined
+  // [antigravity-acp team 2026-12-09 -06:00] 见 MID_TURN_CURRENT_REQUEST_NOTICE_TEXT（恢复 7bfa29a）。
+  const latestIdx = messages.lastIndexOf(latest)
+  const hasInProgressSteps = latestIdx >= 0
+    && messages.slice(latestIdx + 1).some((message) => message.role === 'assistant' || message.role === 'tool')
   const parts: string[] = []
   for (const block of latest.content) {
     if (block.type === 'text') parts.push(block.text)
@@ -163,7 +180,7 @@ export function currentRequestBlock(messages: readonly RequestMessage[]): Conten
   const body = parts.join('\n').trim()
   return textBlock([
     CURRENT_REQUEST_OPEN,
-    CURRENT_REQUEST_NOTICE_TEXT,
+    hasInProgressSteps ? MID_TURN_CURRENT_REQUEST_NOTICE_TEXT : CURRENT_REQUEST_NOTICE_TEXT,
     body === '' ? '（本条消息没有文本内容）' : body,
     CURRENT_REQUEST_CLOSE,
   ].join('\n'))
@@ -264,12 +281,42 @@ function droppedMarker(count: number): RequestMessage {
   } as unknown as RequestMessage
 }
 
+// [antigravity-acp 2026-12-08 -06:00] Restart replay with two full runtime snapshots
+// evicted the original request first. Only a later host snapshot supersedes an older
+// one; quoted reminder text, maintenance instructions and deltas are not snapshots.
+// [antigravity-acp team 2026-12-09 -06:00] 恢复：1.3.14-team.1（fcb2ef9 快照整合）丢失了 b1b4e9e 的本函数与
+// 下方 `fitMessagesToBudget` 的快照优先裁剪；临时探针 p-budget「b1b4e9e」在 80c79f9 通过、在 fcb2ef9 与整合候选上
+// 原始请求被整条省略。选择：原样恢复（上游 1.3.15 未提供等价实现）。验证：探针在整合候选通过。
+function isRuntimeSnapshot(message: RequestMessage): boolean {
+  const source = message.source as { kind?: string; form?: string } | undefined
+  return message.role === 'user' && source?.kind === 'runtime-context' && source.form === 'snapshot'
+}
+
+// [dsh-bundle-antigravity-acp 2026-12-08 -06:00] 现象：宿主维护重启投递 `maintenance` 续办消息后触发
+// 150KB 冷重放裁剪，`fitMessagesToBudget` 在缩减本轮旧工具结果之前就从 index=0 整条丢弃全部更早消息，
+// 把原始任务需求（`agent-message`/`user`）与各轮用户反馈一并裁掉，导致连续多次重启后每次都失去任务范围并
+// 反复翻查历史事件日志。选择：先缩减当前请求前后的非末条工具结果，再优先丢弃中间工具/助手/宿主上下文及旧
+// 续办提示，保留实质任务与反馈消息；仅当实质消息本身仍超预算时才从最旧回退裁剪以守住 150KB 硬上限。
+// 验证：临时回归用例覆盖 150KB 重启冷重放（原始转交需求 + 用户反馈 + 80 条中间步骤 + 30 条本轮工具结果）
+// 及超大用户粘贴硬上限边界，外加仓库 `typecheck`、`build` 与 `session-core.test.ts`。
+// [antigravity-acp team 2026-12-09 -06:00] 恢复：1.3.14-team.1（fcb2ef9 快照整合）丢失了 4a240cd 的这套裁剪顺序；
+// 临时探针 p-budget「4a240cd」（维护重启 + 转交任务 + 用户反馈 + 中间步骤 + 本轮工具结果）在 80c79f9 通过、在 fcb2ef9
+// 与整合候选上原始转交任务被整条省略。为什么需要：上游 1.3.15 仍按最旧优先整条丢弃。选择：原样恢复 4a240cd 的谓词与
+// 顺序，复用团队统一的 `isUserTaskInput`（已并入上游 im/webhook）。验证：探针在整合候选通过，既有离线套件保持通过。
+const CONTINUATION_TASK_KINDS = new Set(['maintenance', 'goal', 'retry'])
+
+function isSubstantiveTaskInput(message: RequestMessage): boolean {
+  if (!isUserTaskInput(message)) return false
+  const kind = messageSourceKind(message)
+  return kind === undefined || !CONTINUATION_TASK_KINDS.has(kind)
+}
+
 /**
  * 在字节预算内挑选要重放的消息：
- * 1. 先把「当前请求之前」的工具结果从最旧开始替换为显式省略标记；
- * 2. 仍超出则从最旧开始整条省略当前请求之前的非 system 消息，并插入一条省略说明；
- * 3. 仍超出再省略当前请求之后（本轮）较早的工具结果，最后一条工具结果保留。
- * 系统消息、最新用户请求及其后的 assistant 消息永不丢弃；短对话原样返回。
+ * 1. 优先省略已被后续完整快照替换的运行环境，再按需缩短「当前请求之前」及「本轮较早（非末条）」的工具结果；
+ * 2. 仍超出则从最旧开始优先省略当前请求之前的中间步骤（助手、工具、宿主上下文、旧续办提示），保留实质任务与反馈输入；
+ * 3. 仍超出再按硬预算从最旧回退省略剩余非 system 消息，并插入一条省略说明。
+ * 系统消息、最新用户请求及其后的 assistant 消息与末条工具结果永不丢弃；短对话原样返回。
  */
 export function fitMessagesToBudget(
   messages: readonly RequestMessage[],
@@ -286,7 +333,20 @@ export function fitMessagesToBudget(
   const working: (RequestMessage | undefined)[] = [...messages]
   const workingSizes = [...sizes]
   let total = originalBytes
-  const markerBytes = utf8Bytes(encodeMessage(droppedMarker(9999)))
+  let dropped = 0
+  const drop = (index: number): void => {
+    total -= workingSizes[index] ?? 0
+    working[index] = undefined
+    dropped += 1
+  }
+  const markerBytes = (): number => dropped ? utf8Bytes(encodeMessage(droppedMarker(dropped))) : 0
+  const overBudget = (): boolean => total + markerBytes() > budget
+
+  const newestSnapshot = messages.findLastIndex(isRuntimeSnapshot)
+  for (let i = 0; i < newestSnapshot && overBudget(); i += 1) {
+    const message = messages[i]
+    if (message && isRuntimeSnapshot(message)) drop(i)
+  }
 
   const elide = (index: number): void => {
     const message = working[index]
@@ -300,23 +360,26 @@ export function fitMessagesToBudget(
     report.elidedToolResults += 1
   }
 
-  for (let index = 0; index < latestIndex && total > budget; index += 1) elide(index)
-
-  let dropped = 0
-  for (let index = 0; index < latestIndex && total + (dropped > 0 ? markerBytes : 0) > budget; index += 1) {
-    const message = working[index]
-    if (!message || message.role === 'system') continue
-    total -= workingSizes[index] ?? 0
-    working[index] = undefined
-    dropped += 1
-  }
-  if (dropped > 0) total += markerBytes
+  for (let index = 0; index < latestIndex && overBudget(); index += 1) elide(index)
 
   let lastTool = -1
   for (let index = messages.length - 1; index > latestIndex; index -= 1) {
     if (messages[index]?.role === 'tool') { lastTool = index; break }
   }
-  for (let index = latestIndex + 1; index < lastTool && total > budget; index += 1) elide(index)
+  for (let index = latestIndex + 1; index < lastTool && overBudget(); index += 1) elide(index)
+
+  for (let index = 0; index < latestIndex && overBudget(); index += 1) {
+    const message = working[index]
+    if (!message || message.role === 'system' || isSubstantiveTaskInput(message)) continue
+    drop(index)
+  }
+
+  for (let index = 0; index < latestIndex && overBudget(); index += 1) {
+    const message = working[index]
+    if (!message || message.role === 'system') continue
+    drop(index)
+  }
+  total += markerBytes()
 
   const result: RequestMessage[] = []
   let markerInserted = false
@@ -369,6 +432,59 @@ export function buildTransientRetryPrompt(afterTools = false): ContentBlock[] {
     ? '这是工具回包后的自动续接。只按现有证据继续当前请求，已回填的工具结果不得重复执行；如需新的工具操作，沿用 DSH 原有审批与执行链，不要声称未经回传的操作已经执行。'
     : '上一次上游请求发生了可重试的瞬态错误，未产生有效回复。请仅重试当前请求，不要重复已经执行的工具操作。'
   return [textBlock(`<dsh-transient-retry>\n${notice}\n</dsh-transient-retry>`)]
+}
+
+function compactionAnchorPreview(message: RequestMessage): string {
+  const parts: string[] = []
+  for (const block of message.content) {
+    if (block.type === 'text' && block.text.trim().length > 0) parts.push(block.text.trim())
+    else if (block.type === 'tool-call') parts.push(`[tool-call:${block.name}]`)
+  }
+  const joined = parts.join(' ').replace(/\s+/g, ' ').trim()
+  if (joined.length <= 160) return joined
+  return `${joined.slice(0, 160)}…`
+}
+
+export interface CompactionDeltaOptions extends ImageContentOptions {
+  /** 源 ACP 会话已发送的消息数，用于判断宿主是否排除了近期保留尾巴。 */
+  sourceSentCount?: number
+}
+
+/**
+ * 为走 `session/fork` 免重放路径的 `purpose === 'compaction'` 构造轻量增量 prompt：
+ * - 不重放前面已存在于源 ACP 会话中的 150 KB+ 历史，只发送末尾压缩指令消息；
+ * - 若被压缩区间严格短于源会话已发消息数（宿主在压缩范围之外保留了近期尾巴），附带范围边界锚点提示，
+ *   避免摘要重复概括已被宿主原样保留的尾部对话。
+ */
+export async function buildCompactionDeltaPrompt(
+  messages: readonly RequestMessage[],
+  options: CompactionDeltaOptions,
+): Promise<ContentBlock[]> {
+  const trailing = messages[messages.length - 1]
+  if (!trailing) return []
+  const shadowedPrefix = messages.slice(0, -1)
+  const content: ContentBlock[] = []
+
+  if (options.sourceSentCount !== undefined && shadowedPrefix.length < options.sourceSentCount) {
+    let lastShadowed: RequestMessage | undefined
+    for (let i = shadowedPrefix.length - 1; i >= 0; i -= 1) {
+      const candidate = shadowedPrefix[i]
+      if (candidate && candidate.role !== 'system') {
+        lastShadowed = candidate
+        break
+      }
+    }
+    const anchor = lastShadowed ? compactionAnchorPreview(lastShadowed) : ''
+    const scopeLines = [
+      'This forked session already contains the full conversation history up to the latest turn.',
+      'The host is retaining the most recent tail messages verbatim AFTER the checkpoint, so condense ONLY the earlier span up through the cutoff message below (do not summarize messages after it):',
+      ...(anchor ? [`- Cutoff (${lastShadowed!.role}): ${anchor}`] : []),
+    ]
+    content.push(textBlock(`${COMPACTION_SCOPE_OPEN}\n${scopeLines.join('\n')}\n${COMPACTION_SCOPE_CLOSE}`))
+  }
+
+  await appendMessageContent(content, [trailing], options)
+  return content
 }
 
 export async function buildToolResultContent(

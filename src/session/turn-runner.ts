@@ -38,7 +38,25 @@ export const AGY_TURN_ERROR = {
   NO_PENDING_TOOL_CALL: 'AGY_NO_PENDING_TOOL_CALL',
   EMPTY_RESPONSE: 'AGY_EMPTY_RESPONSE',
   UPSTREAM_ERROR_NOTICE: 'AGY_UPSTREAM_ERROR_NOTICE',
+  RECOVERY_DISPATCH_REFUSED: 'AGY_RECOVERY_DISPATCH_REFUSED',
 } as const
+
+/**
+ * [antigravity-acp team 2026-12-09 -06:00] 工具回包后自动续接被禁止派发宿主工具时的统一失败。
+ *
+ * 现象：上游瞬态错误后适配器会在原 ACP 会话自动续接；若该续接步骤又发起一次宿主工具调用，DSH 会拿到一个新的
+ * MCP callId 并再执行一次副作用，且没有任何业务身份能证明它是「同一个操作」。
+ * 证据：临时探针 `turn-recovery-fence` 在 80c79f9 通过，在 BASE 与 1.3.14-team.1 快照（fcb2ef9）失败——
+ * 续接步骤的工具调用被当成正常 `tool-call` 块交给 DSH。
+ * 为什么需要：宁可让本步明确失败并提示核对先前结果，也不能在不确认业务身份的情况下让宿主再执行一次。
+ * 选择：按 80c79f9 恢复专用错误码与文案（`recoveryDispatchFailure`），与「原生能力被拒」区分开：前者是工具身份
+ * 不可确认，后者是 agent 请求了不该用的原生能力。
+ * 验证：`turn-recovery-fence` 探针在整合候选通过（无 tool-call 块、finish 为 error、agent 的 MCP 请求被结算为错误）。
+ */
+const recoveryDispatchFailure = {
+  code: AGY_TURN_ERROR.RECOVERY_DISPATCH_REFUSED,
+  message: '工具回包后的自动续接无法确认这是新的业务操作，本次调用未派发。请先核对先前结果；若确需新操作，请发起新的明确请求。',
+}
 
 export const AGY_TURN_UNEXPECTED = 'AGY_UNEXPECTED'
 
@@ -110,6 +128,22 @@ export class PromptTurn {
   #retryableUpstreamFailure = false
   #stepHasOutput = false
   #stepTextParts: string[] = []
+  // [antigravity-acp team 2026-12-09 -06:00] 伪正文上游错误通告的短缓冲（见 `#appendText`）。
+  // 现象：agy 在上游 404/5xx 失败时先发多条 `agent_message_chunk`（`⚠ NOT_FOUND (code 404): ...` 常被切成
+  // 两段以上），随后以 `end_turn` 结束 prompt。若第一段就直通流出，既污染会话记录，又因 `hasEmittedChunks`
+  // 为真而阻断适配器内的透明重试。
+  // 证据：临时探针 `turn-transient-retry`（两段 503）与 `turn-executor-trailer`（执行器横幅被切片）在 80c79f9
+  // 通过、在 BASE 与 1.3.14-team.1 快照（fcb2ef9）失败；探针的 guard 用例还证明只缓冲首段的写法会把正常回复的
+  // 首段丢掉（`"The " + "answer is 42."` 只剩 `answer is 42.`）——1.3.14-team.1 快照式整合把多段缓冲换成了
+  // 「仅第一段」判断，且从不回填被扣住的首段。
+  // 为什么需要：通告识别只能看整步文本（`#stepTextParts`），所以必须把可能是通告前缀的文本整段扣住，直到确认
+  // 不是通告立即原样放出；否则要么漏检通告，要么吞掉正文。
+  // 选择：按 80c79f9 恢复整段缓冲（`#pendingNoticeText` + `#bufferingPotentialNotice`），只在 `mayStill...`
+  // 返回假时用 `#flushPendingNoticeText` 立即吐出，且在每一个「起步结束」出口（工具调用块、错误收尾、下一步
+  // `resume()`）都先回填，保证正文不会滞留。
+  // 验证：上述两个探针在整合候选通过（多段通告不流出文本、可瞬态重试，正常回复完整）。
+  #pendingNoticeText: Array<{ messageId: string | undefined; text: string }> = []
+  #bufferingPotentialNotice = true
   #stepRefusals = 0
   #stepRefusedTools = new Set<string>()
   #stepPermissionActivity = false
@@ -191,6 +225,13 @@ export class PromptTurn {
       tools: this.#bridge.exposedToolSchemas(this.bridgeOwner),
     })
     const allowance = request.options.find((option) => option.kind === 'allow_once')
+    // [antigravity-acp team 2026-12-09 -06:00] 恢复步骤的桥权限请求同样不派发（见 `#refuseRecoveryDispatch`）。
+    // REF 原本放行仅本地的 `dsh_discover_tools`；1.3.14 重构后该入口已不存在，`dsh_call_tool` 自身就是宿主派发，
+    // 因此这里一律拒绝，不做名字例外。
+    if (handoff && this.#recoveryReplyOnly) {
+      this.#refuseRecoveryDispatch()
+      return rejection ? { outcome: { outcome: 'selected', optionId: rejection.optionId } } : { outcome: { outcome: 'cancelled' } }
+    }
     if (handoff && allowance) {
       if (this.#permissionIds.has(request.toolCall.toolCallId)) return { outcome: { outcome: 'cancelled' } }
       this.#permissionIds.add(request.toolCall.toolCallId)
@@ -212,7 +253,12 @@ export class PromptTurn {
       return { outcome: { outcome: 'selected', optionId: allowance.optionId } }
     }
     this.#reportPermissionDiagnostic(request)
-    this.#recordNativeRefusal('permission', 'session/request_permission')
+    // [antigravity-acp team 2026-12-09 -06:00] 现象：原生工具被拒后 `AGY_NATIVE_ACTIVITY_REFUSED` 只说「有原生动作被拒」，
+    // 不说是哪个工具，用户和模型都无法判断该改用哪个 DSH 工具。证据：临时探针 refusal-names 在 80c79f9
+    // 通过、在 fcb2ef9 与整合候选失败——1.3.14-team.1 快照式整合保留了名字桶与消息拼接，却丢了 cf93cd4 在
+    // 这里传入的工具名。选择：按 cf93cd4 恢复，只传经 `safeRefusedToolLabel` 清洗的短标识符（含路径、空格
+    // 或超长的名字一律不写入消息）。验证：探针在整合候选通过。
+    this.#recordNativeRefusal('permission', 'session/request_permission', safeRefusedToolLabel(request.toolCall.name))
     return rejection
       ? { outcome: { outcome: 'selected', optionId: rejection.optionId } }
       : { outcome: { outcome: 'cancelled' } }
@@ -225,13 +271,14 @@ export class PromptTurn {
 
   handleParkedCall(call: BridgeParkedCall): void {
     if (this.#terminated || this.#promptSettled) return
-    this.#promptTimer?.touch()
-    if (this.#recoveryReplyOnly && call.name !== 'dsh_call_tool') {
-      this.#recoveryDispatchRefused = true
-      this.#stepPermissionActivity = true
-      void this.#bridge.deliverResults([{ callId: call.callId, text: '恢复步骤只允许直接答复或本地工具发现，不派发宿主工具。', isError: true }]).catch(() => undefined)
+    // [antigravity-acp team 2026-12-09 -06:00] 按 80c79f9 恢复：工具回包后的自动续接一律不派发宿主工具。
+    // 现象/证据/选择见 `#refuseRecoveryDispatch`；探针 `turn-recovery-fence`。注意 1.3.14 上游重构后桥只暴露
+    // 直接工具目录与溢出路由 `dsh_call_tool`，不再有仅本地的发现入口，所以这里没有任何例外可放行。
+    if (this.#recoveryReplyOnly) {
+      this.#refuseRecoveryDispatch()
       return
     }
+    this.#promptTimer?.touch()
     if (this.#oneShot) {
       this.#fail({
         code: AGY_TURN_ERROR.NATIVE_ACTIVITY_REFUSED,
@@ -276,6 +323,9 @@ export class PromptTurn {
     this.#stepHasOutput = false
     this.#hasEmittedChunks = false
     this.#retryableUpstreamFailure = false
+    // [antigravity-acp team 2026-12-09 -06:00] 新的一步从干净的缓冲态开始（同 `#pendingNoticeText` 注释）。
+    this.#pendingNoticeText = []
+    this.#bufferingPotentialNotice = true
     this.#stepRefusals = this.#betweenStepRefusals
     this.#betweenStepRefusals = 0
     this.#stepRefusedTools = this.#betweenStepRefusedTools
@@ -372,13 +422,31 @@ export class PromptTurn {
     }, this.#parkSettleMs)
   }
 
+  /**
+   * [antigravity-acp team 2026-12-09 -06:00] 工具回包后自动续接时的宿主工具派发欄截。
+   *
+   * 现象：恢复步骤发起的 MCP 调用只以一条新的 callId 到达，桥层无法判断它是不是已执行过的同一业务操作。
+   * 证据：探针 `turn-recovery-fence`（fake agent 在续接步骤重发同一工具）在 80c79f9 无 tool-call 块，而在 BASE
+   * 与 1.3.14-team.1 快照（fcb2ef9）上出现新的 `tool-call` 块。
+   * 为什么需要：DSH 会按 callId 审批并执行，新 callId 就等于第二次副作用，不能靠参数猜测是否为重复。
+   * 选择：按 80c79f9 恢复——先结算本 owner 的待回喂 MCP 请求（告诉 agent 未派发），再标记整步已拒并 cancel，
+   * 绝不先发出 DSH tool 块；不在这里推断「重复」或「成功」，也不限制本地工具发现。
+   * 验证：`turn-recovery-fence` 探针在整合候选通过。
+   */
+  #refuseRecoveryDispatch(): void {
+    this.#bridge.resetPending(recoveryDispatchFailure.message, this.bridgeOwner)
+    if (this.#recoveryDispatchRefused) return
+    this.#recoveryDispatchRefused = true
+    void this.#link.cancel(this.sessionId).catch(() => undefined)
+  }
+
   #recordNativeRefusal(kind: 'permission' | 'request', detail: string, toolName?: string): void {
     this.#nativeRefusals += 1
     const count = this.#roundEnded ? ++this.#betweenStepRefusals : ++this.#stepRefusals
     this.#stepPermissionActivity = true
     if (toolName) {
       const bucket = this.#roundEnded ? this.#betweenStepRefusedTools : this.#stepRefusedTools
-      bucket.add(toolName)
+      if (bucket.size < 4) bucket.add(toolName)
     }
     this.#callbacks.onNativeRefusal?.({ kind, detail, count: this.#nativeRefusals })
   }
@@ -415,7 +483,9 @@ export class PromptTurn {
     } catch (error) {
       this.#markPromptSettled()
       const resourceNotFound = isResourceNotFoundError(error)
-      this.#fail({
+      // [antigravity-acp team 2026-12-09 -06:00] 恢复步骤被栏截后，agent 侧的 cancel 常表现为 reject；
+      // 按 80c79f9 恢复：此时必须报 `AGY_RECOVERY_DISPATCH_REFUSED`，而不是把取消当成普通链路错误。
+      this.#fail(this.#recoveryDispatchRefused ? recoveryDispatchFailure : {
         code: readErrorCode(error),
         message: resourceNotFound
           ? '远端 ACP 会话已不存在或被清理（-32002），请重试以新建会话继续'
@@ -436,10 +506,14 @@ export class PromptTurn {
   #finishWith(response: PromptResponse): void {
     const reason = this.#mapStopReason(response.stopReason)
     if (reason) {
+      // [antigravity-acp team 2026-12-09 -06:00] 错误收尾前先回填被扣住的正文（见 `#flushPendingNoticeText`）。
+      this.#flushPendingNoticeText()
       this.#fail(reason, true)
       return
     }
     if (response.stopReason === 'end_turn' && !this.#stepHasOutput) {
+      this.#pendingNoticeText = []
+      this.#bufferingPotentialNotice = false
       if (this.#stepRefusals > 0) {
         const refusedNames = this.#stepRefusedTools.size > 0 ? `（${[...this.#stepRefusedTools].join(', ')}）` : ''
         this.#fail({
@@ -454,23 +528,31 @@ export class PromptTurn {
       }, true)
       return
     }
-    if (this.#recoveryDispatchRefused) {
-      this.#fail({ code: AGY_TURN_ERROR.NATIVE_ACTIVITY_REFUSED, message: '恢复步骤禁止派发宿主工具；请直接答复，或稍后由原会话正常续轮' }, true)
-      return
-    }
     if (response.stopReason === 'end_turn') {
-      const notice = describeUpstreamErrorNotice(this.#stepTextParts.join(''), this.#stepToolCallSeen)
+      const stepText = this.#stepTextParts.join('')
+      const notice = describeUpstreamErrorNotice(stepText, this.#stepToolCallSeen)
       if (notice !== undefined) {
-        this.#retryableUpstreamFailure = !this.#stepPermissionActivity && isRetryableUpstreamErrorNotice(this.#stepTextParts.join(''))
+        // [antigravity-acp team 2026-12-09 -06:00] 丢弃已缓冲的伪正文上游错误通告，不再向 DSH 流出 text-delta。
+        // 现象：agy 在上游 HTTP 404/5xx 失败时先发 agent_message_chunk("⚠ NOT_FOUND (code 404): ...") 再以 end_turn 结束，
+        // 旧逻辑立即流出了 block-start/text-delta/block-end，既污染会话记录又阻断了适配器内透明重试。
+        // 证据：见 docs/claims.md 中的上游错误通告记录；临时探针 `turn-transient-retry` 在 80c79f9 通过、BASE 失败。
+        // 选择：仅对可能成为单行上游通告的前缀做短缓冲，命中通告时整段抑制并标记是否可瞬态重试；正常回复首段立即直通放行。
+        // 验证：离线模拟切片、工具续轮及权限拒绝。
+        this.#pendingNoticeText = []
+        this.#bufferingPotentialNotice = false
+        this.#retryableUpstreamFailure = !this.#stepPermissionActivity && isRetryableUpstreamErrorNotice(stepText)
         this.#fail({ code: AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE, message: notice }, true)
         return
       }
     }
+    this.#flushPendingNoticeText()
     this.finishRound(this.#usage.reconcileFinalStep(response.usage ?? undefined))
   }
 
   #mapStopReason(stopReason: StopReason): LlmFailure | undefined {
     if (this.#failure) return this.#failure
+    // [antigravity-acp team 2026-12-09 -06:00] 恢复步骤被栏截时无论 stopReason 是什么都以专用错误收尾（同 80c79f9）。
+    if (this.#recoveryDispatchRefused) return recoveryDispatchFailure
     switch (stopReason) {
       case 'end_turn':
         return undefined
@@ -568,12 +650,43 @@ export class PromptTurn {
     }
     const text = renderContentText(content)
     if (text === undefined) return
-    if (blockType === 'text') this.#stepTextParts.push(text)
-    if (blockType === 'text' && text.trim().length > 0) {
-      this.#hasOutput = true
-      this.#stepHasOutput = true
-      if (this.#stepTextParts.length === 1 && mayStillBecomeUpstreamErrorNotice(this.#stepTextParts.join(''), this.#stepToolCallSeen)) return
+    if (blockType === 'text') {
+      this.#stepTextParts.push(text)
+      if (text.trim().length > 0) {
+        this.#hasOutput = true
+        this.#stepHasOutput = true
+      }
+      if (this.#bufferingPotentialNotice) {
+        this.#pendingNoticeText.push({ messageId, text })
+        if (mayStillBecomeUpstreamErrorNotice(this.#stepTextParts.join(''), this.#stepToolCallSeen)) return
+        this.#flushPendingNoticeText()
+        return
+      }
+    } else if (this.#pendingNoticeText.length > 0) {
+      this.#flushPendingNoticeText()
     }
+    this.#emitTextChunk(blockType, messageId, text)
+  }
+
+  /**
+   * [antigravity-acp team 2026-12-09 -06:00] 回填被短缓冲扣住的正文、结束缓冲态。
+   *
+   * 现象/证据同 `#pendingNoticeText`：1.3.14-team.1 快照只在首段判断而不回填，导致正常回复首段永远丢掉。
+   * 为什么需要：只要确认当前步不再是「伪正文上游通告」，之前扣住的文本必须按原顺序、原 `messageId` 原样流出。
+   * 选择：用一次性开关 `#bufferingPotentialNotice = false` 锁定本步不再缓冲，后续文本走直通路径。
+   * 验证：`turn-transient-retry` 的 guard 用例在整合候选通过（`"The " + "answer is 42."` 完整）。
+   */
+  #flushPendingNoticeText(): void {
+    this.#bufferingPotentialNotice = false
+    if (this.#pendingNoticeText.length === 0) return
+    const pending = this.#pendingNoticeText
+    this.#pendingNoticeText = []
+    for (const item of pending) {
+      this.#emitTextChunk('text', item.messageId, item.text)
+    }
+  }
+
+  #emitTextChunk(blockType: 'text' | 'reasoning', messageId: string | undefined, text: string): void {
     if (this.#open && (this.#open.blockType !== blockType || this.#open.messageId !== messageId)) {
       this.closeOpenBlock()
     }
@@ -591,6 +704,7 @@ export class PromptTurn {
     this.#hasOutput = true
     this.#stepHasOutput = true
     this.#stepToolCallSeen = true
+    this.#flushPendingNoticeText()
     this.closeOpenBlock()
     const index = this.#nextIndex++
     this.#push({ type: 'block-start', index, blockType: 'tool-call' })
@@ -625,13 +739,27 @@ export class PromptTurn {
   }
 }
 
+const MODEL_NOT_FOUND_BANNER_PREFIX = 'the requested model was not found, or your project does not have access to it.'
+const MAX_BUFFERED_NOTICE_CHARS = 600
+
 export function mayStillBecomeUpstreamErrorNotice(text: string, toolCallSeen: boolean): boolean {
-  if (toolCallSeen || text.length > 4096) return false
-  const trimmed = text.trimStart()
-  if (trimmed === '' || trimmed.startsWith('⚠')) return true
-  const prefix = 'the requested model was not found, or your project does not have access to it.'
-  const lower = trimmed.toLowerCase()
-  return prefix.startsWith(lower) || lower.startsWith(prefix)
+  // [antigravity-acp team 2026-12-09 -06:00] 按 80c79f9 恢复整段缓冲的全部判断条件（见 `#pendingNoticeText`）。
+  // 1.3.14-team.1 快照把这里改成「只看首段」，于是执行器横幅带着 CLI 自己的重试尾行到达时首段就被放行，
+  // 正文污染且失去透明重试；现代码只在 ≤600 字符的单行通告前缀上停住。
+  if (toolCallSeen) return false
+  const trimmedStart = text.replace(/^\s+/, '')
+  if (trimmedStart.length === 0) return text.length <= MAX_BUFFERED_NOTICE_CHARS
+  if (text.length > MAX_BUFFERED_NOTICE_CHARS) return false
+  // An executor banner may carry the CLI's own retry trailer on later lines (see
+  // EXECUTOR_TRAILER); keep holding while every later line is still a prefix of it.
+  if (/^⚠\s+agent executor error\s*:/i.test(trimmedStart)) {
+    return trimmedStart.split(/\r?\n/).slice(1).every((line) => line.trim() === '' || mayStillBeExecutorTrailer(line))
+  }
+  if (/\r?\n\s*\S/.test(trimmedStart)) return false
+  if (trimmedStart.startsWith('⚠')) return true
+  const lower = trimmedStart.toLowerCase()
+  return MODEL_NOT_FOUND_BANNER_PREFIX.startsWith(lower)
+    || lower.startsWith(MODEL_NOT_FOUND_BANNER_PREFIX)
 }
 
 export function isRetryableUpstreamErrorNotice(text: string): boolean {
@@ -652,6 +780,26 @@ export function isRetryableUpstreamErrorNotice(text: string): boolean {
 }
 
 const EXECUTOR_TRAILER = /^Output retries exhausted after \d+ attempts?\.?$/i
+const EXECUTOR_TRAILER_PREFIX = 'output retries exhausted after '
+
+/**
+ * [antigravity-acp team 2026-12-09 -06:00] 只接受 CLI 自己那条精确的重试尾行作为执行器横幅的后续。
+ *
+ * 现象：Carbon 一步以 reasoning + 仅 `⚠ agent executor error: generating and executing: A response attempt
+ * was discarded due to an unspecified provider stop reason` 与第二行 `Output retries exhausted after 4
+ * attempts` 结束，DSH 把该步记成已完成。证据：session sb-580ede98 seq 1628（text 块正是该横幅，finish 为
+ * `stop`，turn/end 为 `completed`）。单行执行器正则拒了尾行，缓冲逻辑于是把整段当正文放行——1.3.14-team.1
+ * 快照整合把这段判断连同缓冲一起丢了。选择：只在这条精确尾行（或它仍是前缀）出现时继续扣住；任何别的第二行
+ * 都还是真实回复。验证：探针 `turn-executor-trailer`（单块与切片两例）在 80c79f9 通过、BASE 与快照失败。
+ * 登记为 claims #50；仅离线回归。
+ */
+function mayStillBeExecutorTrailer(line: string): boolean {
+  const lower = line.trim().toLowerCase()
+  if (EXECUTOR_TRAILER_PREFIX.startsWith(lower)) return true
+  if (!lower.startsWith(EXECUTOR_TRAILER_PREFIX)) return false
+  const rest = /^\d+(.*)$/.exec(lower.slice(EXECUTOR_TRAILER_PREFIX.length))?.[1]
+  return rest !== undefined && (' attempts.'.startsWith(rest) || ' attempt.'.startsWith(rest))
+}
 
 export function isModelNotFoundErrorText(text: string): boolean {
   return /unknown model key\s+\S+\s*:\s*model not found|Unknown model ID\b/i.test(text)
@@ -706,4 +854,12 @@ function renderContentText(content: unknown): string | undefined {
     if (block.type === 'text' && typeof block.text === 'string') return block.text
   }
   return undefined
+}
+
+/** 只放行短的纯标识符工具名进入拒绝提示，路径、空格或超长名字一律丢弃（cf93cd4，2026-12-09 恢复）。 */
+function safeRefusedToolLabel(name: unknown): string | undefined {
+  if (typeof name !== 'string') return undefined
+  const trimmed = name.trim()
+  if (trimmed.length === 0 || trimmed.length > 48) return undefined
+  return /^[A-Za-z0-9_.:-]+$/.test(trimmed) ? trimmed : undefined
 }

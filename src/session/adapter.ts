@@ -32,7 +32,7 @@ import type { CatalogStore } from './catalog-store.js'
 import type { ResolvedAccount } from '../accounts/types.js'
 import { AGY_ROUTING_ERROR, applySessionSelection, selectionNeedsUpdate } from './model-router.js'
 import { assertRequestedAccountReady, readRequestedAccount, readRequestedRoute, resolveRequestedAccount } from './request-account.js'
-import { SessionCoordinator } from './session-coordinator.js'
+import { SessionCoordinator, evaluateRecordContinuity } from './session-coordinator.js'
 import type { LiveSession, TurnDeliveryOutcome } from './session-coordinator.js'
 import {
   AGY_ADAPTER_ERROR,
@@ -46,6 +46,9 @@ import {
   incrementalMessages,
   isUserTaskInput,
   messageSourceKind,
+  outputHash,
+  prefixMatches,
+  resolveDeveloperRetirementOffset,
   shouldSkipToolResultsForRecord,
   reusableSessionKey,
   rotateContinuation,
@@ -53,6 +56,7 @@ import {
 import type { SessionStore } from './session-store.js'
 import type { ReloadState, RetiredHandoffResult } from './reload-handoff.js'
 import {
+  buildCompactionDeltaPrompt,
   buildDeltaPrompt,
   buildFullPrompt,
   buildTransientRetryPrompt,
@@ -102,6 +106,20 @@ export interface AntigravityAdapterOptions {
   onLinkIdle?: (link: AgentLink) => void
   sessionStore?: SessionStore
   reload?: ReloadState
+  /**
+   * [antigravity-acp team 2026-12-07 -06:00] 宿主是否已注册 `agy-*` 账号 provider。
+   *
+   * 现象：团队账号插件为每个 Google 账号注册一个 `agy-<slug>` provider（选择器分组
+   * 「Antigravity · <email>」），而本桥仍以 `antigravity-acp` 列出同一批模型，用户在选择器里
+   * 看到两个重复的 Antigravity 分组。证据：账号插件 `antigravity-adapter.js` 的
+   * `AGY_SUBSCRIPTION_PREFIX = 'agy-'` 与按账号发布的 route。为什么需要：模型只能由真实
+   * 提供者列一次，否则同一个模型有两个入口，选错就会绕过账号调度。选择：宿主真有一项
+   * `agy-*` provider 时本桥的选择器清单返回空，但 `resolveModel`/`prepareCall` 照常工作
+   * （已有会话选择与账号插件的委派都还要能解析）。
+   * [antigravity-acp team 2026-12-09 -06:00] 1.3.14-team.1 的快照式整合丢了这条过滤（成员在选择器
+   * 重新看到 `Antigravity (ACP)` 分组），1.3.15-team.1 的真实合并按 80c79f9 恢复；临时行为探针在
+   * 80c79f9 通过、fcb2ef9 与上游 1.3.15 失败、合并后通过。
+   */
   hasAccountProviders?: () => boolean
   cwd?: string
   readSettings: () => {
@@ -135,7 +153,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   /** 按 ACP sessionId 维护跨 Turn 上下文前缀水位与历史 OTel executionId（防晚到 span 串台）。 */
   readonly #usageMemory = new SessionUsageMemory()
   #discoverInflight: InflightDiscovery | undefined
-  #currentLink: AgentLink | undefined
+  /** 已观测的全部链路（每个账号一条），空闲回收逐条处理。 */
+  readonly #links = new Set<AgentLink>()
   #idleTimer: ReturnType<typeof setTimeout> | undefined
   #activeStreams = 0
   #disposed = false
@@ -205,7 +224,11 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   }
 
   override async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
-    return this.#catalog.listVisibleModels(provider)
+    // 账号插件已把每个 Google 账号作为独立 provider 列出时，本桥不再重复列同一批模型。
+    if (this.#options.hasAccountProviders?.() === true) return []
+    const models = await this.#catalog.listVisibleModels(provider)
+    // agy 内置 Orchestrator 条目只是 CLI 的编排入口，不是可选模型；仍可被 resolveModel 解析。
+    return models.filter((model) => !isOrchestratorModelId(model.id))
   }
 
   override async resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
@@ -285,16 +308,127 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   }
 
   async handoffParked(key: string, options: GenerateOptions, images: ImageContentOptions, accountId: string, accountDir?: string, revision?: number): Promise<RetiredHandoffResult | undefined> {
+    if (options.signal?.aborted) return undefined
     const active = this.#registry.getByKey(key)
-    if (!active || active.turn.terminated || active.turn.promptSettled || !active.turn.awaitingToolResults) return undefined
-    if (active.account?.id !== accountId || active.account?.dir !== accountDir || active.account?.revision !== revision) return undefined
+    if (!active || active.turn.terminated || active.turn.promptSettled || !active.turn.awaitingToolResults) {
+      // [antigravity-acp team 2026-12-09 -06:00] 旧回合已被取消但 agent 尚未确认时，先等待收敛再交还新实例，
+      // 避免新旧进程并发写同一会话（恢复 7e408d5 的 pendingCancel 串行等待；无挂起也无待确认取消时不接管）。
+      const live = this.#coordinator.getLive(key)
+      const pending = live ? this.#registry.getPendingCancel(live.sessionId) : undefined
+      if (!pending) return undefined
+      await this.#awaitRetiredCancelAndRelease(key, live!.link, live!.sessionId, pending.promise, options.signal)
+      return { kind: 'handoff', resetFresh: false }
+    }
     const tail = trailingToolResults(options.messages, active.continuation)
-    if (matchesParkedCalls(active.turn, tail, this.#bridge)) {
+    const sameAccount = active.account?.id === accountId && active.account?.dir === accountDir && active.account?.revision === revision
+    if (sameAccount && matchesParkedCalls(active.turn, tail, this.#bridge) && active.continuation.accepts(options, tail.length)) {
       const stream = this.continueParked(key, options, images, accountId, accountDir, revision)
       return stream ? { kind: 'continue', stream } : undefined
     }
-    if (tail.length === 0) return { kind: 'handoff', resetFresh: false }
-    return { kind: 'handoff', resetFresh: true, reason: '旧实例的工具调用无法匹配当前结果' }
+    // [antigravity-acp team 2026-12-09 -06:00] 现象：热更新排空期间，1.3.14-team.1（fcb2ef9 快照整合）把任何工具结果
+    // 不匹配都当作 `resetFresh: true` 交还，伪造 toolCallId 与「仅宿主上下文、无工具结果也无任务输入」的请求会被新实例
+    // 冷重放进新 ACP 会话（旧回合仍挂起）；而半路切模型/系统提示又因只比对工具结果而继续在旧模型/旧系统提示上续轮。
+    // 证据：临时探针 p-reload（forged / passive / 7e408d5 切模型 / 2bfcef9 切系统提示）在 80c79f9 全部通过，在 fcb2ef9
+    // 与整合候选上失败；上游 1.3.15 没有热更新移交机制。为什么需要：旧回合在输入已可验证地偏离后永远收不到属于
+    // 它的结果，不可验证的输入则绝不能重放未结算的副作用工具调用。选择：按 7e408d5 / 2bfcef9 / 80c79f9 恢复
+    // 「精确匹配原地续轮、合法偏离先取消旧回合再移交、不可验证一律抛 AGY_SESSION_UNRECOVERABLE」；`retire()` 仍保持
+    // fcb2ef9 语义（退休本身不中止挂起工具），只在输入已合法偏离时取消；取消/释放改由 TurnRegistry 与
+    // SessionLifecycleService 承担以适配上游拆分后的结构。验证：p-reload / p-parked-same-adapter 在整合候选通过，
+    // 既有离线套件保持通过；macOS 在线多代热更新未实机观测。
+    const plan = this.#planRetiredHandoff(key, active, options, accountId, accountDir, revision)
+    if (!plan.allow) {
+      throw new LlmError('无法验证热更新前挂起回合的账号或工具结果。', AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
+    }
+    this.#options.log?.info(
+      `antigravity-acp: 热更新排空期间输入已偏离挂起回合（${plan.reason}），安全终止旧回合并移交新实例接管`,
+    )
+    await this.#abortRetiredAndRelease(key, active, plan.resetFresh, options.signal)
+    return { kind: 'handoff', resetFresh: plan.resetFresh, reason: plan.reason }
+  }
+
+  /**
+   * [dsh-bundle-antigravity-acp 2026-12-08 -06:00] 退休实例在热更新排空期间遇到合法输入偏离时，
+   * 安全取消并排空旧挂起回合，再移交新实例按正常 `#runNewRound` 接管；所有缺待结算工具结果或夹带非法
+   * 工具结果的异常请求严格保持 fail-closed，绝不误停在途回合或重放结果未知的副作用调用。
+   * 选择：在 `#planRetiredHandoff` 统一前置 `verifyParkedTurnHandoff`，先锚定挂起步骤的 `outputHash`（覆盖原前缀、
+   * 历史 `developer` 退休、`compaction/prune` 前缀改写与 `compact-checkpoint`），再逐条校验范围内容零伪造/零重复
+   * `toolCallId`，且必须满足「全部挂起工具调用均已结算」或「最后一段助手输出后包含真实任务输入」二者之一，随后再结合账号与
+   * `evaluateRecordContinuity` 决定 `session/resume` 原位切配置或 `reset-fresh` 重建。
+   * [antigravity-acp team 2026-12-09 -06:00] 由 80c79f9 的 `#planRetiredHandoff` 原样恢复（含 2bfcef9 对 reset-fresh
+   * 增量须携带已验证工具结果或真实任务输入的要求）；账号身份改读 `ActiveConversation.account`（fcb2ef9 字段）。
+   */
+  #planRetiredHandoff(
+    key: string,
+    active: ActiveConversation,
+    options: GenerateOptions,
+    accountId: string,
+    accountDir?: string,
+    revision?: number,
+  ): { readonly allow: true; readonly resetFresh: boolean; readonly reason: string } | { readonly allow: false } {
+    const sameAccountId = active.account?.id === accountId
+    const sameAccountRevision = active.account?.revision === revision
+    const sameAccountDir = active.account?.dir === accountDir
+
+    // 同一账号同一 revision 下目录突变为非法身份不一致，必须 fail-closed。
+    if (sameAccountId && sameAccountRevision && !sameAccountDir) return { allow: false }
+
+    const live = this.#coordinator.getLive(key)
+    if (!live) return { allow: false }
+
+    const verified = verifyParkedTurnHandoff(options.messages, live, active, this.#bridge)
+    if (!verified.ok) return { allow: false }
+
+    if (!sameAccountId) return { allow: true, resetFresh: true, reason: '账号已切换' }
+    if (!sameAccountRevision) return { allow: true, resetFresh: true, reason: '账号已重新登录' }
+
+    const check = evaluateRecordContinuity({ ...live, cancelled: true }, options, this.#cwd, accountId)
+    if (!check.ok) {
+      if (check.kind === 'reset-fresh') {
+        if (check.deltaStartIndex !== undefined) {
+          const skipTools = shouldSkipToolResultsForRecord(options.messages, check.deltaStartIndex, true)
+          const deltaItems = incrementalMessages(options.messages, check.deltaStartIndex, { skipToolResults: skipTools })
+          const verifiedTool = !skipTools && deltaItems.some((message) => message.role === 'tool')
+          const taskInput = deltaItems.some((message) => isUserTaskInput(message))
+          if (!verifiedTool && !taskInput) return { allow: false }
+        }
+        return { allow: true, resetFresh: true, reason: check.reason }
+      }
+      return { allow: false }
+    }
+
+    const resumeEnabled = this.#options.readSettings().resumeSessions !== false
+    const reason = check.needsConfigUpdate
+      ? '同账号模型或思考档位已切换'
+      : (verified.hasTaskInput ? '收到步间新任务/转向输入' : '工具续轮状态已偏离')
+    return { allow: true, resetFresh: !resumeEnabled, reason }
+  }
+
+  /**
+   * [antigravity-acp team 2026-12-09 -06:00] 恢复 7e408d5 的「取消旧回合 → 等待取消收敛 → 释放退休句柄/桥作用域 →
+   * 关闭旧进程 ACP 会话」移交顺序。上游拆分后取消宽限由 TurnRegistry 跟踪、会话关闭由 SessionLifecycleService
+   * 承担，故改用它们的公开接口；reset-fresh 时先解除退休协调器内存映射（保留磁盘 inFlight），防止后续
+   * onPromptSettled 写回旧账号/旧 revision 的可恢复条目。`#activeStreams` 计数保证退休实例在移交完成前保持忙碌。
+   */
+  async #abortRetiredAndRelease(key: string, active: ActiveConversation, resetFresh: boolean, signal?: AbortSignal): Promise<void> {
+    const sessionId = active.turn.sessionId
+    const link = active.link
+    if (resetFresh) this.#coordinator.drop(key, false)
+    active.turn.abort('热更新后输入已偏离挂起回合，放弃旧回合交由新实例接管')
+    this.#registry.cleanupActive(key, active)
+    const pending = this.#registry.getPendingCancel(sessionId)
+    await this.#awaitRetiredCancelAndRelease(key, link, sessionId, pending?.promise, signal)
+  }
+
+  async #awaitRetiredCancelAndRelease(key: string, link: AgentLink, sessionId: string, pending: Promise<void> | undefined, signal?: AbortSignal): Promise<void> {
+    this.#activeStreams += 1
+    try {
+      if (pending) await withAbort(pending, signal, 'Antigravity ACP 请求在等待热更新前挂起回合取消确认时被取消')
+      this.#coordinator.drop(key, false)
+      this.#bridge.releaseScope(key)
+      await this.#lifecycle.closeSessionQuietly(link, sessionId)
+    } finally {
+      this.#activeStreams -= 1
+    }
   }
 
   async *#trackStream(stream: () => AsyncIterable<StreamChunk>): AsyncGenerator<StreamChunk> {
@@ -482,6 +616,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       this.#discoverInflight = undefined
     }
     this.#registry.dispose()
+    this.#links.clear()
     this.#usageMemory.clear()
     this.#coordinator.clearMemory()
     await this.#bridge.close()
@@ -557,6 +692,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     let reused = false
     let configChanged = false
     let deltaStartIndex: number | undefined
+    let compactionForkSourceKey: string | undefined
+    let compactionForkSentCount: number | undefined
+    let compactionWarmContextTokens: number | undefined
+    let ephemeralForked = false
 
     if (forceFresh && chatKey !== undefined) {
       this.#coordinator.drop(chatKey, true)
@@ -637,6 +776,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
                 this.#coordinator.drop(chatKey, false)
                 this.#bridge.invalidateScope(bridgeOwner, '上游模型缺失，退位旧链路并恢复会话')
                 live = await this.#lifecycle.resume(chatKey, bridgeOwner, entry, options, settings.promptTimeoutMs, account, true, round.explicit, 1, liveRef.link)
+                if (!live) { reused = false; deltaStartIndex = undefined }
                 configChanged = true
               } else {
                 throw error
@@ -652,9 +792,11 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         }
       } else if (decision.kind === 'resume') {
         live = await this.#lifecycle.resume(chatKey, bridgeOwner, decision.entry, options, settings.promptTimeoutMs, account, decision.needsConfigUpdate, round.explicit)
-        reused = true
+        // [antigravity-acp team 2026-12-09 -06:00] 旧默认 agent 会话在不支持 `session/fork` 的服务端上无法迁移时，
+        // `resume()` 已丢弃旧映射并返回 `undefined`，这里与 fork 分支一样回落新建 bridge 会话并重放历史。
+        reused = live !== undefined
         configChanged = decision.needsConfigUpdate
-        deltaStartIndex = decision.deltaStartIndex
+        if (reused) deltaStartIndex = decision.deltaStartIndex
       } else if (decision.kind === 'fork') {
         live = await this.#lifecycle.fork(chatKey, bridgeOwner, decision.parentEntry, options, settings.promptTimeoutMs, account, decision.needsConfigUpdate, round.explicit)
         reused = live !== undefined
@@ -676,6 +818,56 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       link = live.link
       sessionId = live.sessionId
       systemViaMeta = live.systemViaMeta
+    } else if (chatKey === undefined && options.purpose === 'compaction' && options.sessionId !== undefined) {
+      const sourceKey = reusableSessionKey({ sessionId: options.sessionId, purpose: undefined })!
+      const sourceLive = this.#coordinator.getLive(sourceKey)
+      const pendingSourceCancel = sourceLive ? this.#registry.getPendingCancel(sourceLive.sessionId) : undefined
+      if (pendingSourceCancel) {
+        await withAbort(pendingSourceCancel.promise, options.signal, 'Antigravity ACP 压缩请求在等待源会话取消确认时被取消')
+      }
+      const sourceActiveTurn = this.#registry.getByKey(sourceKey)
+      const hasInFlightSourceTurn = Boolean(sourceActiveTurn && !sourceActiveTurn.turn.terminated && !sourceActiveTurn.turn.promptSettled)
+      let forked: Awaited<ReturnType<SessionLifecycleService['forkEphemeral']>>
+      if (!hasInFlightSourceTurn) {
+        const resolved = await this.#coordinator.resolveCompactionForkSource({
+          sourceKey,
+          options,
+          resumeEnabled: settings.resumeSessions !== false,
+          currentAccountId: account?.id,
+          currentAccountRevision: account?.revision,
+        })
+        if (resolved.ok) {
+          forked = await this.#lifecycle.forkEphemeral(
+            resolved.source.sessionId,
+            options,
+            settings.promptTimeoutMs,
+            account,
+            resolved.source.needsConfigUpdate,
+          )
+          if (forked) {
+            ephemeralForked = true
+            configChanged = resolved.source.needsConfigUpdate
+            compactionForkSourceKey = sourceKey
+            compactionForkSentCount = resolved.source.sentCount
+            compactionWarmContextTokens = resolved.source.warmContextTokens
+          }
+        } else {
+          this.#options.log?.info(`antigravity-acp: 压缩请求不满足免重放分叉条件（${resolved.reason}），回退冷重放摘要`)
+        }
+      } else {
+        this.#options.log?.info('antigravity-acp: 源会话存在在途工具回合，压缩请求安全回退冷重放摘要')
+      }
+
+      if (forked) {
+        link = forked.link
+        sessionId = forked.sessionId
+        systemViaMeta = forked.systemViaMeta
+      } else {
+        const prepared = await this.#lifecycle.openNew(bridgeOwner, options, account)
+        link = prepared.link
+        sessionId = prepared.sessionId
+        systemViaMeta = prepared.systemViaMeta
+      }
     } else {
       const prepared = await this.#lifecycle.openNew(bridgeOwner, options, account, round.explicit)
       link = prepared.link
@@ -695,9 +887,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       }
     }
 
-    const active = this.#createActiveTurn({ lockKey, chatKey, bridgeOwner, link, sessionId, live, options, settings, account, reused, configChanged })
-    const { turn, continuation } = active
-    yield* this.#runActiveTurn({ lockKey, active, live, options, settings, account, reused, configChanged, deltaStartIndex, systemViaMeta })
+    const active = this.#createActiveTurn({ lockKey, chatKey, bridgeOwner, link, sessionId, live, options, settings, account, reused, configChanged,
+      ephemeralForked, ...(compactionWarmContextTokens === undefined ? {} : { compactionWarmContextTokens }) })
+    yield* this.#runActiveTurn({ lockKey, active, live, options, settings, account, reused, configChanged, deltaStartIndex, systemViaMeta,
+      ephemeralForked,
+      ...(compactionForkSourceKey === undefined ? {} : { compactionForkSourceKey }),
+      ...(compactionForkSentCount === undefined ? {} : { compactionForkSentCount }) })
   }
 
   #createActiveTurn(input: {
@@ -714,9 +909,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     configChanged: boolean
     recoveryReplyOnly?: boolean
     reusePrefixBaseline?: boolean
+    ephemeralForked?: boolean
+    compactionWarmContextTokens?: number
     continuation?: ContinuationState
   }): ActiveConversation {
-    const { lockKey, chatKey, bridgeOwner, link, sessionId, live, options, settings, account, reused, configChanged, recoveryReplyOnly, reusePrefixBaseline } = input
+    const { lockKey, chatKey, bridgeOwner, link, sessionId, live, options, settings, account, reused, configChanged, recoveryReplyOnly, reusePrefixBaseline,
+      ephemeralForked, compactionWarmContextTokens } = input
     this.#registry.retainLinkStream(link)
     const continuation = input.continuation ?? new ContinuationState(options)
     const turn = new PromptTurn(sessionId, {
@@ -729,9 +927,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       recoveryReplyOnly: recoveryReplyOnly === true,
       allowedBrainRoots: allowedBrainRootsForAccount(account),
       usage: {
-        // 复用/恢复且未切换模型或思考档位时延续前缀缓存基线；切换模型/档位会令上游前缀缓存失效，当轮按冷启动估算。
-        initialContextTokens: ((reused || reusePrefixBaseline) && !configChanged)
-          ? (this.#usageMemory.getContextTokens(sessionId) || live?.lastContextTokens || 0)
+        // 复用/恢复/瞬态重试/压缩分叉且未切换模型或思考档位时延续前缀缓存基线；切换模型/档位会令上游前缀缓存失效，当轮按冷启动估算。
+        initialContextTokens: ((reused || reusePrefixBaseline || ephemeralForked) && !configChanged)
+          ? (this.#usageMemory.getContextTokens(sessionId) || live?.lastContextTokens || compactionWarmContextTokens || 0)
           : 0,
         isPriorExecution: (executionId) => this.#usageMemory.hasSeenExecution(sessionId, executionId),
         onContextObserved: (tokens) => {
@@ -851,8 +1049,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     configChanged: boolean
     deltaStartIndex?: number
     systemViaMeta: boolean
+    ephemeralForked?: boolean
+    compactionForkSourceKey?: string
+    compactionForkSentCount?: number
   }): AsyncGenerator<StreamChunk> {
-    const { lockKey, active, live, options, account, reused, configChanged, deltaStartIndex, systemViaMeta } = input
+    const { lockKey, active, live, options, account, reused, deltaStartIndex, systemViaMeta,
+      ephemeralForked = false, compactionForkSourceKey, compactionForkSentCount } = input
     const { turn, continuation, link } = active
     const sessionId = turn.sessionId
     const chatKey = reusableSessionKey(options)
@@ -862,8 +1064,22 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     try {
       const imageOpts = this.#imageOptions(options.signal)
       if (reused && live) {
-        const delta = incrementalMessages(options.messages, deltaStartIndex ?? live.sentCount, { skipToolResults: live.cancelled === true })
+        // [antigravity-acp team 2026-12-09 -06:00] 现象：编排器同账号半路切模型时挂起工具被取消、记录置
+        // cancelled，复用增量一刀切 `skipToolResults: true`，向原 ACP 会话发出空 prompt（`[]`），真实工具结果被静默丢弃。
+        // 证据：临时探针 p-parked-same-adapter「mid-turn model switch」在 80c79f9 通过、在 1.3.14-team.1（fcb2ef9 快照整合
+        // 丢失了 7bfa29a 的这处调用）与整合候选上捕获到空 prompt。为什么需要：agy 在 session/prompt 启动时锁定模型，必须
+        // cancel 后原位 set_config_option 再把待回喂的工具结果作为增量送达（docs/claims 团队实测）。选择：恢复 7bfa29a 的
+        // `shouldSkipToolResultsForRecord`——仅当工具结果无法匹配本记录已校验的 tool-call 时才跳过，复用协调器同一判定，
+        // 不另起规则。验证：探针在整合候选通过，既有离线套件保持通过。
+        const baseOffset = deltaStartIndex ?? live.sentCount
+        const skipToolResults = shouldSkipToolResultsForRecord(options.messages, baseOffset, live.cancelled)
+        const delta = incrementalMessages(options.messages, baseOffset, { skipToolResults })
         promptContent = await buildDeltaPrompt(delta, imageOpts)
+      } else if (ephemeralForked) {
+        promptContent = await buildCompactionDeltaPrompt(options.messages, {
+          ...imageOpts,
+          ...(compactionForkSentCount === undefined ? {} : { sourceSentCount: compactionForkSentCount }),
+        })
       } else {
         const systemBlock = systemViaMeta ? undefined : options.system
         promptContent = await buildFullPrompt(systemBlock, options.messages, tools, {
@@ -894,11 +1110,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
 
       this.#options.log?.info(
         `antigravity-acp: 回合开始 model=${options.model} purpose=${options.purpose ?? 'chat'} session=${sessionId} tools=${tools.length}`
-        + `${reused ? ' reused=true' : ''}`,
+        + `${reused ? ' reused=true' : ''}${ephemeralForked ? ' forkedCompaction=true' : ''}`,
       )
 
       turn.startPrompt(promptContent, options.signal)
-      yield* this.#streamTurnOutcome({
+      let compactionDelivered = false
+      for await (const chunk of this.#streamTurnOutcome({
         turn,
         continuation,
         live,
@@ -908,7 +1125,15 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           this.#bridge.invalidateScope(bridgeOwner, '回合失败，清理失效 ACP 会话')
           void this.#lifecycle.closeSessionQuietly(link, sessionId)
         },
-      })
+      })) {
+        if (ephemeralForked && chunk.type === 'finish' && (chunk.reason.kind === 'stop' || chunk.reason.kind === 'max-tokens')) {
+          compactionDelivered = true
+        }
+        yield chunk
+      }
+      if (compactionDelivered && compactionForkSourceKey !== undefined) {
+        this.#coordinator.markCompactionPendingReset(compactionForkSourceKey)
+      }
     } finally {
       if (turn.promptSettled || turn.terminated) {
         this.#registry.cleanupActive(lockKey, active)
@@ -1068,6 +1293,14 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       const settings = this.#options.readSettings()
       const active = this.#createActiveTurn({ lockKey, chatKey: reusableSessionKey(options), bridgeOwner: turn.bridgeOwner,
         link, sessionId: turn.sessionId, live, options, settings, account,
+        // [antigravity-acp team 2026-12-09 -06:00] 工具回包后的自动续接禁止派发宿主工具（按 80c79f9 恢复）。
+        // 现象：瞬态错误后的续接步骤若再发起工具调用，DSH 会按新的 MCP callId 再执行一次副作用，而业务身份
+        // 无法证明这是同一操作。证据：探针 `turn-recovery-fence` 在 80c79f9 无 tool-call 块、finish 为 error，
+        // 在 fcb2ef9 快照与 BASE 却把续接步骤的工具调用当成正常 tool-call 交给 DSH——1.3.14-team.1 快照式整合
+        // 保留了 PromptTurn 的 recoveryReplyOnly 形参，却没在这唯一的重试入口把它打开。
+        // 选择：只在「本回合已有工具活动」（afterTools）时开启，纯文本步的续接仍可正常使用工具。
+        // 验证：`turn-recovery-fence` 探针在整合候选通过。
+        recoveryReplyOnly: afterTools,
         reused: true, configChanged: false, reusePrefixBaseline: true })
       const content = buildTransientRetryPrompt(afterTools)
       const retryEmitted: ContentBlock[] = []
@@ -1154,7 +1387,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   /* ── 内部工具方法与空闲回收 ──────────────────────────────────────── */
 
   #observeLink(link: AgentLink): void {
-    this.#currentLink = link
+    this.#links.add(link)
     const imageSupported = link.initializeResponse?.agentCapabilities?.promptCapabilities?.image === true
     this.#catalog.setImageSupported(imageSupported)
   }
@@ -1178,20 +1411,52 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     }
   }
 
+  /**
+   * [antigravity-acp team 2026-12-07 -06:00] 空闲回收从「只回收最后一条」改成逐条回收。
+   *
+   * 现象：多个 Google 账号各自一条常驻进程后，只记得最后一次 `#observeLink` 的链路，
+   * 其余账号的进程永远不会被空闲回收——账号一多就会一直占着多条 `agy acp` 进程与临时目录。
+   * 证据：单槽 `#currentLink` 的实现只比对最后一条。选择：用已观测链路集合代替单槽；全部对话
+   * 空闲时一次回收仅剩的空闲链路，回收后从集合移除。
+   * [antigravity-acp team 2026-12-09 -06:00] 1.3.14-team.1 快照式整合退回单槽，1.3.15-team.1 按 80c79f9
+   * 恢复；临时探针（两个账号链路空闲后都被回收）在 80c79f9 与合并树通过、在 fcb2ef9 失败。
+   */
   #scheduleIdleTimer(): void {
     this.#clearIdleTimer()
-    if (this.#disposed || this.busy || !this.#currentLink || this.#currentLink.closed) return
+    if (this.#disposed || this.busy) return
+    for (const link of this.#links) {
+      if (link.closed) this.#links.delete(link)
+    }
+    const idleLinks = [...this.#links]
+    if (idleLinks.length === 0) return
     const idleMs = this.#options.readSettings().idleRecycleMs ?? 0
     if (idleMs <= 0) return
-    const link = this.#currentLink
     this.#idleTimer = setTimeout(() => {
       this.#idleTimer = undefined
-      if (this.#disposed || this.busy || this.#currentLink !== link) return
-      this.#coordinator.evictForLink(link)
-      void this.#recycleLinkQuietly(link)
+      if (this.#disposed || this.busy) return
+      for (const link of idleLinks) {
+        if (!this.#links.has(link) || this.isLinkBusy(link)) continue
+        this.#links.delete(link)
+        this.#coordinator.evictForLink(link)
+        void this.#recycleLinkQuietly(link)
+      }
     }, idleMs)
     this.#idleTimer.unref?.()
   }
+}
+
+/**
+ * [antigravity-acp team 2026-12-07 -06:00] agy 内置 Orchestrator 条目不是可选模型。
+ *
+ * 现象：模型选择器里 `gemini-pro-orchestrator`（及带后缀的同类 id）与真实模型平起平坐，
+ * 用户选中后得到的是一个内部编排入口。证据：上游 `docs/claims.md` #10 与 `catalog-store.ts` 已把
+ * 该家族当作「无档位」特例。为什么需要：团队要求选择器不列 Orchestrator，但仍要能解析——
+ * 已有会话的旧选择与账号插件的委派会按 id 直接 `resolveModel`。选择：只在 `listModels()` 过滤。
+ * [antigravity-acp team 2026-12-09 -06:00] 1.3.14-team.1 快照式整合丢失、成员选择器重新出现
+ * `Orchestrator (Carbon)`；1.3.15-team.1 恢复，临时探针确认选择器不列但 `resolveModel` 仍可解析。
+ */
+export function isOrchestratorModelId(modelId: string): boolean {
+  return /^gemini-pro-orchestrator(?:-[a-z0-9_-]+)*$/i.test(modelId)
 }
 
 function allowedBrainRootsForAccount(account: AdapterAccountRef | undefined): readonly string[] {
@@ -1252,4 +1517,157 @@ function matchesParkedCalls(turn: PromptTurn, tail: readonly RequestMessage[], b
   if (parked.length !== tail.length) return false
   const remaining = new Set(parked.map((call) => call.callId))
   return tail.every((message) => message.role === 'tool' && remaining.delete(message.toolCallId))
+}
+
+// [antigravity-acp team 2026-12-09 -06:00] 以下挂起回合移交校验辅助函数由 80c79f9（Enforce fail-closed parked-turn settlement）
+// 原样恢复：1.3.14-team.1（fcb2ef9 快照整合）连同 #planRetiredHandoff 一并丢失，导致热更新排空期伪造/孤立 toolCallId
+// 与仅宿主上下文的请求不再 fail-closed（临时探针 p-reload forged/passive 在 80c79f9 通过、在 fcb2ef9 与整合候选失败）。
+// 它们只依赖 session-reuse 的公开纯函数与 PromptTurn/McpToolBridge 公开读接口，不受上游 1.3.14 拆分影响。
+function leadingAssistantOutputMatches(
+  messages: readonly RequestMessage[],
+  startIndex: number,
+  continuation: ContinuationState,
+  expectedOutputHash: string | undefined,
+): { readonly matched: true; readonly assistantStart: number } | { readonly matched: false } {
+  if (expectedOutputHash === undefined) return { matched: false }
+  let cursor = startIndex
+  while (cursor < messages.length && continuation.isHostContext(messages[cursor]!)) {
+    cursor += 1
+  }
+  if (cursor >= messages.length || messages[cursor]!.role !== 'assistant') {
+    return { matched: false }
+  }
+  const blocks: ContentBlock[] = []
+  let end = cursor
+  while (end < messages.length && messages[end]!.role === 'assistant') {
+    blocks.push(...messages[end]!.content)
+    end += 1
+  }
+  return outputHash(blocks) === expectedOutputHash
+    ? { matched: true, assistantStart: cursor }
+    : { matched: false }
+}
+
+function findMatchingAssistantSegmentFromEnd(
+  messages: readonly RequestMessage[],
+  expectedOutputHash: string | undefined,
+): number | undefined {
+  if (expectedOutputHash === undefined) return undefined
+  let cursor = messages.length - 1
+  while (cursor >= 0) {
+    if (messages[cursor]!.role !== 'assistant') {
+      cursor -= 1
+      continue
+    }
+    const segEnd = cursor + 1
+    let segStart = cursor
+    while (segStart > 0 && messages[segStart - 1]!.role === 'assistant') {
+      segStart -= 1
+    }
+    const blocks: ContentBlock[] = []
+    for (let i = segStart; i < segEnd; i += 1) {
+      blocks.push(...messages[i]!.content)
+    }
+    if (outputHash(blocks) === expectedOutputHash) {
+      return segStart
+    }
+    cursor = segStart - 1
+  }
+  return undefined
+}
+
+function resolveParkedHandoffScope(
+  messages: readonly RequestMessage[],
+  live: LiveSession,
+  continuation: ContinuationState,
+): { readonly scopeStart: number; readonly fromCompactionCheckpoint: boolean } | undefined {
+  if (messages.length > live.sentCount && prefixMatches(messages, live.sentCount, live.sentHash)) {
+    const lead = leadingAssistantOutputMatches(messages, live.sentCount, continuation, live.outputHash)
+    return lead.matched ? { scopeStart: lead.assistantStart, fromCompactionCheckpoint: false } : undefined
+  }
+
+  const retiredOffset = resolveDeveloperRetirementOffset(messages, live)
+  if (retiredOffset !== undefined && retiredOffset < messages.length) {
+    const lead = leadingAssistantOutputMatches(messages, retiredOffset, continuation, live.outputHash)
+    return lead.matched ? { scopeStart: lead.assistantStart, fromCompactionCheckpoint: false } : undefined
+  }
+
+  const matchedSeg = findMatchingAssistantSegmentFromEnd(messages, live.outputHash)
+  if (matchedSeg !== undefined) {
+    return { scopeStart: matchedSeg, fromCompactionCheckpoint: false }
+  }
+
+  let lastCheckpoint = -1
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messageSourceKind(messages[i]!) === 'compact-checkpoint') {
+      lastCheckpoint = i
+      break
+    }
+  }
+  if (lastCheckpoint >= 0 && lastCheckpoint + 1 < messages.length) {
+    return { scopeStart: lastCheckpoint + 1, fromCompactionCheckpoint: true }
+  }
+
+  return undefined
+}
+
+function verifyParkedTurnHandoff(
+  messages: readonly RequestMessage[],
+  live: LiveSession,
+  active: ActiveConversation,
+  bridge: McpToolBridge,
+): { readonly ok: true; readonly allParkedSettled: boolean; readonly hasTaskInput: boolean } | { readonly ok: false } {
+  const resolved = resolveParkedHandoffScope(messages, live, active.continuation)
+  if (!resolved) return { ok: false }
+
+  const rawParked = active.turn.parkedCalls
+  const pendingParked = rawParked.filter((call) => bridge.hasPending(call.callId))
+  const requiredParkedIds = new Set(
+    (pendingParked.length > 0 ? pendingParked : rawParked).map((call) => String(call.callId)),
+  )
+
+  const scope = messages.slice(resolved.scopeStart)
+  const pendingInScope = new Set<string>()
+  const consumedCallIds = new Set<string>()
+  const settledParkedIds = new Set<string>()
+  let lastAssistantIndex = -1
+
+  for (let i = 0; i < scope.length; i += 1) {
+    const message = scope[i]!
+    if (message.role === 'assistant') {
+      if (i > 0 && scope[i - 1]!.role !== 'assistant' && pendingInScope.size > 0) {
+        return { ok: false }
+      }
+      lastAssistantIndex = i
+      for (const block of message.content) {
+        if (block.type === 'tool-call') {
+          pendingInScope.add(String(block.id))
+        }
+      }
+      continue
+    }
+    if (message.role === 'tool') {
+      const callId = String(message.toolCallId ?? '')
+      if (callId === '' || consumedCallIds.has(callId) || !pendingInScope.has(callId)) {
+        return { ok: false }
+      }
+      pendingInScope.delete(callId)
+      consumedCallIds.add(callId)
+      if (requiredParkedIds.has(callId)) {
+        settledParkedIds.add(callId)
+      }
+    }
+  }
+
+  const afterLastAssistant = scope.slice(lastAssistantIndex + 1)
+  const hasTaskInput = afterLastAssistant.some((message) => isUserTaskInput(message))
+  const allParkedSettled = !resolved.fromCompactionCheckpoint
+    && requiredParkedIds.size > 0
+    && settledParkedIds.size === requiredParkedIds.size
+    && pendingInScope.size === 0
+
+  if (!allParkedSettled && !hasTaskInput) {
+    return { ok: false }
+  }
+  return { ok: true, allParkedSettled, hasTaskInput }
 }

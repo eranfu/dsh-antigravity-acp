@@ -4,6 +4,37 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.15-team.1 · 2026-12-09（真实合并上游 1.3.15，并恢复 1.3.14-team.1 快照式整合丢失的团队修复）
+
+- **整合方式**：用团队整合工具对上游 `v1.3.15`（`c52d53d`）做真实 `git merge`；`1.3.14-team.1` 当时以上游文件为底、凭人工补回团队改动，上游 `v1.3.14`（`c439650`）不在历史里，本次以它为合并基线补上，两个上游版本现在都是祖先。团队改动清单取自 `git log c52d53d..fcb2ef9 --no-merges`（22 条），每条都由临时行为探针在旧上游、团队头、新上游与合并树上逐一运行确认（探针不随源码提交）。
+- **恢复（被 1.3.14-team.1 丢掉、上游 1.3.15 也未提供）**：
+  - 账号插件已列出 `Antigravity · <邮箱>` 时隐藏重复的 `Antigravity (ACP)` 分组；选择器不列 `Orchestrator`，但仍可按 id 解析。
+  - 多账号链路按 `(账号, 登录版本, 代理)` 各自常驻，切换活动账号只退位默认链路；空闲时逐条回收每个账号的进程。
+  - 旧默认 agent 会话恢复时经 `session/fork` 迁移到托管 `dsh-bridge`（此前链路拿不到 agent 名，迁移从未生效）；服务端不支持 fork 时丢弃旧映射新建会话，不再永久报「无法接上原会话」。
+  - 热更新排空期的挂起回合 fail-closed：伪造/孤立工具结果、只有宿主上下文的输入一律拒绝；合法的模型/系统提示切换先取消旧回合再移交。退位本身仍不主动中止挂起工具。
+  - 编排器半路切模型时把工具结果作为增量发送（此前发出空 prompt、丢掉结果）；冷重放含在途步骤时使用「不要重复已成功工具」提示。
+  - 150KB 冷重放裁剪先丢旧运行快照和中间步骤，保留原始任务与用户反馈。
+  - 上游报错通告分块到达时不泄露为正文、仍触发瞬态重试；正常回复的首个文本块不再被吞。
+  - 工具回包后的自动续接不再派发新的宿主操作（`AGY_RECOVERY_DISPATCH_REFUSED`）。
+  - 原生工具被拒时在 `AGY_NATIVE_ACTIVITY_REFUSED` 里写出工具名（仅短标识符）。
+- **退役（上游已等效实现）**：跨重载唯一工具调用 id（上游 1.3.15 #17 实例前缀）；自定义 bridge agent 启动（上游 1.3.14 托管 `dsh-bridge`）；两个固定 MCP 入口（上游 1.3.14 直出工具目录，当前回合工具始终可见）。
+- **保留**：1.3.14-team.1 自身的重启会话恢复与编排器路由兼容，及其余团队修复；并入上游 `im`/`webhook` 直接请求来源。
+- **验证**：`npm run typecheck`、`npm run build`、离线套件（不含需真实账号的用例）全绿；22 个临时行为探针覆盖全部 22 条团队提交并在合并树上通过。
+
+## 1.3.15 · 2026-12-09（修复 #17 跨重启 `callId` 撞号、上下文压缩 `session/fork` 免重放 #16 与 `agy 1.5.27` 适配）
+
+- **修复：MCP 桥重建/重启后 `#callSeq` 归零导致 `callId` 撞号引发 DSH 历史会话重放报 `corrupt`（#17）**（[src/bridge/mcp-bridge.ts](../src/bridge/mcp-bridge.ts)、[tests/mcp-bridge-concurrency.test.ts](../tests/mcp-bridge-concurrency.test.ts)）：
+  - 为 `McpToolBridge` 构造时生成实例级 48-bit 随机前缀 `#instanceId = randomBytes(6).toString('hex')`，`callId` 格式升级为 `dsh-tools-<12位hex>-<seq>`（总长约 24–28 字符，兼顾跨进程/跨 HMR 重载防碰撞与 OpenAI 等跨 Provider 重放 40 字符上限）；
+  - 补充跨实例重启 `callId` 全局唯一性与长度合规单测。
+- **优化：上下文压缩（`purpose === 'compaction'`）优先走 `session/fork` 免冷重放，避免长对话 150 KB 截断（#16）**（[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/session-lifecycle.ts](../src/session/session-lifecycle.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：
+  - 复用 `session/fork`（`mcpServers: []` + 重注 `_meta.antigravity.systemPrompt.append`）与 `onEphemeralSessionClosed` 清理基础设施，在源会话空闲且前缀连续时免冷重放发送压缩指令，保留近期尾巴时附带 `<dsh-compaction-scope>` 截断锚点；
+  - 严格校验外源 provider 回复与 `sentCount` 之后未见过的新增量消息（仅放行匹配 `outputHash` 的源会话回复），遇到连续二次压缩、源会话在途、`UNSUPPORTED_CAPABILITY` 或 `-32002` 时平滑回退冷重放且绝不触碰源会话持久化映射。
+- **适配：`agy 1.5.27` 残余原生工具 `PreToolUse` 封堵与定时任务冷重放请求识别**（[src/runtime/custom-agent.ts](../src/runtime/custom-agent.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[docs/claims.md](../docs/claims.md)）：
+  - 借助 `agy 1.5.27` 对无静态权限资源工具生效的 `PreToolUse` 修复，在托管 `dsh-bridge` 的 `hooks.json` 中新增 `manage_task|list_resources|read_resource` → `deny-native.mjs`（`{"decision":"deny",...}`）直接硬拦截残余内置工具（上游 `CompileToolMatcher` 自动加 `\A(?:...)\z` 全串锚定，不误伤 `mcp_dsh-tools_*`）；
+  - `latestUserRequest()` 将 `schedule` / `im` / `webhook` 纳入直接触发来源，避免定时任务冷重放时把上一轮旧用户命令塞入 `<dsh-current-request>`；
+  - 更新 [docs/claims.md](../docs/claims.md) #54 并新增 #55–#57 实测与逆向台账。
+- **验证**：`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 156/156）以及本机 `agy 1.5.27` 真机回归（`tests/real-session-core.test.ts` 8/8 含压缩 `session/fork` 端到端、`tests/integration-real-agent.test.ts` 8/8、`tests/real-usage-accounting.test.ts` 2/2 与构建产物 `PreToolUse` 探针）全部通过。
+
 ## 1.3.14-team.1 · 2026-12-09（重启会话恢复与编排器路由兼容）
 
 - **修复维护重启后会话映射丢失**：已交付的工具调用步骤即使尚未完成整个 prompt，也立即保存会话映射和输出游标；重启后仅接受与原调用精确匹配的工具结果，伪造或孤立结果仍拒绝复用。
