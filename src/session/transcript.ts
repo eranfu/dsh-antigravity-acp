@@ -8,8 +8,8 @@ import type { ImageAttachmentRef, StoredImageAttachment } from '@deepseek-ai/dsh
 import type { ContentBlock } from '@agentclientprotocol/sdk'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { withAbort } from '../runtime/abort.js'
-import { isUserTaskInput, messageSourceKind } from './session-reuse.js'
-import { BRIDGE_CALL_TOOL_NAME, BRIDGE_DISCOVER_TOOL_NAME } from './tool-args.js'
+import { renderToolSignatures } from './tool-args.js'
+import { isUserTaskInput } from './session-reuse.js'
 
 const MESSAGE_OPEN_PREFIX = '<dsh-message role="'
 const MESSAGE_OPEN_SUFFIX = '">'
@@ -18,6 +18,8 @@ const SYSTEM_OPEN = '<dsh-system>'
 const SYSTEM_CLOSE = '</dsh-system>'
 const POLICY_OPEN = '<dsh-tool-policy>'
 const POLICY_CLOSE = '</dsh-tool-policy>'
+const SIGNATURES_OPEN = '<dsh-tool-signatures>'
+const SIGNATURES_CLOSE = '</dsh-tool-signatures>'
 export const HISTORY_OPEN = '<dsh-conversation-history>'
 export const HISTORY_CLOSE = '</dsh-conversation-history>'
 export const CURRENT_REQUEST_OPEN = '<dsh-current-request>'
@@ -25,17 +27,16 @@ export const CURRENT_REQUEST_CLOSE = '</dsh-current-request>'
 export const MID_TURN_EVENTS_OPEN = '<dsh-mid-turn-events>'
 export const MID_TURN_EVENTS_CLOSE = '</dsh-mid-turn-events>'
 export const MID_TURN_EVENTS_NOTICE_TEXT = '以下是本步工具执行期间 DSH 投递的宿主事件与上下文通知（例如子智能体完成汇报、后台任务结果、技能内容或环境更新），它们并非上述工具自身的返回内容，请一并阅读并处理：'
-export const TRANSIENT_RETRY_OPEN = '<dsh-transient-retry>'
-export const TRANSIENT_RETRY_CLOSE = '</dsh-transient-retry>'
-export const TRANSIENT_RETRY_NOTICE_TEXT = [
-  '上一步在接收上述消息或工具结果后请求上游模型时遇到瞬态传输错误，未产生任何有效输出。',
-  '上文消息与工具执行结果均已完整送达，请直接基于现有上下文继续完成当前步骤（输出回复或调用下一步工具），不要提及该瞬态错误，也不要重复执行已经成功的工具调用。',
-].join('\n')
+
+export const OFFLOADED_MEDIA_HINT_TEXT = '[DSH 图像查看提示：仅当你无法直接看到图像像素且结果被 agy 卸载为 `[Resource offloaded to file://.../.system_generated/steps/.../media_*]` 时，才调用原生 `read_file` 只读打开该落盘图片路径查看像素，不要重复调用 DSH `read_image`。]'
 
 export const TOOL_POLICY_TEXT = [
-  `先用 ${BRIDGE_DISCOVER_TOOL_NAME} 发现本步可用的 DSH 工具：无参列目录，query 搜索，names 批量读取完整参数定义。`,
-  `再用 ${BRIDGE_CALL_TOOL_NAME}({name, arguments}) 按原名调用；由 DSH 审批和执行。只使用本会话的 dsh-tools MCP 桥入口，不用原生 fs、terminal 等能力。`,
-  '拒绝或结果未知时不要绕开或重放。ACP 拒绝可能发生在转交 DSH 之前，不能仅凭拒绝文本判断来源。',
+  '本会话运行在 DSH（DeepSeek Harness）集成中，工具与 DSH 对齐：',
+  '- 随本会话提供的工具列表就是你的工具入口；读写文件、执行命令、搜索代码请一律使用它们，它们与 DSH 的权限与审计一致。',
+  '- agy 的原生工具（read_file / write_file / edit_file / run_command / view_file / list_dir / grep_search / find_by_name / search_web / ask_question / schedule / invoke_subagent / define_subagent / send_message / manage_task / run_workflow 等）在本集成中不可用：会话已关闭内置工具与客户端 fs/terminal 能力。唯一例外：当随会话 MCP 工具返回的图片未直接可见且被 agy 卸载为 `[Resource offloaded to file://.../.system_generated/steps/.../media_*]` 时，允许调用原生 `read_file` 只读查看该落盘图片路径以获取像素。',
+  '- 不要反复索要原生能力；除上述落盘图片只读例外外，一律改用等价的随会话工具完成。',
+  '- 随会话 MCP 工具由 DSH 审批和执行，结果会在当前 ACP prompt 内返回；isError=true 的拒绝/失败是权威结果，不要绕过审批或重复执行。',
+  '- ACP 权限拒绝可能发生在插件转交 DSH 之前。仅凭 Denied by user 或 pre-tool hook 文本，不能断言 DSH 全局禁用了工具，也不能建议关闭沙箱或审批。请明确报告拒绝来源尚未核实。',
 ].join('\n')
 
 export const HISTORY_NOTICE_TEXT = [
@@ -46,11 +47,6 @@ export const HISTORY_NOTICE_TEXT = [
 export const CURRENT_REQUEST_NOTICE_TEXT = [
   '当前需要回应的最新用户消息如下（以此为准，优先级高于上面的历史）。',
   '请直接回应它；只有它明确要求继续时，才续做历史里未完成的工作。',
-].join('\n')
-
-export const MID_TURN_CURRENT_REQUEST_NOTICE_TEXT = [
-  '当前需要完成的最新用户请求如下；上文该条用户消息之后已包含本轮前序步骤完成的工具调用与结果。',
-  '请直接基于本轮已有的工具结果继续完成当前请求，不要重复执行已经成功的工具调用。',
 ].join('\n')
 
 export type ImageReader = (ref: ImageAttachmentRef, signal?: AbortSignal) => Promise<StoredImageAttachment>
@@ -69,18 +65,18 @@ export function hasPriorConversation(messages: readonly RequestMessage[]): boole
   return messages.some((message) => message.role === 'assistant' || message.role === 'tool')
 }
 
+/**
+ * 判断消息历史里是否存在归属当前 provider 的已交付回复。
+ *
+ * - 若老会话此前全部回复都来自其它 provider（例如 DeepSeek / Qwenwork），首次切入
+ *   Antigravity ACP 时本地不可能存在 ACP 映射，应返回 `false` 让协调器平滑 `reset-fresh`；
+ * - 若已有当前 provider 的回复（或无 provider 标注的历史/测试消息），返回 `true` 继续走映射恢复校验。
+ */
 function matchesOwnedProvider(candidate: unknown, provider: string | readonly string[]): boolean {
-  if (typeof candidate !== 'string' || candidate === '') return false
-  return Array.isArray(provider) ? provider.includes(candidate) : candidate === provider
+  return typeof candidate === 'string' && candidate !== ''
+    && (Array.isArray(provider) ? provider.includes(candidate) : candidate === provider)
 }
 
-/**
- * 判断消息历史里是否存在归属当前 provider（或同一账号关联的 `antigravityRoute`，如 `agy-<slug>`）的已交付回复。
- *
- * - 若老会话此前全部回复都来自其它 provider（例如 DeepSeek / Qwenwork 或另一条 `agy-*` 账号路由），首次切入
- *   当前 Antigravity 路由时本地不可能存在匹配的 ACP 映射，应返回 `false` 让协调器平滑 `reset-fresh`；
- * - 若已有当前 provider/route 的回复（或无 provider 标注的历史/测试消息），返回 `true` 继续走映射恢复校验。
- */
 export function hasPriorProviderConversation(
   messages: readonly RequestMessage[],
   provider: string | readonly string[],
@@ -98,7 +94,7 @@ export function hasPriorProviderConversation(
 }
 
 /**
- * 最近一条 assistant 回复是否**明确**来自其它 provider（`source.provider` 为非空字符串且不属于当前 provider/route）。
+ * 最近一条 assistant 回复是否**明确**来自其它 provider（`source.provider` 为非空字符串且不等于当前 provider）。
  *
  * 用于 Gemini → 其它 provider → Gemini 的切回：期间 ACP 会话从未看到外部回复，即使映射缺失也可以安全
  * `reset-fresh` 冷重放。来源不明（无 source / 空 provider）一律返回 `false`，保留原有不可恢复保护。
@@ -146,12 +142,11 @@ export function latestUserRequest(messages: readonly RequestMessage[]): RequestM
   return undefined
 }
 
-// A tool-call block is enough: a missing result is not evidence that nothing happened.
 export function currentRequestHasToolActivity(messages: readonly RequestMessage[]): boolean {
   for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i]!
-    if (m.role === 'tool' || (m.role === 'assistant' && m.content.some(b => b.type === 'tool-call'))) return true
-    if (isUserTaskInput(m)) break
+    const message = messages[i]!
+    if (message.role === 'tool' || (message.role === 'assistant' && message.content.some(block => block.type === 'tool-call'))) return true
+    if (isUserTaskInput(message)) break
   }
   return false
 }
@@ -159,9 +154,6 @@ export function currentRequestHasToolActivity(messages: readonly RequestMessage[
 export function currentRequestBlock(messages: readonly RequestMessage[]): ContentBlock | undefined {
   const latest = latestUserRequest(messages)
   if (!latest) return undefined
-  const latestIdx = messages.lastIndexOf(latest)
-  const hasInProgressSteps = latestIdx >= 0
-    && messages.slice(latestIdx + 1).some((message) => message.role === 'assistant' || message.role === 'tool')
   const parts: string[] = []
   for (const block of latest.content) {
     if (block.type === 'text') parts.push(block.text)
@@ -171,18 +163,20 @@ export function currentRequestBlock(messages: readonly RequestMessage[]): Conten
   const body = parts.join('\n').trim()
   return textBlock([
     CURRENT_REQUEST_OPEN,
-    hasInProgressSteps ? MID_TURN_CURRENT_REQUEST_NOTICE_TEXT : CURRENT_REQUEST_NOTICE_TEXT,
+    CURRENT_REQUEST_NOTICE_TEXT,
     body === '' ? '（本条消息没有文本内容）' : body,
     CURRENT_REQUEST_CLOSE,
   ].join('\n'))
 }
 
-function buildHeaderBlocks(system: string | undefined): ContentBlock[] {
+function buildHeaderBlocks(system: string | undefined, tools: readonly ToolSchema[]): ContentBlock[] {
   const blocks: ContentBlock[] = []
   if (system !== undefined && system !== '') {
     blocks.push(textBlock(`${SYSTEM_OPEN}${system}${SYSTEM_CLOSE}`))
   }
   blocks.push(textBlock(`${POLICY_OPEN}${TOOL_POLICY_TEXT}${POLICY_CLOSE}`))
+  const signatures = renderToolSignatures(tools)
+  if (signatures) blocks.push(textBlock(`${SIGNATURES_OPEN}${signatures}${SIGNATURES_CLOSE}`))
   return blocks
 }
 
@@ -270,35 +264,12 @@ function droppedMarker(count: number): RequestMessage {
   } as unknown as RequestMessage
 }
 
-// [antigravity-acp 2026-12-08 -06:00] Restart replay with two full runtime snapshots
-// evicted the original request first. Only a later host snapshot supersedes an older
-// one; quoted reminder text, maintenance instructions and deltas are not snapshots.
-function isRuntimeSnapshot(message: RequestMessage): boolean {
-  const source = message.source as { kind?: string; form?: string } | undefined
-  return message.role === 'user' && source?.kind === 'runtime-context' && source.form === 'snapshot'
-}
-
-// [dsh-bundle-antigravity-acp 2026-12-08 -06:00] 现象：宿主维护重启投递 `maintenance` 续办消息后触发
-// 150KB 冷重放裁剪，`fitMessagesToBudget` 在缩减本轮旧工具结果之前就从 index=0 整条丢弃全部更早消息，
-// 把原始任务需求（`agent-message`/`user`）与各轮用户反馈一并裁掉，导致连续多次重启后每次都失去任务范围并
-// 反复翻查历史事件日志。选择：先缩减当前请求前后的非末条工具结果，再优先丢弃中间工具/助手/宿主上下文及旧
-// 续办提示，保留实质任务与反馈消息；仅当实质消息本身仍超预算时才从最旧回退裁剪以守住 150KB 硬上限。
-// 验证：临时回归用例覆盖 150KB 重启冷重放（原始转交需求 + 用户反馈 + 80 条中间步骤 + 30 条本轮工具结果）
-// 及超大用户粘贴硬上限边界，外加仓库 `typecheck`、`build` 与 `session-core.test.ts`。
-const CONTINUATION_TASK_KINDS = new Set(['maintenance', 'goal', 'retry'])
-
-function isSubstantiveTaskInput(message: RequestMessage): boolean {
-  if (!isUserTaskInput(message)) return false
-  const kind = messageSourceKind(message)
-  return kind === undefined || !CONTINUATION_TASK_KINDS.has(kind)
-}
-
 /**
  * 在字节预算内挑选要重放的消息：
- * 1. 优先省略已被后续完整快照替换的运行环境，再按需缩短「当前请求之前」及「本轮较早（非末条）」的工具结果；
- * 2. 仍超出则从最旧开始优先省略当前请求之前的中间步骤（助手、工具、宿主上下文、旧续办提示），保留实质任务与反馈输入；
- * 3. 仍超出再按硬预算从最旧回退省略剩余非 system 消息，并插入一条省略说明。
- * 系统消息、最新用户请求及其后的 assistant 消息与末条工具结果永不丢弃；短对话原样返回。
+ * 1. 先把「当前请求之前」的工具结果从最旧开始替换为显式省略标记；
+ * 2. 仍超出则从最旧开始整条省略当前请求之前的非 system 消息，并插入一条省略说明；
+ * 3. 仍超出再省略当前请求之后（本轮）较早的工具结果，最后一条工具结果保留。
+ * 系统消息、最新用户请求及其后的 assistant 消息永不丢弃；短对话原样返回。
  */
 export function fitMessagesToBudget(
   messages: readonly RequestMessage[],
@@ -315,20 +286,7 @@ export function fitMessagesToBudget(
   const working: (RequestMessage | undefined)[] = [...messages]
   const workingSizes = [...sizes]
   let total = originalBytes
-  let dropped = 0
-  const drop = (index: number): void => {
-    total -= workingSizes[index] ?? 0
-    working[index] = undefined
-    dropped += 1
-  }
-  const markerBytes = (): number => dropped ? utf8Bytes(encodeMessage(droppedMarker(dropped))) : 0
-  const overBudget = (): boolean => total + markerBytes() > budget
-
-  const newestSnapshot = messages.findLastIndex(isRuntimeSnapshot)
-  for (let i = 0; i < newestSnapshot && overBudget(); i += 1) {
-    const message = messages[i]
-    if (message && isRuntimeSnapshot(message)) drop(i)
-  }
+  const markerBytes = utf8Bytes(encodeMessage(droppedMarker(9999)))
 
   const elide = (index: number): void => {
     const message = working[index]
@@ -342,26 +300,23 @@ export function fitMessagesToBudget(
     report.elidedToolResults += 1
   }
 
-  for (let index = 0; index < latestIndex && overBudget(); index += 1) elide(index)
+  for (let index = 0; index < latestIndex && total > budget; index += 1) elide(index)
+
+  let dropped = 0
+  for (let index = 0; index < latestIndex && total + (dropped > 0 ? markerBytes : 0) > budget; index += 1) {
+    const message = working[index]
+    if (!message || message.role === 'system') continue
+    total -= workingSizes[index] ?? 0
+    working[index] = undefined
+    dropped += 1
+  }
+  if (dropped > 0) total += markerBytes
 
   let lastTool = -1
   for (let index = messages.length - 1; index > latestIndex; index -= 1) {
     if (messages[index]?.role === 'tool') { lastTool = index; break }
   }
-  for (let index = latestIndex + 1; index < lastTool && overBudget(); index += 1) elide(index)
-
-  for (let index = 0; index < latestIndex && overBudget(); index += 1) {
-    const message = working[index]
-    if (!message || message.role === 'system' || isSubstantiveTaskInput(message)) continue
-    drop(index)
-  }
-
-  for (let index = 0; index < latestIndex && overBudget(); index += 1) {
-    const message = working[index]
-    if (!message || message.role === 'system') continue
-    drop(index)
-  }
-  total += markerBytes()
+  for (let index = latestIndex + 1; index < lastTool && total > budget; index += 1) elide(index)
 
   const result: RequestMessage[] = []
   let markerInserted = false
@@ -383,10 +338,10 @@ export function fitMessagesToBudget(
 export async function buildFullPrompt(
   system: string | undefined,
   messages: readonly RequestMessage[],
-  _tools: readonly ToolSchema[],
+  tools: readonly ToolSchema[],
   options: FullPromptOptions,
 ): Promise<ContentBlock[]> {
-  const content = buildHeaderBlocks(system)
+  const content = buildHeaderBlocks(system, tools)
   if (hasPriorConversation(messages)) {
     content.push(textBlock(`${HISTORY_OPEN}${HISTORY_NOTICE_TEXT}${HISTORY_CLOSE}`))
   }
@@ -409,21 +364,11 @@ export async function buildDeltaPrompt(
   return content
 }
 
-/**
- * [antigravity-acp team 2026-12-07 -06:00] 原会话上游瞬态错误自动重试续发提示。
- *
- * 现象：已接收本步输入的 ACP prompt 有时以 `⚠ ...` 上游通告与 `end_turn` 结束。
- * 证据：见 docs/claims.md 中的上游错误通告记录。
- * 为什么需要：复用原 ACP sessionId 重试时，本步增量消息或工具回包已写入 agy 轨迹，不能重复发送原消息体，
- * 也不能冷重放丢掉缓存，需要一条最小续发指令驱动模型继续产出本步回复或下一步工具调用。
- * 选择：以 `<dsh-transient-retry>` 显式包裹最小指令，明确禁止提及瞬态错误与重复执行已成功工具。
- * 验证：离线 ACP/MCP 回归验证工具续轮与复用首步在同一会话恢复。
- */
 export function buildTransientRetryPrompt(afterTools = false): ContentBlock[] {
   const notice = afterTools
-    ? '这是工具回包后的自动续接。只按现有证据答复；结果可能仍未确定。可查询工具目录，但不要派发宿主工具。如果确实需要新操作，说明下一步，不要声称已经执行。'
-    : TRANSIENT_RETRY_NOTICE_TEXT
-  return [textBlock(`${TRANSIENT_RETRY_OPEN}\n${notice}\n${TRANSIENT_RETRY_CLOSE}`)]
+    ? '这是工具回包后的自动续接。只按现有证据继续当前请求，已回填的工具结果不得重复执行；如需新的工具操作，沿用 DSH 原有审批与执行链，不要声称未经回传的操作已经执行。'
+    : '上一次上游请求发生了可重试的瞬态错误，未产生有效回复。请仅重试当前请求，不要重复已经执行的工具操作。'
+  return [textBlock(`<dsh-transient-retry>\n${notice}\n</dsh-transient-retry>`)]
 }
 
 export async function buildToolResultContent(
@@ -431,12 +376,14 @@ export async function buildToolResultContent(
   options: ImageContentOptions,
 ): Promise<CallToolResult['content']> {
   const content: CallToolResult['content'] = []
+  let hasImage = false
   for (const block of blocks) {
     if (options.signal?.aborted) throw new LlmError('图像读取已取消', 'AGY_ABORTED')
     if (block.type === 'image') {
       const image = await imageContent(block, options)
       if (image.type === 'image') {
         content.push({ type: 'image', data: image.data, mimeType: image.mimeType })
+        hasImage = true
       } else if (image.type === 'text') {
         content.push({ type: 'text', text: image.text })
       }
@@ -446,6 +393,7 @@ export async function buildToolResultContent(
       throw new LlmError(`工具结果包含尚不支持的内容类型：${block.type}`, 'AGY_UNSUPPORTED_CONTENT')
     }
   }
+  if (hasImage) content.push({ type: 'text', text: OFFLOADED_MEDIA_HINT_TEXT })
   return content
 }
 
@@ -465,6 +413,7 @@ export async function buildMidTurnHostContent(
     type: 'text',
     text: `${MID_TURN_EVENTS_OPEN}\n${MID_TURN_EVENTS_NOTICE_TEXT}\n${encoded}\n${MID_TURN_EVENTS_CLOSE}`,
   }]
+  let hasImage = false
   for (const message of messages) {
     for (const block of message.content) {
       if (options.signal?.aborted) throw new LlmError('图像读取已取消', 'AGY_ABORTED')
@@ -472,6 +421,7 @@ export async function buildMidTurnHostContent(
         const image = await imageContent(block, options)
         if (image.type === 'image') {
           content.push({ type: 'image', data: image.data, mimeType: image.mimeType })
+          hasImage = true
         } else if (image.type === 'text') {
           content.push({ type: 'text', text: image.text })
         }
@@ -480,5 +430,6 @@ export async function buildMidTurnHostContent(
       }
     }
   }
+  if (hasImage) content.push({ type: 'text', text: OFFLOADED_MEDIA_HINT_TEXT })
   return content
 }

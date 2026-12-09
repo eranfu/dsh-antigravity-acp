@@ -1,9 +1,12 @@
 /**
- * ACP 权限请求识别（仅放行私有 MCP 桥的 2 个固定入口）与固定词表脱敏诊断。
+ * ACP 权限请求识别（私有 MCP 桥放行、Issue #13 offload 图片窄白名单）与固定词表脱敏诊断。
+ * 合并原 permission-handoff.ts 与 permission-diagnostic.ts。
  */
+import { realpathSync } from 'node:fs'
+import { isAbsolute, join, normalize, relative, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import type { RequestPermissionRequest } from '@agentclientprotocol/sdk'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
-import { BRIDGE_DISCOVER_TOOL_NAME, BRIDGE_EXPOSED_TOOL_SCHEMAS } from './tool-args.js'
 
 const TOOL_KINDS = new Set(['read', 'edit', 'delete', 'move', 'search', 'execute', 'think', 'fetch', 'switch_mode', 'other'])
 const OPTION_KINDS = ['allow_once', 'allow_always', 'reject_once', 'reject_always'] as const
@@ -16,55 +19,46 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined
 }
 
-function stripBridgePrefix(candidate: string, serverName: string): string | undefined {
-  const prefix = `mcp_${serverName}_`
-  if (!candidate.startsWith(prefix)) return undefined
-  const rest = candidate.slice(prefix.length)
-  const hashed = SCOPED_HASH_PREFIX_RE.exec(rest)
-  return hashed ? hashed[1] : rest
-}
-
 /**
- * 匹配 `agy 1.5+` 暴露给模型的私有 MCP 桥固定工具入口：
+ * 匹配 `agy 1.5+` 暴露给模型的私有 MCP 桥工具名：
  * - `mcp_<serverName>_<tool>`（单会话默认）
  * - `mcp_<serverName>_<8位hex>_<tool>`（多会话隔离哈希后缀）
  */
 function matchBridgePrefixedTool(
   candidate: string,
   serverName: string,
-  allowedTools: readonly ToolSchema[],
+  tools: readonly ToolSchema[],
 ): ToolSchema | undefined {
   const prefix = `mcp_${serverName}_`
   if (!candidate.startsWith(prefix)) return undefined
   const rest = candidate.slice(prefix.length)
-  const direct = allowedTools.find((item) => item.name === rest)
+  const direct = tools.find((item) => item.name === rest)
   if (direct) return direct
   const hashed = SCOPED_HASH_PREFIX_RE.exec(rest)
   if (!hashed) return undefined
-  return allowedTools.find((item) => item.name === hashed[1])
+  return tools.find((item) => item.name === hashed[1])
 }
 
 function matchBridgeTitle(
   title: string | null | undefined,
   serverName: string,
-  allowedTools: readonly ToolSchema[],
+  tools: readonly ToolSchema[],
 ): ToolSchema | undefined {
   if (!title || !title.startsWith('Run ')) return undefined
-  return matchBridgePrefixedTool(title.slice(4), serverName, allowedTools)
+  return matchBridgePrefixedTool(title.slice(4), serverName, tools)
 }
 
 export function parsePermissionHandoff(
   request: RequestPermissionRequest,
-  context: { sessionId: string; serverName: string },
+  context: { sessionId: string; serverName: string; tools: readonly ToolSchema[] },
 ): { name: string; arguments: string } | undefined {
   if (request.sessionId !== context.sessionId || !request.toolCall.toolCallId) return undefined
-  const allowedTools = BRIDGE_EXPOSED_TOOL_SCHEMAS
   const input = asRecord(request.toolCall.rawInput) ?? {}
   const name = request.toolCall.name
 
   const matched = name != null
-    ? matchBridgePrefixedTool(name, context.serverName, allowedTools)
-    : matchBridgeTitle(request.toolCall.title, context.serverName, allowedTools)
+    ? matchBridgePrefixedTool(name, context.serverName, context.tools)
+    : matchBridgeTitle(request.toolCall.title, context.serverName, context.tools)
   if (!matched) return undefined
   return { name: matched.name, arguments: JSON.stringify(input) }
 }
@@ -115,22 +109,9 @@ export function isBridgeMcpToolCallUpdate(update: unknown, serverName: string): 
   return false
 }
 
-/** 判断 ACP `tool_call` 通知是否为桥本地只读发现入口 `dsh_discover_tools`。 */
-export function isBridgeDiscoverToolCallUpdate(update: unknown, serverName: string): boolean {
-  const rec = asRecord(update)
-  if (!rec) return false
-  const name = typeof rec.name === 'string' ? rec.name : undefined
-  if (name && stripBridgePrefix(name, serverName) === BRIDGE_DISCOVER_TOOL_NAME) return true
-  const title = typeof rec.title === 'string' ? rec.title : undefined
-  if (title && title.startsWith('Run ') && stripBridgePrefix(title.slice(4), serverName) === BRIDGE_DISCOVER_TOOL_NAME) {
-    return true
-  }
-  return false
-}
-
 export function describePermissionRequest(
   request: RequestPermissionRequest,
-  context: { sessionId: string; serverName: string },
+  context: { sessionId: string; serverName: string; toolNames: readonly string[] },
 ) {
   const call = request.toolCall
   const autoReview = extractAutoReviewMeta(call._meta) ?? extractAutoReviewMeta(request._meta)
@@ -152,3 +133,113 @@ export function describePermissionRequest(
 }
 
 export type PermissionDiagnostic = ReturnType<typeof describePermissionRequest>
+
+const NATIVE_MEDIA_READ_TOOLS = new Set(['read_file', 'view_file'])
+const MEDIA_PATH_FIELDS = ['Path', 'path', 'file_path', 'filePath', 'AbsolutePath', 'absolute_path'] as const
+const OFFLOADED_MEDIA_TAIL_RE = /(?:^|\/)brain\/([^/]+)\/\.system_generated\/steps\/\d+\/media_\d+(?:_[0-9a-f]+)?\.(?:png|jpe?g|webp|gif)$/i
+
+function stripFileScheme(raw: string): string | undefined {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.includes('\0')) return undefined
+  if (!/^file:\/\//i.test(trimmed)) return trimmed
+  let out: string
+  try {
+    out = fileURLToPath(trimmed)
+  } catch {
+    out = decodeURIComponent(trimmed.replace(/^file:\/\//i, ''))
+  }
+  const winDrive = /^\/([A-Za-z]:[\\/].*)$/.exec(out)
+  return winDrive ? winDrive[1]! : out
+}
+
+function hasParentTraversal(rawPath: string): boolean {
+  return rawPath.split(/[\\/]+/).includes('..')
+}
+
+function toPosixComparable(pathText: string): string {
+  const unified = pathText.replace(/\\/g, '/')
+  return /^[A-Za-z]:\//.test(unified) ? unified.toLowerCase() : unified
+}
+
+function resolveForContainment(rawPath: string): string {
+  try {
+    return realpathSync(rawPath)
+  } catch {
+    return /^[A-Za-z]:[\\/]/.test(rawPath) ? rawPath : resolve(rawPath)
+  }
+}
+
+function isInsideBrainSteps(
+  resolvedTarget: string,
+  sessionId: string,
+  allowedBrainRoots: readonly string[],
+): boolean {
+  if (allowedBrainRoots.length === 0) return true
+  const targetComparable = toPosixComparable(resolvedTarget)
+  for (const root of allowedBrainRoots) {
+    const resolvedRoot = resolveForContainment(root)
+    const expectedSteps = join(resolvedRoot, sessionId, '.system_generated', 'steps')
+    if (/^[A-Za-z]:[\\/]/.test(resolvedRoot) || /^[A-Za-z]:[\\/]/.test(resolvedTarget)) {
+      const prefix = `${toPosixComparable(expectedSteps).replace(/\/+$/, '')}/`
+      if (targetComparable.startsWith(prefix)) return true
+      continue
+    }
+    const rel = relative(normalize(expectedSteps), normalize(resolvedTarget))
+    if (rel.length > 0 && !rel.startsWith('..') && !isAbsolute(rel)) return true
+  }
+  return false
+}
+
+/**
+ * 四重锁死极窄白名单（Issue #13）：当且仅当本回合已向 `agy` 回传过工具图片时，
+ * 允许 `agy` 原生只读 `read_file` / `view_file` 读取当前账号当前会话刚落盘的
+ * `.../brain/<sessionId>/.system_generated/steps/<N>/media_<I>.<ext>` 图片文件。
+ */
+export function matchOffloadedMediaRead(
+  request: RequestPermissionRequest,
+  context: {
+    sessionId: string
+    hasDeliveredImage: boolean
+    allowedBrainRoots?: readonly string[]
+  },
+): string | undefined {
+  if (!context.hasDeliveredImage) return undefined
+  if (request.sessionId !== context.sessionId || !request.toolCall.toolCallId) return undefined
+  const name = request.toolCall.name
+  if (typeof name !== 'string' || !NATIVE_MEDIA_READ_TOOLS.has(name)) return undefined
+  const kind = request.toolCall.kind
+  if (kind != null && kind !== 'read') return undefined
+
+  const input = asRecord(request.toolCall.rawInput)
+  const candidates: string[] = []
+  if (input) {
+    for (const field of MEDIA_PATH_FIELDS) {
+      const value = input[field]
+      if (typeof value === 'string' && value.trim().length > 0) candidates.push(value)
+    }
+  }
+  const locations = request.toolCall.locations
+  if (Array.isArray(locations)) {
+    for (const loc of locations) {
+      if (loc && typeof loc.path === 'string' && loc.path.trim().length > 0) {
+        candidates.push(loc.path)
+      }
+    }
+  }
+  if (candidates.length === 0) return undefined
+
+  let canonicalFirst: string | undefined
+  for (const raw of candidates) {
+    const stripped = stripFileScheme(raw)
+    if (!stripped || hasParentTraversal(stripped)) return undefined
+    const resolved = resolveForContainment(stripped)
+    const posix = resolved.replace(/\\/g, '/')
+    const matched = OFFLOADED_MEDIA_TAIL_RE.exec(posix)
+    if (!matched || matched[1] !== context.sessionId) return undefined
+    if (!isInsideBrainSteps(resolved, context.sessionId, context.allowedBrainRoots ?? [])) return undefined
+    const comparable = toPosixComparable(resolved)
+    if (canonicalFirst === undefined) canonicalFirst = comparable
+    else if (canonicalFirst !== comparable) return undefined
+  }
+  return stripFileScheme(candidates[0]!)
+}

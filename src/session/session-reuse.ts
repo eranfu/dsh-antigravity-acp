@@ -98,11 +98,17 @@ export function reusableSessionKey(options: Pick<GenerateOptions, 'sessionId' | 
  * 唯一路由指纹：只覆盖建会话后不可热改的维度（provider / model / effort / system）。
  * 工具目录刻意不参与。
  */
+function requestedRoute(options: unknown): string | undefined {
+  if (!options || typeof options !== 'object') return undefined
+  const value = (options as Record<string, unknown>).antigravityRoute
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
+}
+
 export function routeFingerprint(
   options: Pick<GenerateOptions, 'provider' | 'model' | 'reasoningEffort' | 'system'>,
 ): string {
   return createHash('sha256').update(stableJson({
-    provider: options.provider,
+    provider: requestedRoute(options) ?? options.provider,
     model: options.model,
     effort: options.reasoningEffort?.toString(),
     system: options.system ?? '',
@@ -119,7 +125,7 @@ export function routeBaseFingerprint(
   options: Pick<GenerateOptions, 'provider' | 'model' | 'system'>,
 ): string {
   return createHash('sha256').update(stableJson({
-    provider: options.provider,
+    provider: requestedRoute(options) ?? options.provider,
     model: options.model,
     system: options.system ?? '',
   })).digest('hex')
@@ -136,7 +142,7 @@ export function routeSystemFingerprint(
   options: Pick<GenerateOptions, 'provider' | 'system'>,
 ): string {
   return createHash('sha256').update(stableJson({
-    provider: options.provider,
+    provider: requestedRoute(options) ?? options.provider,
     system: options.system ?? '',
   })).digest('hex')
 }

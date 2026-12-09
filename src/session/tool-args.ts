@@ -1,71 +1,8 @@
 /**
- * 纯 2 入口动态工具发现（`dsh_discover_tools` + `dsh_call_tool`）、
- * 实时工具参数签名渲染与必填参数预检（纯函数，无 IO，零派生名单）。
- *
- * 唯一真源：所有查询与调用直接读取 DSH 每步传入的实时 `options.tools` 数组，
- * 不维护任何静态签名表、核心直出白名单或直调/折叠切分子集。
+ * 工具参数签名渲染、参数预检与暴露预算规划（纯函数，无 IO）。
  */
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
-
-export const BRIDGE_DISCOVER_TOOL_NAME = 'dsh_discover_tools'
-export const BRIDGE_CALL_TOOL_NAME = 'dsh_call_tool'
-
-/**
- * 标记为 `antigravity/alwaysLoad: true` 以确保 `agy 1.5+` 始终将桥的 2 个固定入口作为 Eager 工具加载。
- */
-export const MCP_TOOL_ALWAYS_LOAD_META = { 'antigravity/alwaysLoad': true } as const
-
-export const BRIDGE_DISCOVER_TOOL_SCHEMA: ToolSchema = {
-  name: BRIDGE_DISCOVER_TOOL_NAME,
-  description:
-    'Discover available DSH tools in the current session in real time from the live host tool table (runs locally in bridge memory without a host round-trip). '
-    + 'Call with no arguments to list all currently available tools (name, purpose summary, and parameter signature); '
-    + 'pass `query` to search tools by keyword(s); '
-    + 'pass `names` to fetch the verbatim, untruncated original description and full JSON Schema for one or more tools in a single batch.',
-  parameters: {
-    type: 'object',
-    properties: {
-      query: {
-        type: 'string',
-        description:
-          'Optional keyword(s) to search live DSH tool names, parameter names, and descriptions (case-insensitive; space-separated terms match any term and rank best matches first).',
-      },
-      names: {
-        type: 'array',
-        items: { type: 'string' },
-        description:
-          'Optional list of exact DSH tool names to inspect. Returns the complete, untruncated description and original JSON Schema for all requested tools in one batch.',
-      },
-    },
-  },
-}
-
-export const BRIDGE_CALL_TOOL_SCHEMA: ToolSchema = {
-  name: BRIDGE_CALL_TOOL_NAME,
-  description:
-    'Invoke any currently available DSH tool by its exact name from `dsh_discover_tools`. '
-    + 'Validates required parameters against the live DSH tool definition and unwraps the call transparently to DSH for approval and execution.',
-  parameters: {
-    type: 'object',
-    properties: {
-      name: {
-        type: 'string',
-        description: 'Exact DSH tool name discovered via `dsh_discover_tools`.',
-      },
-      arguments: {
-        type: 'object',
-        description: 'JSON object matching the target DSH tool parameters (omit or pass {} for parameterless tools).',
-      },
-    },
-    required: ['name'],
-  },
-}
-
-/** MCP 桥对 `agy` 固定且唯一暴露的 2 个工具定义。 */
-export const BRIDGE_EXPOSED_TOOL_SCHEMAS: readonly ToolSchema[] = [
-  BRIDGE_DISCOVER_TOOL_SCHEMA,
-  BRIDGE_CALL_TOOL_SCHEMA,
-]
+import { sanitizeToolSchema } from './tool-schema.js'
 
 export interface ToolArgumentIssues {
   missing: string[]
@@ -75,7 +12,6 @@ export interface ToolArgumentIssues {
 const MAX_ENUM_VALUES = 6
 const MAX_UNION_PARTS = 4
 const MAX_PATTERN_CHARS = 48
-const DIRECTORY_SUMMARY_MAX_CHARS = 160
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -186,6 +122,33 @@ export function renderToolSignature(tool: ToolSchema): string {
   return `${tool.name}(${parts.join(', ')})`
 }
 
+export function renderToolSignatures(
+  tools: readonly ToolSchema[],
+  options?: { maxBytes?: number; hardBudgetBytes?: number; perToolOverheadBytes?: number },
+): string | undefined {
+  if (tools.length === 0) return undefined
+  const plan = planExposedTools(tools, options)
+  const routedSet = new Set(plan.routedNames)
+  const header = [
+    '随会话工具的参数签名（参数名必须与此逐字一致）：',
+    '- 工具在 agent 侧的名字是 `mcp_dsh-tools_<会话后缀>_<短名>`（以 agent 声明的工具列表为准）；下面按短名列出，参数形状相同。',
+    '- 若 agent 的工具声明还包含额外参数（例如 toolSummary），按声明一并提供；那类参数属于 agent 自己的元数据，不会转交给 DSH。',
+    '- 不带 ? 的参数是必填项，不得省略；带 ? 的是可选项。',
+    '- 不要沿用 agy 原生工具的参数名（如 path / AbsolutePath / CommandLine），也不要自造别名。',
+    '- 调用前先对照签名补齐全部必填参数；说明类必填参数（如 description）也必须提供。',
+  ]
+  if (routedSet.size > 0) {
+    header.push(
+      `- 标有 \`[via ${BRIDGE_ROUTER_TOOL_NAME}]\` 的工具已收口至统一路由工具 \`mcp_dsh-tools_<会话后缀>_${BRIDGE_ROUTER_TOOL_NAME}\`，调用时传入 \`{ "name": "<短名>", "arguments": { ... } }\`；未标注的工具照常直接调用。`,
+      `- 若需查看任意工具（含被压缩或已收口工具）未压缩的完整说明与参数约束，调用 \`mcp_dsh-tools_<会话后缀>_${BRIDGE_ROUTER_TOOL_NAME}\` 传入 \`{ "name": "<短名>", "describe": true }\`（桥侧本地即时返回，不执行工具）。`,
+    )
+  }
+  return [
+    ...header,
+    ...tools.map((tool) => `- ${renderToolSignature(tool)}${routedSet.has(tool.name) ? ` [via ${BRIDGE_ROUTER_TOOL_NAME}]` : ''}`),
+  ].join('\n')
+}
+
 export function inspectToolArguments(tool: Pick<ToolSchema, 'parameters'>, args: unknown): ToolArgumentIssues {
   const input = asRecord(args) ?? {}
   const properties = asRecord(asRecord(tool.parameters)?.properties)
@@ -198,20 +161,234 @@ export function safeKeyNames(keys: readonly string[], limit = 8): string[] {
   return keys.filter((key) => /^[A-Za-z_][\w.-]{0,39}$/.test(key)).slice(0, limit)
 }
 
-/** 渲染单个 DSH 工具一字未裁的原始完整说明与完整 JSON Schema。 */
+/**
+ * `agy 1.5+` 对暴露给模型的 MCP 工具存在全局 `20,000` customization tokens 上限
+ * （`ceil(utf8Bytes / 3)`，且每工具附加 ~340 B 的 `toolSummary` 与前缀开销）以及 64 字符全名上限。
+ *
+ * 采用「Schema 清洗 + 固定截断阶梯 + 单一溢出路由 `dsh_call_tool`」策略：
+ * 1. 先经 `sanitizeToolSchema` 完成 RE2 / `items` / `$ref` 兼容性清洗；
+ * 2. 短名超 41 字符（加最坏前缀 >64 字符）或含非法字符的工具无条件收口至 `dsh_call_tool`；
+ * 3. 若总估算超预算，按固定阶梯（240 B → 96 B → 0 B）裁剪描述；
+ * 4. 若仍超出硬阈值，按 `deferLoading → mcp__* → 非核心` 将长尾工具收口至 `dsh_call_tool`，
+ *    并为留下的核心直出工具重新放宽描述阶梯。
+ */
+export const BRIDGE_ROUTER_TOOL_NAME = 'dsh_call_tool'
+/** `agy 1.5.25` 强制校验 MCP 工具全名不超过 64 字符且仅含合法标识符字符。 */
+export const MCP_TOOL_MAX_FULL_NAME_LEN = 64
+/** 私有桥最坏前缀 `mcp_dsh-tools_<8位hex>_` 占 23 字符，剩余短名安全上限 41 字符。 */
+export const MCP_BRIDGE_MAX_PREFIX_LEN = 23
+export const MCP_TOOL_MAX_SHORT_NAME_LEN = MCP_TOOL_MAX_FULL_NAME_LEN - MCP_BRIDGE_MAX_PREFIX_LEN
+const MCP_DIRECT_TOOL_NAME_RE = /^[A-Za-z0-9_.-]+$/
+
+/** 判断工具短名加上最坏前缀后是否超长（>64 字符）或含非法字符，须强制收口至 `dsh_call_tool`。 */
+export function requiresRouterForNameSafety(name: string): boolean {
+  return name.length === 0 || name.length > MCP_TOOL_MAX_SHORT_NAME_LEN || !MCP_DIRECT_TOOL_NAME_RE.test(name)
+}
+
+export const MCP_TOOLS_SAFE_BUDGET_BYTES = 40_000
+export const MCP_TOOLS_HARD_BUDGET_BYTES = 46_000
+export const MCP_TOOL_OVERHEAD_BYTES = 340
+export const MCP_TOOLS_MIN_BUDGET_BYTES = 10_000
+export const MIN_TEXT_BYTES = 24
+export const MCP_TOOL_ALWAYS_LOAD_META: Readonly<Record<string, unknown>> = Object.freeze({
+  'antigravity/alwaysLoad': true,
+})
+
+const COMPACT_STEPS: ReadonlyArray<{ readonly toolDesc: number; readonly propDesc: number }> = [
+  { toolDesc: 360, propDesc: 240 },
+  { toolDesc: 160, propDesc: 96 },
+  { toolDesc: 0, propDesc: 0 },
+]
+
+/** 高频核心工具：溢出路由时最后才考虑折叠，优先保留为一等直出工具。 */
+const CORE_DIRECT_TOOL_NAMES = new Set([
+  'bash', 'read', 'write', 'edit', 'glob', 'grep', 'read_image',
+  'ask_user_question', 'subagent', 'subagent_fork', 'list_agents', 'send_message', 'wait_agent',
+  'web_search', 'web_fetch', 'working_directory', 'present',
+  'job_list', 'job_output', 'job_kill',
+  'plugin_manager', 'workflow',
+  'schedule_create', 'schedule_edit', 'schedule_list', 'schedule_view',
+  'memory_read', 'memory_search', 'memory_remember', 'memory_update',
+  'timeline_tree', 'timeline_tasks', 'timeline_read', 'timeline_pull', 'timeline_reply',
+  'create_goal', 'get_goal', 'update_goal',
+])
+
+export interface ToolBudgetOptions {
+  maxBytes?: number
+  hardBudgetBytes?: number
+  perToolOverheadBytes?: number
+  /** 为 `false` 时关闭溢出路由，仅执行 Schema 清洗与二分水位压缩。默认 `true`。 */
+  allowOverflowRouter?: boolean
+}
+
+export interface ExposedToolsPlan {
+  readonly exposed: readonly ToolSchema[]
+  readonly routedNames: readonly string[]
+  readonly rawBytes: number
+  readonly exposedBytes: number
+  readonly estimatedAgyBytes: number
+  readonly estimatedAgyTokens: number
+  readonly compacted: boolean
+}
+
+function utf8Bytes(text: string): number {
+  return Buffer.byteLength(text, 'utf8')
+}
+
+/** `agy` customization 预算的精确 token 计费公式：`ceil(UTF-8 bytes / 3)`。 */
+export function agyTokens(text: string): number {
+  return Math.ceil(utf8Bytes(text) / 3)
+}
+
+/**
+ * 按 UTF-8 字节上限安全裁剪描述文本：
+ * - 先剥离末尾 `Examples?: ...` 块，能直接塞下则不加省略号；
+ * - 否则按完整码点截断并尽量收束在句末边界；
+ * - 若截断上限低于 `MIN_TEXT_BYTES`（24 B），直接返回 `undefined` 丢弃碎片。
+ */
+export function cutUtf8Text(text: string, maxBytes: number): string | undefined {
+  if (utf8Bytes(text) <= maxBytes) return text
+  const bare = text.replace(/\s*\bExamples?:[\s\S]*$/i, '').trimEnd()
+  if (bare.length > 0 && utf8Bytes(bare) <= maxBytes) return bare
+  if (maxBytes < MIN_TEXT_BYTES) return undefined
+  const ellipsisBytes = utf8Bytes('…')
+  const room = maxBytes - ellipsisBytes
+  if (room < 4) return undefined
+  const source = bare.length > 0 ? bare : text
+  let out = ''
+  let used = 0
+  for (const ch of source) {
+    const chBytes = utf8Bytes(ch)
+    if (used + chBytes > room) break
+    out += ch
+    used += chBytes
+  }
+  const stop = Math.max(
+    out.lastIndexOf('. '),
+    out.lastIndexOf('; '),
+    out.lastIndexOf('。'),
+    out.lastIndexOf('；'),
+  )
+  if (stop > out.length / 2) {
+    out = out.slice(0, stop + 1)
+  }
+  const trimmed = out.trimEnd()
+  return trimmed.length > 0 ? `${trimmed}…` : undefined
+}
+
+function walkSchemaWithCap(node: unknown, propCap: number): unknown {
+  if (node === null || typeof node !== 'object') return node
+  if (Array.isArray(node)) return node.map((item) => walkSchemaWithCap(item, propCap))
+  const out: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+    if (key === 'description' && typeof value === 'string') {
+      const next = propCap <= 0 ? undefined : cutUtf8Text(value, propCap)
+      if (next !== undefined) out.description = next
+      continue
+    }
+    out[key] = walkSchemaWithCap(value, propCap)
+  }
+  return out
+}
+
+function trimToolDescriptions(tool: ToolSchema, toolCap: number, propCap: number): ToolSchema {
+  return {
+    ...(tool.deferLoading ? { deferLoading: true as const } : {}),
+    name: tool.name,
+    description: toolCap <= 0 ? '' : (cutUtf8Text(tool.description, toolCap) ?? ''),
+    parameters: walkSchemaWithCap(tool.parameters, propCap) as ToolSchema['parameters'],
+  }
+}
+
+function serializedToolBytes(tool: ToolSchema): number {
+  return utf8Bytes(JSON.stringify(tool))
+}
+
+function serializedToolsBytes(tools: readonly ToolSchema[]): number {
+  return utf8Bytes(JSON.stringify(tools))
+}
+
+function estimatedAgyBytesFor(tools: readonly ToolSchema[], overhead: number): number {
+  return serializedToolsBytes(tools) + tools.length * overhead
+}
+
+function estimatedAgyTokensFor(tools: readonly ToolSchema[], overhead: number): number {
+  let tokens = 0
+  for (const tool of tools) {
+    tokens += Math.ceil((serializedToolBytes(tool) + overhead) / 3)
+  }
+  return tokens
+}
+
+function compactToBudget(
+  tools: readonly ToolSchema[],
+  maxBytes: number,
+  overhead: number,
+): { tools: readonly ToolSchema[]; compacted: boolean } {
+  if (tools.length === 0) return { tools, compacted: false }
+  const maxTokens = Math.floor(maxBytes / 3)
+  const schemaBudget = Math.max(MCP_TOOLS_MIN_BUDGET_BYTES, maxBytes - tools.length * overhead)
+  const fits = (list: readonly ToolSchema[]): boolean =>
+    estimatedAgyTokensFor(list, overhead) <= maxTokens
+    && estimatedAgyBytesFor(list, overhead) <= maxBytes
+    && serializedToolsBytes(list) <= schemaBudget
+
+  if (fits(tools)) return { tools, compacted: false }
+
+  let current: readonly ToolSchema[] = tools
+  for (const step of COMPACT_STEPS) {
+    current = tools.map((tool) => trimToolDescriptions(tool, step.toolDesc, step.propDesc))
+    if (fits(current)) return { tools: current, compacted: true }
+  }
+  return { tools: current, compacted: true }
+}
+
+export function buildRouterToolSchema(routedNames: readonly string[]): ToolSchema {
+  const preview = routedNames.slice(0, 10).join(', ')
+  const more = routedNames.length > 10 ? ` (+${routedNames.length - 10} more)` : ''
+  return {
+    name: BRIDGE_ROUTER_TOOL_NAME,
+    description: `Call any overflow DSH tool by exact short name (${routedNames.length} tools: ${preview}${more}), or set describe=true to inspect full uncompressed schema of any DSH tool. See <dsh-tool-signatures>.`,
+    parameters: {
+      type: 'object',
+      properties: {
+        name: {
+          type: 'string',
+          description: 'Exact DSH short tool name listed in <dsh-tool-signatures>.',
+        },
+        arguments: {
+          type: 'object',
+          description: 'JSON object matching the target tool parameters.',
+        },
+        describe: {
+          type: 'boolean',
+          description: 'When true, return the full uncompressed description and parameter schema for `name` without executing it.',
+        },
+      },
+      required: ['name'],
+    },
+  }
+}
+
+const MAX_FULL_SCHEMA_CHARS = 12_000
+
+/** 渲染单个 DSH 工具未压缩的完整说明与参数 schema，供桥侧本地查表即时返回。 */
 export function formatFullToolSchema(tool: ToolSchema): string {
   const lines = [
     `### ${tool.name}`,
     `Signature: ${renderToolSignature(tool)}`,
   ]
-  if (tool.description.length > 0) {
-    lines.push(`Description:\n${tool.description}`)
-  }
-  lines.push(`Parameters (JSON Schema):\n${JSON.stringify(tool.parameters, null, 2)}`)
+  const desc = tool.description.trim()
+  if (desc) lines.push(`Description: ${desc}`)
+  const paramsJson = JSON.stringify(tool.parameters, null, 2)
+  const body = paramsJson.length > MAX_FULL_SCHEMA_CHARS
+    ? `${paramsJson.slice(0, MAX_FULL_SCHEMA_CHARS)}\n…(truncated)`
+    : paramsJson
+  lines.push(`Parameters:\n${body}`)
   return lines.join('\n')
 }
 
-/** 为缺参报错提取缺失字段的原始约束与说明，避免模型盲猜。 */
+/** 为缺参报错提取缺失字段的原始约束与说明，避免模型反复盲猜。 */
 export function formatMissingParameterHints(tool: ToolSchema, missing: readonly string[]): string {
   const properties = asRecord(asRecord(tool.parameters)?.properties)
   if (!properties) return ''
@@ -222,184 +399,145 @@ export function formatMissingParameterHints(tool: ToolSchema, missing: readonly 
     const desc = typeof prop.description === 'string' ? prop.description.trim() : ''
     const typeText = renderType(prop)
     if (desc) {
-      hints.push(`- ${key} (${typeText}): ${desc}`)
-    } else {
-      hints.push(`- ${key} (${typeText})`)
+      const compactDesc = desc.length > 240 ? `${desc.slice(0, 240)}…` : desc
+      hints.push(`- ${key} (${typeText}): ${compactDesc}`)
     }
   }
   return hints.length > 0 ? `\n缺失参数说明：\n${hints.join('\n')}` : ''
 }
 
-/** 在当前实时工具表中解析工具：优先原名精确匹配，未命中时兼容剥离 `mcp_dsh-tools_[<8hex>_]` 前缀。 */
-export function resolveLiveTool(
-  tools: readonly ToolSchema[],
-  rawName: string,
-  stripPrefixRe?: RegExp,
-): ToolSchema | undefined {
-  const trimmed = rawName.trim()
-  if (!trimmed) return undefined
-  const exact = tools.find((item) => item.name === trimmed)
-  if (exact) return exact
-  if (!stripPrefixRe) return undefined
-  const stripped = trimmed.replace(stripPrefixRe, '')
-  if (!stripped || stripped === trimmed) return undefined
-  return tools.find((item) => item.name === stripped)
+/** 计算溢出路由淘汰优先级（返回值越小越先被收口到 `dsh_call_tool`）。 */
+function overflowEvictionTier(tool: ToolSchema): number {
+  if (tool.deferLoading === true) return 0
+  if (tool.name.startsWith('mcp__')) return 1
+  if (!CORE_DIRECT_TOOL_NAMES.has(tool.name)) return 2
+  return 3
 }
-
-function summarizeToolPurpose(description: string): string {
-  const firstLine = description
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find((line) => line.length > 0)
-  if (!firstLine) return ''
-  const collapsed = firstLine.replace(/\s+/g, ' ')
-  if (collapsed.length <= DIRECTORY_SUMMARY_MAX_CHARS) return collapsed
-  return `${collapsed.slice(0, DIRECTORY_SUMMARY_MAX_CHARS - 1).trimEnd()}…`
-}
-
-function formatDirectoryEntry(tool: ToolSchema): string {
-  const summary = summarizeToolPurpose(tool.description)
-  return summary ? `- ${renderToolSignature(tool)} — ${summary}` : `- ${renderToolSignature(tool)}`
-}
-
-function scoreToolMatch(tool: ToolSchema, fullQuery: string, terms: readonly string[]): number {
-  const nameLower = tool.name.toLowerCase()
-  const descLower = tool.description.toLowerCase()
-  const props = asRecord(asRecord(tool.parameters)?.properties)
-  const paramNamesLower = props ? Object.keys(props).join(' ').toLowerCase() : ''
-
-  let score = 0
-  if (nameLower === fullQuery) score += 200
-  else if (nameLower.startsWith(fullQuery)) score += 120
-  else if (nameLower.includes(fullQuery)) score += 90
-  if (paramNamesLower.includes(fullQuery)) score += 40
-  if (descLower.includes(fullQuery)) score += 30
-
-  for (const term of terms) {
-    if (!term) continue
-    if (nameLower === term) score += 60
-    else if (nameLower.startsWith(term) || nameLower.includes(`_${term}`) || nameLower.includes(`${term}_`)) score += 30
-    else if (nameLower.includes(term)) score += 20
-    if (paramNamesLower.includes(term)) score += 8
-    if (descLower.includes(term)) score += 5
-  }
-  return score
-}
-
-const DISCOVER_FOOTER_TIP =
-  `提示：通过 ${BRIDGE_CALL_TOOL_NAME}({ name: "<工具名>", arguments: { ... } }) 调用工具；`
-  + `如需查看复杂对象或完整说明的原始 JSON Schema，可调用 ${BRIDGE_DISCOVER_TOOL_NAME}({ names: ["<工具名>", ...] })。`
 
 /**
- * 桥内存本地实时执行 `dsh_discover_tools`：直接遍历当前作用域最新的 `tools`（`options.tools`）。
+ * 规划暴露给 `agy` 的 MCP 工具集：
+ * - 先经 `sanitizeToolSchema` 完成兼容性清洗与装饰键剥离；
+ * - 超长/非法字符工具名无条件收口至 `dsh_call_tool`；
+ * - 其余工具走固定阶梯（240 B → 96 B → 0 B）压缩，超出硬预算时将低优先级长尾工具收口到 `dsh_call_tool`。
  */
-export function discoverToolsLocally(
+export function planExposedTools(
   tools: readonly ToolSchema[],
-  rawArgs: Record<string, unknown> | undefined,
-  options?: { stripPrefixRe?: RegExp; invalidArgsCode?: string; unknownToolCode?: string },
-): { text: string; isError: boolean } {
-  const invalidCode = options?.invalidArgsCode ?? 'AGY_BRIDGE_INVALID_ARGUMENTS'
-  const unknownCode = options?.unknownToolCode ?? 'AGY_BRIDGE_UNKNOWN_TOOL'
-  const stripPrefixRe = options?.stripPrefixRe
+  options?: ToolBudgetOptions,
+): ExposedToolsPlan {
+  const overhead = options?.perToolOverheadBytes ?? MCP_TOOL_OVERHEAD_BYTES
+  const safeBudget = options?.maxBytes ?? MCP_TOOLS_SAFE_BUDGET_BYTES
+  const hardBudget = Math.max(safeBudget, options?.hardBudgetBytes ?? MCP_TOOLS_HARD_BUDGET_BYTES)
+  const hardTokens = Math.floor(hardBudget / 3)
+  const allowRouter = options?.allowOverflowRouter !== false
 
-  if (rawArgs?.query !== undefined && rawArgs.query !== null && typeof rawArgs.query !== 'string') {
+  if (tools.length === 0) {
     return {
-      text: `${invalidCode}: ${BRIDGE_DISCOVER_TOOL_NAME}.query 必须是字符串。`,
-      isError: true,
+      exposed: tools,
+      routedNames: [],
+      rawBytes: 0,
+      exposedBytes: 0,
+      estimatedAgyBytes: 0,
+      estimatedAgyTokens: 0,
+      compacted: false,
     }
   }
 
-  let rawNames: string[] = []
-  if (rawArgs?.names !== undefined && rawArgs.names !== null) {
-    if (Array.isArray(rawArgs.names) && rawArgs.names.every((item) => typeof item === 'string')) {
-      rawNames = rawArgs.names as string[]
-    } else if (typeof rawArgs.names === 'string') {
-      rawNames = [rawArgs.names]
-    } else {
-      return {
-        text: `${invalidCode}: ${BRIDGE_DISCOVER_TOOL_NAME}.names 必须是字符串数组。`,
-        isError: true,
-      }
-    }
-  } else if (typeof rawArgs?.name === 'string') {
-    // 兼容模型偶发传入单数 { name: "<tool>" }
-    rawNames = [rawArgs.name]
-  }
+  const rawBytes = serializedToolsBytes(tools)
+  const sanitized = tools.map((tool) => sanitizeToolSchema(tool))
+  const sanitizedBytes = serializedToolsBytes(sanitized)
+  const sanitizedChanged = sanitizedBytes !== rawBytes
+  const canUseRouter = allowRouter && !sanitized.some((tool) => tool.name === BRIDGE_ROUTER_TOOL_NAME)
 
-  const requestedNames = rawNames.map((item) => item.trim()).filter((item) => item.length > 0)
-  const query = typeof rawArgs?.query === 'string' ? rawArgs.query.trim() : ''
-
-  const sections: string[] = []
-
-  if (requestedNames.length > 0) {
-    const found: ToolSchema[] = []
-    const seenFound = new Set<string>()
-    const unknown: string[] = []
-    const seenUnknown = new Set<string>()
-
-    for (const candidate of requestedNames) {
-      const matched = resolveLiveTool(tools, candidate, stripPrefixRe)
-      if (matched) {
-        if (!seenFound.has(matched.name)) {
-          seenFound.add(matched.name)
-          found.push(matched)
-        }
-      } else {
-        const cleaned = stripPrefixRe ? candidate.replace(stripPrefixRe, '') || candidate : candidate
-        if (!seenUnknown.has(cleaned)) {
-          seenUnknown.add(cleaned)
-          unknown.push(cleaned)
-        }
-      }
-    }
-
-    if (found.length === 0 && !query) {
-      return {
-        text: `${unknownCode}: ${unknown.join(', ')}（当前会话实时工具表中不存在；可不带参数调用 ${BRIDGE_DISCOVER_TOOL_NAME} 查看全部 ${tools.length} 个可用工具）`,
-        isError: true,
-      }
-    }
-    if (found.length > 0) {
-      sections.push(found.map((tool) => formatFullToolSchema(tool)).join('\n\n'))
-    }
-    if (unknown.length > 0) {
-      sections.push(`未在当前会话实时工具表中找到：${unknown.join(', ')}`)
+  // 前置硬规则（agy 1.5.25）：凡加最坏前缀后超过 64 字符或含非法字符的工具名，
+  // 无论总字节预算是否超限，均无条件收口至 `dsh_call_tool`，避免被 agy 静默拒载。
+  const forcedRoutedIndices = new Set<number>()
+  if (canUseRouter) {
+    for (let i = 0; i < sanitized.length; i += 1) {
+      if (requiresRouterForNameSafety(sanitized[i]!.name)) forcedRoutedIndices.add(i)
     }
   }
 
-  if (query.length > 0) {
-    const fullQuery = query.toLowerCase()
-    const terms = fullQuery.split(/[\s,|]+/).filter((item) => item.length > 0)
-    const matched = tools
-      .map((tool, index) => ({ tool, index, score: scoreToolMatch(tool, fullQuery, terms) }))
-      .filter((entry) => entry.score > 0)
-      .sort((a, b) => b.score - a.score || a.index - b.index)
+  const firstPass = compactToBudget(sanitized, safeBudget, overhead)
+  const firstExposedBytes = serializedToolsBytes(firstPass.tools)
+  const firstEst = firstExposedBytes + firstPass.tools.length * overhead
+  const firstTokens = estimatedAgyTokensFor(firstPass.tools, overhead)
 
-    if (matched.length === 0) {
-      sections.push(
-        `未匹配到与 "${query}" 相关的 DSH 工具（当前会话共 ${tools.length} 个可用工具；可不带参数调用 ${BRIDGE_DISCOVER_TOOL_NAME} 查看完整实时工具目录）。`,
-      )
-    } else {
-      sections.push([
-        `匹配 "${query}" 的当前会话可用 DSH 工具（命中 ${matched.length} / 共 ${tools.length} 个）：`,
-        ...matched.map((entry) => formatDirectoryEntry(entry.tool)),
-        DISCOVER_FOOTER_TIP,
-      ].join('\n'))
-    }
-  } else if (requestedNames.length === 0) {
-    if (tools.length === 0) {
-      sections.push('当前会话没有可用的 DSH 工具（共 0 个）。')
-    } else {
-      sections.push([
-        `当前会话实时可用 DSH 工具（共 ${tools.length} 个）：`,
-        ...tools.map((tool) => formatDirectoryEntry(tool)),
-        DISCOVER_FOOTER_TIP,
-      ].join('\n'))
+  if (
+    !canUseRouter
+    || (forcedRoutedIndices.size === 0 && (
+      (firstEst <= hardBudget && firstTokens <= hardTokens)
+      || sanitized.length <= 2
+    ))
+  ) {
+    return {
+      exposed: firstPass.tools,
+      routedNames: [],
+      rawBytes,
+      exposedBytes: firstExposedBytes,
+      estimatedAgyBytes: firstEst,
+      estimatedAgyTokens: firstTokens,
+      compacted: firstPass.compacted || sanitizedChanged,
     }
   }
 
+  // 按优先级与体积排序决定收口顺序：先强制收口（超长/非法字符），再 deferLoading、mcp__*、非核心、核心。
+  const sizeByIndex = firstPass.tools.map((tool) => serializedToolBytes(tool))
+  const candidates = sanitized
+    .map((tool, index) => ({ index, tier: overflowEvictionTier(tool), bytes: sizeByIndex[index]! }))
+    .filter((candidate) => !forcedRoutedIndices.has(candidate.index))
+    .sort((a, b) => a.tier - b.tier || b.bytes - a.bytes || a.index - b.index)
+
+  const routedIndices = new Set<number>(forcedRoutedIndices)
+  let runningEst = firstEst
+  for (const idx of forcedRoutedIndices) {
+    runningEst -= (sizeByIndex[idx] ?? 0) + overhead
+  }
+  // 预留路由工具自身的估算字节（含 agy 注入开销）
+  const routerReserveBytes = 520 + overhead
+  const minDirectKeep = Math.min(8, Math.max(0, sanitized.length - forcedRoutedIndices.size - 1))
+
+  if (runningEst + routerReserveBytes > hardBudget || (forcedRoutedIndices.size === 0 && (firstEst > hardBudget || firstTokens > hardTokens))) {
+    for (const candidate of candidates) {
+      if (runningEst + routerReserveBytes <= safeBudget) break
+      if (sanitized.length - routedIndices.size <= minDirectKeep) break
+      routedIndices.add(candidate.index)
+      runningEst -= candidate.bytes + overhead
+    }
+  }
+
+  if (routedIndices.size === 0) {
+    return {
+      exposed: firstPass.tools,
+      routedNames: [],
+      rawBytes,
+      exposedBytes: firstExposedBytes,
+      estimatedAgyBytes: firstEst,
+      estimatedAgyTokens: firstTokens,
+      compacted: firstPass.compacted || sanitizedChanged,
+    }
+  }
+
+  const directRaw: ToolSchema[] = []
+  const routedNames: string[] = []
+  for (let i = 0; i < sanitized.length; i += 1) {
+    if (routedIndices.has(i)) routedNames.push(sanitized[i]!.name)
+    else directRaw.push(sanitized[i]!)
+  }
+
+  const routerTool = buildRouterToolSchema(routedNames)
+  const routerCost = serializedToolBytes(routerTool) + overhead
+  // 溢出工具移走后，为留下的直出核心工具在剩余预算内重新跑二分水位（尽量恢复可读描述与契约说明）
+  const directBudget = Math.max(MCP_TOOLS_MIN_BUDGET_BYTES, safeBudget - routerCost)
+  const directPass = compactToBudget(directRaw, directBudget, overhead)
+  const exposed = [...directPass.tools, routerTool]
+  const exposedBytes = serializedToolsBytes(exposed)
   return {
-    text: sections.join('\n\n'),
-    isError: false,
+    exposed,
+    routedNames,
+    rawBytes,
+    exposedBytes,
+    estimatedAgyBytes: exposedBytes + exposed.length * overhead,
+    estimatedAgyTokens: estimatedAgyTokensFor(exposed, overhead),
+    compacted: true,
   }
 }

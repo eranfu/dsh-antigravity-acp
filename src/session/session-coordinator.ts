@@ -664,7 +664,13 @@ export class SessionCoordinator {
         this.#recoverableFreshResets.delete(live.key)
       }
     }
-    if (promptSettled) this.persist(live)
+    // [dsh-bundle-antigravity-acp 2026-12-09 -06:00] 工具调用步结束时立即持久化，而非等 prompt 最终收尾。
+    // 现象：DSH 在 `finish(reason=tool-calls)` 后已把 tool-call 写入会话，此时维护重启；旧逻辑只在
+    // promptSettled=true 时落盘，新进程面对已交付工具历史却找不到映射，只能报 AGY_SESSION_UNRECOVERABLE。
+    // 证据：真实维护重启前后的 DSH 工具步骤与恢复失败事件，以及临时回归先在旧代码复现
+    // 映射缺失。选择：advance 已接收完整 emitted 输出时清除 inFlight 并立即落盘；未收到输出的失败仍走
+    // 上面的 failed 清理。验证：临时回归覆盖重启后 resume、伪造工具结果拒绝及不删除原映射。
+    this.persist(live)
   }
 
   markCancelled(sessionId: string, promptSettled: boolean): void {

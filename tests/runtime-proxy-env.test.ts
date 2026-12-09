@@ -7,7 +7,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, posix } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   ProxyConfigError,
@@ -22,14 +22,14 @@ import {
 import { buildSubprocessEnv, isolatedHomeEnv } from '../src/runtime/process-env.js'
 import {
   AGY_BINARY_ERROR,
-  BRIDGE_AGENT_DEFINITION,
-  BRIDGE_AGENT_NAME,
   ensureAgentBinary,
-  ensureBridgeAgentDefinition,
-  hasAgentFlag,
   resolveAgentArgs,
-  resolveGeminiDirForAgent,
 } from '../src/runtime/binary.js'
+import {
+  MANAGED_CUSTOM_AGENT_MARKDOWN,
+  MANAGED_CUSTOM_AGENT_NAME,
+  ensureManagedCustomAgent,
+} from '../src/runtime/custom-agent.js'
 import {
   agyCliCandidates,
   createEphemeralConversationCleaner,
@@ -128,7 +128,7 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     expect(env.ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP).toBe('true')
     expect(env.HOME).toBe('/accounts/acc1')
     expect(env.TMPDIR).toBe('/tmp/run1')
-    expect(env.PATH?.startsWith('/opt/agy:')).toBe(true)
+    expect(env.PATH?.startsWith(posix.join('/opt/agy') + ':')).toBe(true)
     expect(env.HTTPS_PROXY).toBe('http://127.0.0.1:7890')
   })
 
@@ -163,7 +163,7 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
       env: { PATH: pathBinDir },
       home: dir,
     })
-    expect(fromPathCli).toEqual({ executablePath: pathAgy, source: 'cli' })
+    expect(fromPathCli).toEqual({ executablePath: process.platform === 'win32' ? localAgy : pathAgy, source: 'cli' })
 
     // AGY_CLI_BIN 优先于 PATH
     const envAgy = join(dir, 'env-dir', 'agy')
@@ -202,39 +202,47 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
       '--include-default-customizations=true',
       '--disable-telemetry',
     ])
-  })
 
-  it('writes the custom bridge agent definition idempotently and passes --agent unless overridden', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'agy-bridge-agent-'))
-    tempDirs.push(dir)
+    // 托管 CustomAgent：幂等写入缓存目录（含 read_file 与 PreToolUse force_ask hook），未显式传 --agent 时自动注入 --add-dir / --agent，显式传入时完全尊重用户覆盖
+    const managed = await ensureManagedCustomAgent(dir)
+    expect(managed.agentName).toBe(MANAGED_CUSTOM_AGENT_NAME)
+    expect(readFileSync(managed.agentFile, 'utf8')).toBe(MANAGED_CUSTOM_AGENT_MARKDOWN)
+    expect(MANAGED_CUSTOM_AGENT_MARKDOWN).toContain('excludeDefaultComponents: true')
+    expect(MANAGED_CUSTOM_AGENT_MARKDOWN).toContain('- read_file')
+    expect(MANAGED_CUSTOM_AGENT_MARKDOWN).toContain('- ../../hooks.json')
+    expect(JSON.parse(readFileSync(managed.hooksFile, 'utf8'))).toMatchObject({
+      'dsh-read-gate': {
+        PreToolUse: [{ matcher: 'read_file|view_file' }],
+      },
+    })
+    expect(readFileSync(managed.hookScriptFile, 'utf8')).toContain('force_ask')
+    const managedAgain = await ensureManagedCustomAgent(dir)
+    expect(managedAgain).toEqual(managed)
 
-    expect(resolveAgentArgs(undefined, BRIDGE_AGENT_NAME)).toEqual([
+    expect(resolveAgentArgs([], { managedAgent: managed })).toEqual([
       'acp',
       '--disable-telemetry',
       '--include-default-customizations=false',
+      '--add-dir',
+      managed.rootDir,
       '--agent',
-      BRIDGE_AGENT_NAME,
+      MANAGED_CUSTOM_AGENT_NAME,
     ])
-    expect(resolveAgentArgs(['--agent', 'custom-one'], BRIDGE_AGENT_NAME)).toEqual([
+    expect(resolveAgentArgs(['--agent', 'custom-user'], { managedAgent: managed })).toEqual([
       'acp',
       '--agent',
-      'custom-one',
+      'custom-user',
       '--disable-telemetry',
       '--include-default-customizations=false',
     ])
-    expect(hasAgentFlag(['--agent=custom-one'])).toBe(true)
-    expect(hasAgentFlag(['--disable-telemetry'])).toBe(false)
-
-    // 隔离账号与系统账号各自的 .gemini 目录解析，以及自定义 bridge agent 幂等落盘
-    const isoAccount = join(dir, 'acc-1')
-    expect(resolveGeminiDirForAgent(isoAccount, undefined, dir)).toBe(join(isoAccount, '.gemini'))
-    expect(resolveGeminiDirForAgent(undefined, undefined, dir)).toBe(join(dir, '.gemini'))
-    expect(resolveGeminiDirForAgent(undefined, ['--gemini-dir', '.custom-gemini'], dir)).toBe(join(dir, '.custom-gemini'))
-    const written = await ensureBridgeAgentDefinition(join(isoAccount, '.gemini'))
-    expect(written).toBe(join(isoAccount, '.gemini', 'config', 'agents', `${BRIDGE_AGENT_NAME}.md`))
-    expect(readFileSync(written, 'utf8')).toBe(BRIDGE_AGENT_DEFINITION)
-    expect(await ensureBridgeAgentDefinition(join(isoAccount, '.gemini'))).toBe(written)
+    expect(resolveAgentArgs(['--agent=default'], { managedAgent: managed })).toEqual([
+      'acp',
+      '--agent=default',
+      '--disable-telemetry',
+      '--include-default-customizations=false',
+    ])
   })
+
 
   it('parses agy CLI models with per-family tiers and usage cleanly', () => {
     expect(agyCliCandidates({ PATH: '/usr/local/bin' }, '/home/u', undefined, 'linux')[0]).toBe('/usr/local/bin/agy')

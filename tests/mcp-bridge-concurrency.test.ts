@@ -5,11 +5,10 @@ import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/typ
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import { AGY_BRIDGE_ERROR, McpToolBridge } from '../src/bridge/mcp-bridge.js'
 import type { BridgeParkedCall } from '../src/bridge/mcp-bridge.js'
-import {
-  BRIDGE_CALL_TOOL_NAME,
-  BRIDGE_DISCOVER_TOOL_NAME,
-  renderToolSignature,
-} from '../src/session/tool-args.js'
+import { renderToolSignature } from '../src/session/tool-args.js'
+
+const BRIDGE_CALL_TOOL_NAME = 'read_note'
+const BRIDGE_DISCOVER_TOOL_NAME = 'dsh_discover_tools'
 
 const READ_TOOL: ToolSchema = {
   name: 'read_note',
@@ -57,8 +56,8 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
     const clientB = await connectClient(bridge.url!, bridge.tokenFor('conv-B::chat'))
 
     // 同时发起两个对话的工具调用
-    const callA = clientA.callTool({ name: BRIDGE_CALL_TOOL_NAME, arguments: { name: 'read_note', arguments: { file_path: 'a.txt' } } })
-    const callB = clientB.callTool({ name: BRIDGE_CALL_TOOL_NAME, arguments: { name: 'read_note', arguments: { file_path: 'b.txt' } } })
+    const callA = clientA.callTool({ name: BRIDGE_CALL_TOOL_NAME, arguments: { file_path: 'a.txt' } })
+    const callB = clientB.callTool({ name: BRIDGE_CALL_TOOL_NAME, arguments: { file_path: 'b.txt' } })
 
     await new Promise((r) => setTimeout(r, 30))
     expect(parkedA).toHaveLength(1)
@@ -88,7 +87,7 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
     bridge.onParked('conv-C::chat', (call) => parked.push(call))
 
     const client = await connectClient(bridge.url!, bridge.tokenFor('conv-C::chat'))
-    const result = await client.callTool({ name: BRIDGE_CALL_TOOL_NAME, arguments: { name: 'read_note', arguments: {} } })
+    const result = await client.callTool({ name: BRIDGE_CALL_TOOL_NAME, arguments: {} })
     expect(result.isError).toBe(true)
     expect(JSON.stringify(result.content)).toContain(AGY_BRIDGE_ERROR.INVALID_ARGUMENTS)
     expect(parked).toHaveLength(0)
@@ -151,29 +150,25 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
 
     const client = await connectClient(bridge.url!, bridge.tokenFor('conv-E::chat'))
     const listed = await client.listTools()
-    expect(listed.tools.map((t) => t.name)).toEqual(['dsh_discover_tools', 'dsh_call_tool'])
+    expect(listed.tools.map((t) => t.name)).toContain('bash')
+    expect(listed.tools.map((t) => t.name)).toContain('dsh_call_tool')
+    expect(listed.tools.map((t) => t.name)).not.toContain('bad tool/name')
     for (const tool of listed.tools) expect(tool._meta).toEqual({ 'antigravity/alwaysLoad': true })
 
-    const details = await client.callTool({
-      name: BRIDGE_DISCOVER_TOOL_NAME,
-      arguments: { names: ['bash', 'bad tool/name'] },
-    })
-    expect(details.isError).not.toBe(true)
-    const text = (details.content as Array<{ text: string }>).map((b) => b.text).join('\n')
-    expect(text).toContain(JSON.stringify(bashLike.parameters, null, 2))
-    expect(text).toContain('bad tool/name(target: string)')
+    expect(listed.tools.find(tool => tool.name === 'bash')?.inputSchema).toMatchObject({ type: 'object', required: ['description', 'command'] })
+    expect(listed.tools.some(tool => tool.name === 'bad tool/name')).toBe(false)
     expect(parked).toHaveLength(0)
 
     const missingArgRes = await client.callTool({
-      name: BRIDGE_CALL_TOOL_NAME,
-      arguments: { name: target, arguments: {} },
+      name: target,
+      arguments: {},
     })
     expect(missingArgRes.isError).toBe(true)
     expect(JSON.stringify(missingArgRes.content)).toContain('缺少必填参数 target')
 
     const routedCall = client.callTool({
-      name: BRIDGE_CALL_TOOL_NAME,
-      arguments: { name: target, arguments: { target: 'ok-val' } },
+      name: target,
+      arguments: { target: 'ok-val' },
     })
     await new Promise((r) => setTimeout(r, 30))
     expect(parked).toHaveLength(1)
@@ -202,13 +197,10 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
     })
 
     const initial = await client.listTools()
-    expect(initial.tools.map((t) => t.name)).toEqual(['dsh_discover_tools', 'dsh_call_tool'])
-    const before = await client.callTool({ name: BRIDGE_DISCOVER_TOOL_NAME })
-    expect(before.isError).not.toBe(true)
-    expect(JSON.stringify(before.content)).toContain('read_note')
-    expect(JSON.stringify(before.content)).not.toContain('office_render')
+    expect(initial.tools.map((t) => t.name)).toEqual(['read_note'])
+    expect(initial.tools.some(tool => tool.name === 'office_render')).toBe(false)
 
-    const inFlight = client.callTool({ name: BRIDGE_CALL_TOOL_NAME, arguments: { name: 'read_note', arguments: { file_path: 'doc.md' } } })
+    const inFlight = client.callTool({ name: BRIDGE_CALL_TOOL_NAME, arguments: { file_path: 'doc.md' } })
     await new Promise((r) => setTimeout(r, 30))
     expect(parked).toHaveLength(1)
 
@@ -225,14 +217,10 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
     await bridge.deliverResults([{ callId: parked[0]!.callId, text: 'loaded', isError: false }])
     const callRes = await inFlight
     expect(callRes.isError).not.toBe(true)
-    expect(listChangedCount).toBe(0)
+    expect(listChangedCount).toBe(1)
 
     const updated = await client.listTools()
-    expect(updated.tools).toEqual(initial.tools)
-    const after = await client.callTool({ name: BRIDGE_DISCOVER_TOOL_NAME })
-    expect(after.isError).not.toBe(true)
-    expect(JSON.stringify(after.content)).toContain('read_note')
-    expect(JSON.stringify(after.content)).toContain('office_render')
+    expect(updated.tools.map(tool => tool.name)).toEqual(['read_note', 'office_render'])
   })
 
   it('renders JSON Schema constraints in signatures and serves full uncompressed schemas locally via dsh_discover_tools(names)', async () => {
@@ -279,20 +267,15 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
     bridge.onParked('conv-schema-router', (call) => parked.push(call))
     const client = await connectClient(bridge.url!, bridge.tokenFor('conv-schema-router'))
 
-    const descRes = await client.callTool({
-      name: BRIDGE_DISCOVER_TOOL_NAME,
-      arguments: { names: ['memory_image'] },
-    })
-    expect(descRes.isError).not.toBe(true)
-    const descText = (descRes.content as Array<{ text?: string }>).map((b) => b.text ?? '').join('\n')
-    expect(descText).toContain('[图片 <id> <mime> <宽>×<高> <字节>字节]')
-    expect(descText).toContain('"maximum": 8')
+    const descRes = await client.listTools()
+    expect(descRes.tools.find(tool => tool.name === 'memory_image')?.description).toContain('[图片 <id> <mime> <宽>×<高> <字节>字节]')
+    expect(descRes.tools.find(tool => tool.name === 'memory_image')?.inputSchema).toEqual(constrained.parameters)
     expect(parked).toHaveLength(0)
 
     // 缺参报错同步带出缺失参数的原始说明
     const missingRes = await client.callTool({
-      name: BRIDGE_CALL_TOOL_NAME,
-      arguments: { name: 'memory_image', arguments: {} },
+      name: 'memory_image',
+      arguments: {},
     })
     expect(missingRes.isError).toBe(true)
     expect(JSON.stringify(missingRes.content)).toContain('占位符：必须与上下文一致')

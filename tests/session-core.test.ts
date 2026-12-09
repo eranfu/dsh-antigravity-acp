@@ -870,7 +870,10 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
   })
 
   it('parsePermissionHandoff accepts agy 1.5+ mcp_<server>[_<hash>]_<tool> bridge requests and rejects native or foreign tools', () => {
-    const ctx = { sessionId: 'sess-1', serverName: 'dsh-tools' }
+    const ctx = { sessionId: 'sess-1', serverName: 'dsh-tools', tools: [
+      { name: 'dsh_call_tool', description: '', parameters: { type: 'object' } },
+      { name: 'dsh_discover_tools', description: '', parameters: { type: 'object' } },
+    ] }
     const options = [
       { optionId: 'allow', name: 'Allow', kind: 'allow_once' as const },
       { optionId: 'deny', name: 'Deny', kind: 'reject_once' as const },
@@ -892,7 +895,7 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
       name: 'dsh_call_tool',
       arguments: JSON.stringify({ name: 'glob', arguments: { pattern: '*.ts' } }),
     })
-    expect(describePermissionRequest(directReq, ctx).programmaticName)
+    expect(describePermissionRequest(directReq, { ...ctx, toolNames: ctx.tools.map(tool => tool.name) }).programmaticName)
       .toBe('bridge-mcp')
 
     // agy 1.5.18 多会话哈希后缀格式（mcp_dsh-tools_<8hex>_<tool>）
@@ -1196,9 +1199,8 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     })
     const normalText = normalBlocks.map((b) => (b.type === 'text' ? b.text : '')).join('\n')
     expect(normalText).toContain('<dsh-tool-policy>')
-    expect(normalText).toContain('dsh_discover_tools')
-    expect(normalText).toContain('dsh_call_tool')
-    expect(normalText).not.toContain('read(file_path: string)')
+    expect(normalText).toContain('<dsh-tool-signatures>')
+    expect(normalText).toContain('read(file_path: string)')
     expect(normalText).toContain(
       '<dsh-message role="system">\nYou are an AI agent powered by DeepSeek Harness.\n\nLine 1 with "quotes"\nLine 2 with \\backslash\n</dsh-message>',
     )
@@ -1306,7 +1308,7 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     expect(normalMeta?.disableBuiltInTools).toBe(true)
     const normalAgyMeta = normalMeta?.antigravity as Record<string, unknown> | undefined
     expect(normalAgyMeta?.systemPrompt).toBeUndefined()
-    expect(normalAgyMeta?.eagerMcpServers).toEqual(['dsh-tools'])
+    expect(normalAgyMeta?.eagerMcpServers).toBeUndefined()
     expect(capturedPrompts[0]).toContain('You are an AI agent powered by DeepSeek Harness.')
     expect(capturedPrompts[0]).toContain('<dsh-tool-policy>')
     expect(capturedPrompts[0]).toContain('hello world')
@@ -2919,5 +2921,86 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
 
     await adapter.dispose()
     await store.close()
+  })
+
+  it('Issue #15 tail-end guards: cold-start empty cache unions CLI models once and discoverModels retires poisoned link on shrinkage', async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), 'agy-issue15-tail-'))
+    dirs.push(cacheDir)
+
+    // 1. 全新环境无 catalog.json，首次被动 ACP 观测仅返回残缺 2 个家族时，
+    //    listAllModels 自动单飞补拉一次 CLI 模型清单补全并集，避免首启即锁定残缺目录。
+    let cliLoads = 0
+    const coldCatalog = new CatalogStore({
+      cacheDir,
+      loadCliModels: async () => {
+        cliLoads += 1
+        return [
+          { id: 'gemini-4-neon', name: 'Gemini 4 Neon', tiers: ['low', 'medium', 'high', 'xhigh'] },
+          { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', tiers: ['high', 'xhigh'] },
+          { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', tiers: ['low', 'high'] },
+        ]
+      },
+    })
+    coldCatalog.observeConfigOptions([
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: 'gemini-4-hydrogen',
+        options: [
+          { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+          { value: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+        ],
+      },
+    ], { authoritative: false })
+    const unioned = await coldCatalog.listAllModels('antigravity-acp')
+    expect(unioned.map((m) => m.id)).toEqual(['gemini-4-hydrogen', 'claude-opus-5-5', 'gemini-4-neon'])
+    expect(cliLoads).toBe(1)
+
+    // 2. discoverModels 探针观测到常驻进程目录收缩时，主动调用 retireLink 优雅退位污染进程
+    let retiredCount = 0
+    const shrinkCatalog = new CatalogStore({ cacheDir: mkdtempSync(join(tmpdir(), 'agy-disc-shrink-')) })
+    shrinkCatalog.observeConfigOptions([
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: 'gemini-4-neon',
+        options: [
+          { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+          { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+        ],
+      },
+    ], { authoritative: true })
+    const poisonedLink = {
+      closed: false,
+      initializeResponse: { agentCapabilities: { promptCapabilities: { image: true } } },
+      newSession: async () => ({
+        sessionId: 'probe-shrink',
+        configOptions: [{
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'gemini-4-hydrogen',
+          options: [{ value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' }],
+        }],
+      }),
+      closeSession: async () => undefined,
+      close: async () => undefined,
+    } as unknown as AgentLink
+    const probeAdapter = new AntigravityAcpAdapter({
+      catalog: shrinkCatalog,
+      getLink: async () => poisonedLink,
+      recycleLink: async () => undefined,
+      retireLink: async (link) => { if (link === poisonedLink) retiredCount += 1 },
+      readSettings: () => ({ idleRecycleMs: 0 }),
+    })
+    const visible = await probeAdapter.discoverModels()
+    expect(visible.map((m) => m.id)).toContain('gemini-4-neon')
+    expect(retiredCount).toBe(1)
+    await probeAdapter.dispose()
   })
 })

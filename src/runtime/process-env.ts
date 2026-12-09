@@ -6,7 +6,7 @@
  * - 隔离账号覆盖 HOME / ANTIGRAVITY_GEMINI_DIR / ANTIGRAVITY_APP_DATA_DIR / USERPROFILE 等变量（不碰 DBUS_SESSION_BUS_ADDRESS）；
  * - 出网代理最后合并：显式配置优先，留空继承宿主代理，始终确保 loopback 绕过。
  */
-import { delimiter, join } from 'node:path'
+import { join, posix, win32 } from 'node:path'
 import { buildOtelSubprocessEnv } from '../bridge/otel-receiver.js'
 import type { OtelBridgeConfig } from '../bridge/otel-receiver.js'
 import { ambientProxyEnv, buildProxyEnv } from './proxy.js'
@@ -73,7 +73,7 @@ export function buildSubprocessEnv(options: SubprocessEnvOptions = {}): Record<s
   }
 
   if (options.binaryDir) {
-    const pathPrefix = `${options.binaryDir}${delimiter}`
+    const pathPrefix = `${options.binaryDir}${platform === 'win32' ? win32.delimiter : posix.delimiter}`
     const parentPath = env.PATH ?? ''
     env.PATH = parentPath.startsWith(pathPrefix) ? parentPath : `${pathPrefix}${parentPath}`
   }

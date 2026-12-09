@@ -1,5 +1,22 @@
-/** 账号拒绝分类、权限与运行时契约。 */
+/**
+ * Schema 兼容性清洗（RE2 / 数组 items / $ref / allOf / oneOf / const / 装饰键）、
+ * 二分水位契约保护与账号拒绝分类的单元测试。
+ */
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import type { ToolSchema } from '@deepseek-ai/dsh-llm'
+import { sanitizeRe2Pattern, sanitizeToolParameters, sanitizeToolSchema } from '../src/session/tool-schema.js'
+import {
+  BRIDGE_ROUTER_TOOL_NAME,
+  MCP_TOOL_MAX_SHORT_NAME_LEN,
+  MIN_TEXT_BYTES,
+  agyTokens,
+  cutUtf8Text,
+  planExposedTools,
+  requiresRouterForNameSafety,
+} from '../src/session/tool-args.js'
 import {
   classifyAgyAccountRefusal,
   cleanAgyConversationIds,
@@ -9,9 +26,202 @@ import {
   parseAgyConversationsList,
 } from '../src/runtime/agy-cli.js'
 import { extractAntigravityTierName } from '../src/session/adapter.js'
-import { extractAutoReviewMeta } from '../src/session/permission.js'
-import { buildToolResultContent } from '../src/session/transcript.js'
+import { extractAutoReviewMeta, matchOffloadedMediaRead } from '../src/session/permission.js'
+import { OFFLOADED_MEDIA_HINT_TEXT, buildToolResultContent } from '../src/session/transcript.js'
 import { PromptTurn, describeUpstreamErrorNotice, isModelNotFoundErrorText } from '../src/session/turn-runner.js'
+
+describe('tool-schema compatibility sanitizer', () => {
+  it('rewrites JS Unicode escapes and named groups to RE2, and drops non-RE2 lookarounds/backrefs', () => {
+    expect(sanitizeRe2Pattern('^[\\u4e00-\\u9fa5_a-z]+$')).toBe('^[\\x{4E00}-\\x{9FA5}_a-z]+$')
+    expect(sanitizeRe2Pattern('^\\u{1F600}+$')).toBe('^\\x{1F600}+$')
+    expect(sanitizeRe2Pattern('^\\uD83D\\uDE00$')).toBe('^\\x{1F600}$')
+    expect(sanitizeRe2Pattern('^(?<year>\\d{4})-(?<month>\\d{2})$')).toBe('^(?P<year>\\d{4})-(?P<month>\\d{2})$')
+
+    // Go RE2 不支持 lookahead / lookbehind / 反向引用 / \A / \z
+    expect(sanitizeRe2Pattern('^(?=.*[A-Z])(?=.*\\d).{8,}$')).toBeUndefined()
+    expect(sanitizeRe2Pattern('(?<=foo)bar')).toBeUndefined()
+    expect(sanitizeRe2Pattern('^([a-z]+)-\\1$')).toBeUndefined()
+    expect(sanitizeRe2Pattern('\\Afoo\\z')).toBeUndefined()
+  })
+
+  it('strips decorative keywords without deleting parameters literally named title or examples', () => {
+    const cleaned = sanitizeToolParameters({
+      $schema: 'https://json-schema.org/draft/2020-12/schema',
+      title: 'CreateNoteInput',
+      type: 'object',
+      examples: [{ title: 'hi' }],
+      properties: {
+        title: {
+          type: 'string',
+          title: 'Note Title Field',
+          description: 'The title of the note.',
+          examples: ['Meeting notes'],
+        },
+        examples: {
+          type: 'array',
+          description: 'Untyped array parameter literally named examples.',
+        },
+      },
+      required: ['title'],
+    } as ToolSchema['parameters']) as Record<string, unknown>
+
+    expect(cleaned.$schema).toBeUndefined()
+    expect(cleaned.title).toBeUndefined()
+    expect(cleaned.examples).toBeUndefined()
+
+    const props = cleaned.properties as Record<string, Record<string, unknown>>
+    expect(Object.keys(props)).toEqual(['title', 'examples'])
+    expect(props.title?.type).toBe('string')
+    expect(props.title?.title).toBeUndefined()
+    expect(props.title?.examples).toBeUndefined()
+    // 缺 items 的数组应自动补齐兼容 items
+    expect(props.examples?.type).toBe('array')
+    expect(props.examples?.items).toEqual({
+      anyOf: [
+        { type: 'string' },
+        { type: 'number' },
+        { type: 'boolean' },
+        { type: 'object' },
+        { type: 'null' },
+      ],
+    })
+  })
+
+  it('expands local $ref, allOf, const, nullable anyOf, oneOf variants, prefixItems, and RE2 patterns', () => {
+    const raw: ToolSchema = {
+      name: 'complex_mcp_tool',
+      description: 'Tool with complex JSON Schema 2020-12 constructs.',
+      parameters: {
+        type: 'object',
+        $defs: {
+          BaseItem: {
+            type: 'object',
+            properties: {
+              id: { type: 'string', pattern: '^[\\u0041-\\u005A]+$' },
+              secret: { type: 'string', pattern: '^(?=.*\\d)[a-z\\d]{6,}$' },
+            },
+            required: ['id'],
+          },
+          RecursiveNode: {
+            type: 'object',
+            properties: {
+              next: { $ref: '#/$defs/RecursiveNode' },
+            },
+          },
+        },
+        properties: {
+          item: {
+            allOf: [
+              { $ref: '#/$defs/BaseItem' },
+              {
+                type: 'object',
+                properties: {
+                  kind: { const: 'task' },
+                },
+                required: ['kind'],
+              },
+            ],
+          },
+          nullableTag: {
+            anyOf: [{ type: 'string' }, { type: 'null' }],
+          },
+          action: {
+            oneOf: [
+              { type: 'object', properties: { op: { const: 'open' }, url: { type: 'string' } }, required: ['op', 'url'] },
+              { type: 'object', properties: { op: { const: 'close' } }, required: ['op'] },
+            ],
+          },
+          coords: {
+            type: 'array',
+            prefixItems: [{ type: 'number' }, { type: 'number' }],
+          },
+          tree: { $ref: '#/$defs/RecursiveNode' },
+        },
+        required: ['item'],
+      },
+    }
+
+    const sanitized = sanitizeToolSchema(raw)
+    const params = sanitized.parameters as Record<string, unknown>
+    expect(params.$defs).toBeUndefined()
+
+    const props = params.properties as Record<string, Record<string, unknown>>
+    const itemProps = props.item?.properties as Record<string, Record<string, unknown>>
+    expect(itemProps.id?.pattern).toBe('^[\\x{41}-\\x{5A}]+$')
+    // Lookahead pattern 被移除并降级到 description
+    expect(itemProps.secret?.pattern).toBeUndefined()
+    expect(String(itemProps.secret?.description)).toContain('pattern: ^(?=.*\\d)[a-z\\d]{6,}$')
+    // const -> enum
+    expect(itemProps.kind?.const).toBeUndefined()
+    expect(itemProps.kind?.enum).toEqual(['task'])
+    expect(props.item?.required).toEqual(['id', 'kind'])
+
+    // nullable anyOf -> type: ['string', 'null']
+    expect(props.nullableTag?.type).toEqual(['string', 'null'])
+    expect(props.nullableTag?.anyOf).toBeUndefined()
+
+    // oneOf -> anyOf + Variants: 契约提示
+    expect(props.action?.oneOf).toBeUndefined()
+    expect(Array.isArray(props.action?.anyOf)).toBe(true)
+    expect(String(props.action?.description)).toContain('Variants:')
+
+    // prefixItems -> items
+    expect(props.coords?.prefixItems).toBeUndefined()
+    expect(props.coords?.items).toEqual({ type: 'number' })
+
+    // 递归 $ref 安全截断不死循环
+    expect(props.tree?.type).toBe('object')
+  })
+})
+
+describe('water-filling budget planner & contract protection', () => {
+  it('computes agyTokens as ceil(utf8Bytes / 3) and drops sub-MIN_TEXT fragments', () => {
+    expect(agyTokens('abc')).toBe(1)
+    expect(agyTokens('abcd')).toBe(2)
+    expect(agyTokens('中')).toBe(1) // 3 UTF-8 bytes = 1 token
+    expect(agyTokens('中文')).toBe(2) // 6 UTF-8 bytes = 2 tokens
+
+    // 末尾 Examples 块先剥离，不产生冗余省略号
+    expect(cutUtf8Text('Run a shell command. Examples: bash("ls"), bash("pwd")', 30)).toBe('Run a shell command.')
+    // 截断后低于 MIN_TEXT_BYTES 直接丢弃碎片
+    expect(cutUtf8Text('A very long description that cannot fit in 16 bytes', MIN_TEXT_BYTES - 8)).toBeUndefined()
+    // 原文本身短于上限时完整保留
+    expect(cutUtf8Text('Task id.', 12)).toBe('Task id.')
+  })
+
+  it('compacts descriptions via fixed step caps to fit tight budgets and routes overflow to dsh_call_tool', () => {
+    const tools: ToolSchema[] = [
+      {
+        name: 'bash',
+        description: 'Run a shell command.',
+        parameters: {
+          type: 'object',
+          properties: {
+            command: { type: 'string', description: 'Shell command to execute.' },
+          },
+          required: ['command'],
+        },
+      },
+      ...Array.from({ length: 30 }, (_, i) => ({
+        name: `helper_${i}`,
+        description: `Helper tool ${i} description. `.repeat(10),
+        parameters: {
+          type: 'object',
+          properties: {
+            input: { type: 'string', description: `Detailed input parameter explanation ${i}. `.repeat(12) },
+          },
+          required: ['input'],
+        },
+      })),
+    ]
+
+    const plan = planExposedTools(tools, { maxBytes: 18_000, hardBudgetBytes: 22_000, allowOverflowRouter: false })
+    expect(plan.compacted).toBe(true)
+    expect(plan.estimatedAgyBytes).toBeLessThanOrEqual(18_000)
+    expect(plan.estimatedAgyTokens).toBeLessThanOrEqual(Math.floor(18_000 / 3))
+    expect(plan.exposed.find((t) => t.name === 'bash')).toBeDefined()
+  })
+})
 
 describe('agy verification URL unescaping & refusal classification', () => {
   const validUrl = 'https://accounts.google.com/v3/signin/continue?continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini&flowName=GlifWebSignIn'
@@ -81,111 +291,140 @@ describe('agy verification URL unescaping & refusal classification', () => {
     expect(describeUpstreamErrorNotice('⚠ agent executor error: foo\n这是正文解释', false)).toBeUndefined()
   })
 
-  it('strictly refuses native read_file even after image tool results and returns raw image blocks without extra hint', async () => {
-    const sid = 'sess-img-strict'
-    const pending = new Set<string>(['call-img'])
-    const turn = new PromptTurn(sid, {
-      link: { prompt: () => new Promise(() => undefined), cancel: async () => undefined } as never,
-      bridge: {
-        hasPending: (id: string) => pending.has(id),
-        deliverResults: async () => { pending.clear() },
-      } as never,
-      bridgeOwner: 'owner-img',
-      promptTimeoutMs: 60_000,
-      parkSettleMs: 5,
-      onTerminate: () => undefined,
-    })
+  it('Issue #13: gates native read_file strictly to current-session offloaded media after image delivery, blocking traversal/symlink/cross-session', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'agy-offload-i13-'))
+    try {
+      const sid = 'sess-img-strict'
+      const brainRoot = join(root, '.gemini', 'antigravity-cli', 'brain')
+      const stepsDir = join(brainRoot, sid, '.system_generated', 'steps', '2')
+      mkdirSync(stepsDir, { recursive: true })
+      const mediaFile = join(stepsDir, 'media_0.png')
+      writeFileSync(mediaFile, Buffer.from([137, 80, 78, 71]))
 
-    await turn.deliverToolResults([{
-      callId: 'call-img',
-      text: 'image returned',
-      content: [{ type: 'image', data: 'iVBORw0KGgo=', mimeType: 'image/png' }],
-      isError: false,
-    }])
+      // 构造指向 brain 外部的软链，必须被 realpathSync 拦截
+      const outsideSecret = join(root, 'secret.png')
+      writeFileSync(outsideSecret, Buffer.from([137, 80, 78, 71]))
+      const escapedLink = join(stepsDir, 'media_1.png')
+      symlinkSync(outsideSecret, escapedLink)
 
-    expect(turn.handleRequestPermission({
-      sessionId: sid,
-      options: [
-        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
-        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
-      ],
-      toolCall: {
-        toolCallId: 'tc-native-read',
-        name: 'read_file',
-        kind: 'read',
-        rawInput: { Path: `/tmp/.gemini/antigravity-cli/brain/${sid}/.system_generated/steps/1/media_0.png` },
-      },
-    })).toEqual({
-      outcome: { outcome: 'selected', optionId: 'deny' },
-    })
-    turn.dispose()
-
-    const pngBytes = new Uint8Array([137, 80, 78, 71])
-    const ref = { attachmentId: 'att-1', mediaType: 'image/png' as const, bytes: pngBytes.byteLength, width: 1, height: 1 }
-    const withImg = await buildToolResultContent(
-      [{ type: 'image', attachment: ref } as never],
-      {
-        supported: true,
-        readImage: async () => ({ ref, data: pngBytes }) as never,
-      },
-    )
-    expect(withImg).toEqual([{ type: 'image', data: Buffer.from(pngBytes).toString('base64'), mimeType: 'image/png' }])
-  })
-
-  it('reports sanitized refused tool names in AGY_NATIVE_ACTIVITY_REFUSED across resume boundaries', async () => {
-    const sid = 'sess-refuse-name'
-    let resolvePrompt!: (value: { stopReason: 'end_turn' }) => void
-    const promptPromise = new Promise<{ stopReason: 'end_turn' }>((resolve) => { resolvePrompt = resolve })
-    const turn = new PromptTurn(sid, {
-      link: { prompt: () => promptPromise, cancel: async () => undefined } as never,
-      bridge: {
-        hasScope: () => true,
-        hasPending: () => false,
-        deliverResults: async () => undefined,
-      } as never,
-      bridgeOwner: 'owner-refuse',
-      promptTimeoutMs: 60_000,
-      parkSettleMs: 5,
-      onTerminate: () => undefined,
-    })
-
-    turn.startPrompt([{ type: 'text', text: 'hi' }])
-    // 模拟上一步已因 MCP 工具挂起结束，随后在步间收到并行原生 read_file 与带路径脏名的权限请求
-    turn.finishRound()
-    while (await turn.nextChunk()) { /* drain step 1 */ }
-    turn.handleRequestPermission({
-      sessionId: sid,
-      options: [{ optionId: 'deny', name: 'Deny', kind: 'reject_once' }],
-      toolCall: { toolCallId: 'tc-1', name: 'read_file', kind: 'read', rawInput: { Path: 'C:/secret/a.txt' } },
-    })
-    turn.handleRequestPermission({
-      sessionId: sid,
-      options: [{ optionId: 'deny', name: 'Deny', kind: 'reject_once' }],
-      toolCall: { toolCallId: 'tc-2', name: 'read C:/secret/a.txt', kind: 'read' },
-    })
-
-    turn.resume()
-    resolvePrompt({ stopReason: 'end_turn' })
-    const chunks = []
-    for (;;) {
-      const next = await turn.nextChunk()
-      if (!next) break
-      chunks.push(next)
-    }
-    const finish = chunks.find((c) => c.type === 'finish')
-    expect(finish).toMatchObject({
-      type: 'finish',
-      reason: {
-        kind: 'error',
-        failure: {
-          code: 'AGY_NATIVE_ACTIVITY_REFUSED',
+      const mkReq = (pathValue: string, extra?: Partial<{ name: string; kind: string; locations: Array<{ path: string }> }>) => ({
+        sessionId: sid,
+        options: [
+          { optionId: 'allow', name: 'Allow', kind: 'allow_once' as const },
+          { optionId: 'deny', name: 'Deny', kind: 'reject_once' as const },
+        ],
+        toolCall: {
+          toolCallId: `tc-${Math.random().toString(36).slice(2)}`,
+          name: extra?.name ?? 'read_file',
+          kind: (extra?.kind ?? 'read') as 'read',
+          rawInput: { Path: pathValue },
+          ...(extra?.locations ? { locations: extra.locations } : {}),
         },
-      },
-    })
-    const message = finish && finish.type === 'finish' && finish.reason.kind === 'error' ? finish.reason.failure.message : ''
-    expect(message).toContain('2 次')
-    expect(message).toContain('（read_file）')
-    expect(message).not.toContain('secret')
+      })
+
+      // 1. 未回传过图片时必须拒绝
+      expect(matchOffloadedMediaRead(mkReq(mediaFile), {
+        sessionId: sid,
+        hasDeliveredImage: false,
+        allowedBrainRoots: [brainRoot],
+      })).toBeUndefined()
+
+      // 2. 本回合已回传图片：允许读取当前账号当前会话的 media_0.png
+      expect(matchOffloadedMediaRead(mkReq(`file://${mediaFile}`), {
+        sessionId: sid,
+        hasDeliveredImage: true,
+        allowedBrainRoots: [brainRoot],
+      })).toBe(mediaFile)
+
+      // 3. Windows file:///C:/... URI 合法路径匹配
+      const winBrain = 'C:\\Users\\demo\\.gemini\\antigravity-cli\\brain'
+      expect(matchOffloadedMediaRead(
+        mkReq(`file:///C:/Users/demo/.gemini/antigravity-cli/brain/${sid}/.system_generated/steps/4/media_0.png`),
+        { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [winBrain] },
+      )).toBe(join(winBrain, sid, '.system_generated', 'steps', '4', 'media_0.png'))
+
+      // 4. 跨会话 / 跨账号 / 路径穿越 / 软链逃逸 / 非只读工具 / 多路径夹带一律拒绝
+      expect(matchOffloadedMediaRead(
+        mkReq(join(brainRoot, 'other-sess', '.system_generated', 'steps', '2', 'media_0.png')),
+        { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [brainRoot] },
+      )).toBeUndefined()
+      expect(matchOffloadedMediaRead(
+        mkReq(mediaFile),
+        { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [join(root, 'other-account', 'brain')] },
+      )).toBeUndefined()
+      expect(matchOffloadedMediaRead(
+        mkReq(join(stepsDir, '..', '..', '..', '..', 'secret.png')),
+        { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [brainRoot] },
+      )).toBeUndefined()
+      expect(matchOffloadedMediaRead(
+        mkReq(escapedLink),
+        { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [brainRoot] },
+      )).toBeUndefined()
+      expect(matchOffloadedMediaRead(
+        mkReq(mediaFile, { name: 'write_file', kind: 'edit' }),
+        { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [brainRoot] },
+      )).toBeUndefined()
+      expect(matchOffloadedMediaRead(
+        mkReq(mediaFile, { locations: [{ path: outsideSecret }] }),
+        { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [brainRoot] },
+      )).toBeUndefined()
+
+      // 5. PromptTurn 端到端门控：回图前拒绝，回图后放行 offload media、仍拒绝普通工作区文件
+      const pending = new Set<string>(['call-img'])
+      const offloadedAllowed: string[] = []
+      const turn = new PromptTurn(sid, {
+        link: { prompt: () => new Promise(() => undefined), cancel: async () => undefined } as never,
+        bridge: {
+          hasPending: (id: string) => pending.has(id),
+          deliverResults: async () => { pending.clear() },
+          exposedToolSchemas: () => [],
+          exposedToolNames: () => [],
+        } as never,
+        bridgeOwner: 'owner-img',
+        promptTimeoutMs: 60_000,
+        parkSettleMs: 5,
+        allowedBrainRoots: [brainRoot],
+        onOffloadedMediaPermission: (p) => offloadedAllowed.push(p),
+        onTerminate: () => undefined,
+      })
+
+      expect(turn.handleRequestPermission(mkReq(mediaFile))).toEqual({
+        outcome: { outcome: 'selected', optionId: 'deny' },
+      })
+
+      await turn.deliverToolResults([{
+        callId: 'call-img',
+        text: 'image returned',
+        content: [{ type: 'image', data: 'iVBORw0KGgo=', mimeType: 'image/png' }],
+        isError: false,
+      }])
+
+      expect(turn.handleRequestPermission(mkReq(mediaFile))).toEqual({
+        outcome: { outcome: 'selected', optionId: 'allow' },
+      })
+      expect(offloadedAllowed).toEqual([mediaFile])
+      expect(turn.handleRequestPermission(mkReq(outsideSecret))).toEqual({
+        outcome: { outcome: 'selected', optionId: 'deny' },
+      })
+      turn.dispose()
+
+      // 6. buildToolResultContent 含图时自动附带 OFFLOADED_MEDIA_HINT_TEXT 引导
+      const pngBytes = new Uint8Array([137, 80, 78, 71])
+      const ref = { attachmentId: 'att-1', mediaType: 'image/png' as const, bytes: pngBytes.byteLength, width: 1, height: 1 }
+      const withImg = await buildToolResultContent(
+        [{ type: 'image', attachment: ref } as never],
+        {
+          supported: true,
+          readImage: async () => ({ ref, data: pngBytes }) as never,
+        },
+      )
+      expect(withImg).toEqual([
+        { type: 'image', data: Buffer.from(pngBytes).toString('base64'), mimeType: 'image/png' },
+        { type: 'text', text: OFFLOADED_MEDIA_HINT_TEXT },
+      ])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 
   it('fetchAgyUsage invokes `agy usage --json` directly without legacy fallback and classifies stdout sign-in errors', async () => {
@@ -237,6 +476,24 @@ describe('agy verification URL unescaping & refusal classification', () => {
     expect(unauth.status).toBe('error')
     expect(unauth.error?.code).toBe('token-missing')
     expect(unauthCalls).toHaveLength(1)
+  })
+
+  it('force-routes MCP tools exceeding 64-char full name limit or invalid chars to dsh_call_tool even under tiny budgets', () => {
+    const longName = 'mcp__jadx__get_main_application_classes_names' // 45 chars > 41
+    const illegalName = 'bad tool/name'
+    expect(longName.length).toBeGreaterThan(MCP_TOOL_MAX_SHORT_NAME_LEN)
+    expect(requiresRouterForNameSafety(longName)).toBe(true)
+    expect(requiresRouterForNameSafety(illegalName)).toBe(true)
+    expect(requiresRouterForNameSafety('bash')).toBe(false)
+
+    const tools: ToolSchema[] = [
+      { name: 'bash', description: 'run bash', parameters: { type: 'object', properties: {} } },
+      { name: longName, description: 'jadx long tool', parameters: { type: 'object', properties: {} } },
+      { name: illegalName, description: 'weird tool', parameters: { type: 'object', properties: {} } },
+    ]
+    const plan = planExposedTools(tools)
+    expect(plan.routedNames).toEqual([longName, illegalName])
+    expect(plan.exposed.map((t) => t.name)).toEqual(['bash', BRIDGE_ROUTER_TOOL_NAME])
   })
 
   it('parses agy conversations list, validates clean IDs, and runs compact/clean-old', async () => {

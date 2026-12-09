@@ -1,14 +1,13 @@
 /**
- * 私有 loopback MCP 桥（v1.0 多会话并发 + 纯 2 入口实时动态发现版）。
+ * 私有 loopback MCP 桥（v1.0 真正多会话并发版）。
  *
- * 核心设计：
- * - 每个对话作用域（`owner`）独立拥有 Bearer token、实时 `options.tools` 引用、HTTP 会话表、
- *   `pending` 挂起调用队列与 `onParked` 监听器，同一共享 ACP 进程上的多个并发对话互不干扰；
- * - 唯一真源：对 `agy` 永远只暴露 `dsh_discover_tools` 与 `dsh_call_tool` 两个固定入口，
- *   所有发现与参数校验均在调用当下直接读取 `scope.tools`（DSH 最新传入的 `options.tools`），
- *   彻底消除静态签名表、核心白名单、字节预算切分器与门卫派生名单的一致性漂移。
+ * 相比旧版的核心改造（方案 A）：
+ * - 每个对话作用域（`owner`）独立拥有 Bearer token、工具目录、HTTP 会话表、
+ *   `pending` 挂起调用队列与 `onParked` 监听器；
+ * - 彻底移除全局单一 `#activeOwner` 瓶颈：同一共享 ACP 进程上的多个并发对话
+ *   可同时运行回合、同时 park 工具调用、独立回喂与独立取消，互不干扰。
  */
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -29,15 +28,16 @@ import {
 import type { OtelBridgeConfig, OtelUsageSample } from './otel-receiver.js'
 export type { OtelBridgeConfig, OtelUsageSample }
 import {
-  BRIDGE_CALL_TOOL_NAME,
-  BRIDGE_DISCOVER_TOOL_NAME,
-  BRIDGE_EXPOSED_TOOL_SCHEMAS,
+  BRIDGE_ROUTER_TOOL_NAME,
   MCP_TOOL_ALWAYS_LOAD_META,
-  discoverToolsLocally,
+  formatFullToolSchema,
   formatMissingParameterHints,
   inspectToolArguments,
+  planExposedTools,
   renderToolSignature,
+  safeKeyNames,
 } from '../session/tool-args.js'
+import type { ExposedToolsPlan } from '../session/tool-args.js'
 
 export const AGY_BRIDGE_ERROR = {
   NOT_LISTENING: 'AGY_BRIDGE_NOT_LISTENING',
@@ -49,28 +49,11 @@ export const AGY_BRIDGE_ERROR = {
 } as const
 
 export const BRIDGE_MCP_SERVER_NAME = 'dsh-tools'
-/**
- * 生成一个桥实例专属的调用号前缀。
- *
- * [antigravity-acp team 2026-12-07 -06:00] 现象：一个会话切到 Gemini 后再切回来，
- * 历史就读不出来，界面报「stored log is corrupt: PTC dispatch repeats subCallId」。
- * 证据：本机会话里工具调用号是 `dsh-tools-<n>`，n 由每个桥实例自己的 `#callSeq`
- * 从 1 数起；适配器重载后实例重建，编号又从 1 开始，撞上本会话已经用过的编号
- * （实测 `dsh-tools-184`、`-186`、`-5` 各出现两次）。宿主把「同一个调用号出现两次」
- * 判成整份日志损坏，于是连历史一起打不开，尽管事件一条没丢。
- * 选择：前缀必须是**每个实例各取一份**，不能做成模块级常量——适配器重载发生在同一个
- * 进程里，模块级常量对前后两个实例是同一个值，等于没修（临时回归已实测到这一点，
- * 两个实例仍然给出同一个调用号）。递增计数保留，同一实例内仍可读。
- * 宿主只把调用号当不透明字符串，不解析格式。
- * 验证：临时回归用两个桥实例各取首个调用号断言互不相同，通过后按团队规则删除。
- */
-const newCallIdNamespace = (): string => randomBytes(6).toString('hex')
 export const BRIDGE_AUTH_HEADER = 'authorization'
 export const BRIDGE_SESSION_HEADER = 'mcp-session-id'
 
 const DEFAULT_SCOPE_OWNER = '__default__'
 const MAX_SCOPES = 128
-const ROUTER_PREFIX_RE = new RegExp(`^mcp_${BRIDGE_MCP_SERVER_NAME}_(?:[0-9a-f]{8}_)?`, 'i')
 
 export function matchesBridgeToken(header: string | string[] | undefined, token: string): boolean {
   if (typeof header !== 'string') return false
@@ -93,10 +76,13 @@ export interface BridgeToolResult {
   isError: boolean
 }
 
+type ToolListNotifier = (notification: { method: 'notifications/tools/list_changed' }) => Promise<void>
+
 interface PendingEntry {
   owner: string
   call: BridgeParkedCall
   settle: (result: CallToolResult) => void
+  sendNotification?: ToolListNotifier
 }
 
 interface HttpChannel {
@@ -111,6 +97,11 @@ interface BridgeScope {
   generation: number
   valid: boolean
   tools: readonly ToolSchema[]
+  exposedPlan: ExposedToolsPlan
+  toolsFingerprint: string
+  toolsVersion: number
+  lastListedVersion: number | undefined
+  lastNotifiedVersion: number | undefined
   readonly sessions: Map<string, HttpChannel>
   readonly pending: Map<string, PendingEntry>
   readonly listeners: Set<(call: BridgeParkedCall) => void>
@@ -120,6 +111,29 @@ export interface ToolsListedDiagnostic {
   readonly owner: string
   readonly totalTools: number
   readonly exposedTools: number
+  readonly routedTools: number
+  readonly rawBytes: number
+  readonly exposedBytes: number
+  readonly estimatedAgyBytes: number
+  readonly estimatedAgyTokens: number
+  readonly compacted: boolean
+}
+
+const EMPTY_PLAN: ExposedToolsPlan = {
+  exposed: [],
+  routedNames: [],
+  rawBytes: 0,
+  exposedBytes: 0,
+  estimatedAgyBytes: 0,
+  estimatedAgyTokens: 0,
+  compacted: false,
+}
+
+const ROUTER_PREFIX_RE = new RegExp(`^mcp_${BRIDGE_MCP_SERVER_NAME}_(?:[0-9a-f]{8}_)?`, 'i')
+
+function fingerprintTools(tools: readonly ToolSchema[]): string {
+  if (tools.length === 0) return ''
+  return createHash('sha256').update(JSON.stringify(tools)).digest('hex')
 }
 
 export interface McpToolBridgeOptions {
@@ -144,8 +158,6 @@ export class McpToolBridge {
   #address: string | undefined
   #otelEndpoint: string | undefined
   #callSeq = 0
-  /** 本实例专属的调用号前缀：实例重建即换新，调用号因此不会跨实例相撞。 */
-  readonly #callIdNamespace = newCallIdNamespace()
 
   constructor(options: McpToolBridgeOptions = {}) {
     this.#requestedPort = options.port ?? 0
@@ -179,10 +191,22 @@ export class McpToolBridge {
     return () => { scope.listeners.delete(listener) }
   }
 
-  /** 实时更新当前对话作用域唯一权威的 `options.tools` 引用。 */
   publishTools(tools: readonly ToolSchema[], owner = DEFAULT_SCOPE_OWNER): void {
     const scope = this.#getOrCreateScope(owner)
-    scope.tools = tools
+    this.#updateScopeTools(scope, tools, true)
+  }
+
+  /** 暴露给 `agy` 的实际 MCP 工具清单（溢出时含合成路由工具 `dsh_call_tool`），供权限识别放行使用。 */
+  exposedToolSchemas(owner = DEFAULT_SCOPE_OWNER): readonly ToolSchema[] {
+    return this.#scopes.get(owner)?.exposedPlan.exposed ?? []
+  }
+
+  exposedToolNames(owner = DEFAULT_SCOPE_OWNER): string[] {
+    return this.exposedToolSchemas(owner).map((tool) => tool.name)
+  }
+
+  exposedToolsPlan(owner = DEFAULT_SCOPE_OWNER): ExposedToolsPlan {
+    return this.#scopes.get(owner)?.exposedPlan ?? EMPTY_PLAN
   }
 
   hasScope(owner: string): boolean {
@@ -197,21 +221,23 @@ export class McpToolBridge {
       existing.generation += 1
       existing.token = randomBytes(32).toString('hex')
       existing.valid = true
-      existing.tools = tools
+      existing.lastListedVersion = undefined
+      existing.lastNotifiedVersion = undefined
+      this.#updateScopeTools(existing, tools, false)
       this.#closeScopeChannels(existing)
       this.#touchScope(existing)
     } else {
       const created = this.#getOrCreateScope(owner)
-      created.tools = tools
+      this.#updateScopeTools(created, tools, false)
     }
   }
 
-  /** 复用已有 ACP 会话：刷新该作用域的实时工具目录，保留 token 与既有 MCP 通道。 */
+  /** 复用已有 ACP 会话：仅刷新该作用域的工具目录，保留 token 与既有 MCP 通道。 */
   activateRound(tools: readonly ToolSchema[], owner: string): boolean {
     const scope = this.#scopes.get(owner)
     if (!scope || !scope.valid) return false
     this.resetPending('已切换 ACP 回合', owner)
-    scope.tools = tools
+    this.#updateScopeTools(scope, tools, true)
     this.#touchScope(scope)
     return true
   }
@@ -224,6 +250,10 @@ export class McpToolBridge {
     scope.token = randomBytes(32).toString('hex')
     scope.valid = false
     scope.tools = []
+    scope.exposedPlan = EMPTY_PLAN
+    scope.toolsFingerprint = ''
+    scope.lastListedVersion = undefined
+    scope.lastNotifiedVersion = undefined
     this.resetPending(reason, owner)
     this.#closeScopeChannels(scope)
   }
@@ -237,6 +267,10 @@ export class McpToolBridge {
     scope.generation += 1
     scope.valid = false
     scope.tools = []
+    scope.exposedPlan = EMPTY_PLAN
+    scope.toolsFingerprint = ''
+    scope.lastListedVersion = undefined
+    scope.lastNotifiedVersion = undefined
     scope.listeners.clear()
     this.#closeScopeChannels(scope)
     this.#scopes.delete(owner)
@@ -270,6 +304,17 @@ export class McpToolBridge {
       }
       scope.pending.delete(result.callId)
       this.#callOwners.delete(result.callId)
+      // 真机 1.5.21 实测：`agy` 不维持独立 GET SSE，但在 `tools/call` 响应 SSE 流内推送
+      // `notifications/tools/list_changed` 会立刻触发重拉 `tools/list`。
+      if (
+        entry.sendNotification
+        && scope.lastListedVersion !== undefined
+        && scope.toolsVersion > scope.lastListedVersion
+        && scope.lastNotifiedVersion !== scope.toolsVersion
+      ) {
+        scope.lastNotifiedVersion = scope.toolsVersion
+        await entry.sendNotification({ method: 'notifications/tools/list_changed' }).catch(() => undefined)
+      }
       entry.settle({
         content: result.content ?? [{ type: 'text', text: result.text }],
         isError: result.isError,
@@ -359,6 +404,7 @@ export class McpToolBridge {
       scope.listeners.clear()
       scope.valid = false
       scope.tools = []
+      scope.exposedPlan = EMPTY_PLAN
     }
     await Promise.all(channels.map((channel) => this.#closeChannelQuietly(channel)))
     this.#otelListeners.clear()
@@ -381,6 +427,11 @@ export class McpToolBridge {
       generation: 0,
       valid: true,
       tools: [],
+      exposedPlan: EMPTY_PLAN,
+      toolsFingerprint: '',
+      toolsVersion: 0,
+      lastListedVersion: undefined,
+      lastNotifiedVersion: undefined,
       sessions: new Map(),
       pending: new Map(),
       listeners: new Set(),
@@ -408,6 +459,7 @@ export class McpToolBridge {
       victim.generation += 1
       victim.valid = false
       victim.tools = []
+      victim.exposedPlan = EMPTY_PLAN
       this.#closeScopeChannels(victim)
       this.#scopes.delete(victim.owner)
     }
@@ -558,26 +610,66 @@ export class McpToolBridge {
     return channel
   }
 
+  #updateScopeTools(scope: BridgeScope, tools: readonly ToolSchema[], notifyStandalone: boolean): void {
+    const nextFp = fingerprintTools(tools)
+    scope.tools = [...tools]
+    if (nextFp === scope.toolsFingerprint && (tools.length === 0 || scope.exposedPlan.exposed.length > 0)) return
+    scope.exposedPlan = planExposedTools(scope.tools)
+    if (nextFp === scope.toolsFingerprint) return
+    scope.toolsFingerprint = nextFp
+    scope.toolsVersion += 1
+    if (
+      notifyStandalone
+      && scope.lastListedVersion !== undefined
+      && scope.toolsVersion > scope.lastListedVersion
+      && scope.pending.size === 0
+    ) {
+      this.#notifyStandaloneChannels(scope)
+    }
+  }
+
+  #notifyStandaloneChannels(scope: BridgeScope): void {
+    for (const channel of scope.sessions.values()) {
+      void channel.server.server.sendToolListChanged().catch(() => undefined)
+    }
+  }
+
   #createServer(scope: BridgeScope): McpServer {
     const generation = scope.generation
-    const server = new McpServer({ name: BRIDGE_MCP_SERVER_NAME, version: '1.0.0' }, { capabilities: { tools: {} } })
+    const server = new McpServer({ name: BRIDGE_MCP_SERVER_NAME, version: '1.0.0' }, { capabilities: { tools: { listChanged: true } } })
     server.server.setRequestHandler(ListToolsRequestSchema, () => {
       if (!scope.valid || generation !== scope.generation) return { tools: [] }
+      scope.lastListedVersion = scope.toolsVersion
       return { tools: this.#mcpTools(scope) }
     })
-    server.server.setRequestHandler(CallToolRequestSchema, (request) =>
-      this.#handleToolCall(scope, request.params.name, request.params.arguments, generation),
+    server.server.setRequestHandler(CallToolRequestSchema, (request, extra) =>
+      this.#parkCall(
+        scope,
+        request.params.name,
+        request.params.arguments,
+        generation,
+        extra?.sendNotification
+          ? (notification) => extra.sendNotification(notification)
+          : undefined,
+      ),
     )
     return server
   }
 
   #mcpTools(scope: BridgeScope): Tool[] {
+    const plan = scope.exposedPlan
     this.#onToolsListed?.({
       owner: scope.owner,
       totalTools: scope.tools.length,
-      exposedTools: BRIDGE_EXPOSED_TOOL_SCHEMAS.length,
+      exposedTools: plan.exposed.length,
+      routedTools: plan.routedNames.length,
+      rawBytes: plan.rawBytes,
+      exposedBytes: plan.exposedBytes,
+      estimatedAgyBytes: plan.estimatedAgyBytes,
+      estimatedAgyTokens: plan.estimatedAgyTokens,
+      compacted: plan.compacted,
     })
-    return BRIDGE_EXPOSED_TOOL_SCHEMAS.map((tool) => ({
+    return plan.exposed.map((tool) => ({
       name: tool.name,
       description: tool.description,
       inputSchema: tool.parameters as Tool['inputSchema'],
@@ -585,40 +677,96 @@ export class McpToolBridge {
     }))
   }
 
-  #parseSuppliedArguments(supplied: unknown): { ok: true; args: Record<string, unknown> } | { ok: false; message: string } {
+  #unwrapRouterCall(
+    scope: BridgeScope,
+    rawArgs: Record<string, unknown> | undefined,
+  ): { ok: true; name: string; args: Record<string, unknown> } | { ok: false; message: string } {
+    const rawName = typeof rawArgs?.name === 'string' ? rawArgs.name.trim() : ''
+    if (!rawName) {
+      return {
+        ok: false,
+        message: `${AGY_BRIDGE_ERROR.INVALID_ARGUMENTS}: ${BRIDGE_ROUTER_TOOL_NAME} 缺少必填参数 name（目标 DSH 工具短名）。`,
+      }
+    }
+    const targetName = rawName.replace(ROUTER_PREFIX_RE, '')
+    if (!scope.tools.some((tool) => tool.name === targetName)) {
+      return {
+        ok: false,
+        message: `${AGY_BRIDGE_ERROR.UNKNOWN_TOOL}: ${targetName}（请对照 <dsh-tool-signatures> 中的准确工具短名）`,
+      }
+    }
+    const supplied = rawArgs?.arguments
     if (supplied === undefined || supplied === null) {
-      return { ok: true, args: {} }
+      return { ok: true, name: targetName, args: {} }
     }
     if (typeof supplied === 'string') {
       const trimmed = supplied.trim()
-      if (!trimmed) return { ok: true, args: {} }
+      if (!trimmed) return { ok: true, name: targetName, args: {} }
       try {
         const parsed: unknown = JSON.parse(trimmed)
         if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          return { ok: true, args: parsed as Record<string, unknown> }
+          return { ok: true, name: targetName, args: parsed as Record<string, unknown> }
         }
       } catch {
         // 下方统一报 INVALID_ARGUMENTS
       }
       return {
         ok: false,
-        message: `${AGY_BRIDGE_ERROR.INVALID_ARGUMENTS}: ${BRIDGE_CALL_TOOL_NAME}.arguments 必须是合法 JSON 对象。`,
+        message: `${AGY_BRIDGE_ERROR.INVALID_ARGUMENTS}: ${BRIDGE_ROUTER_TOOL_NAME}.arguments 必须是合法 JSON 对象。`,
       }
     }
     if (typeof supplied === 'object' && !Array.isArray(supplied)) {
-      return { ok: true, args: supplied as Record<string, unknown> }
+      return { ok: true, name: targetName, args: supplied as Record<string, unknown> }
     }
     return {
       ok: false,
-      message: `${AGY_BRIDGE_ERROR.INVALID_ARGUMENTS}: ${BRIDGE_CALL_TOOL_NAME}.arguments 必须是 JSON 对象。`,
+      message: `${AGY_BRIDGE_ERROR.INVALID_ARGUMENTS}: ${BRIDGE_ROUTER_TOOL_NAME}.arguments 必须是 JSON 对象。`,
     }
   }
 
-  #handleToolCall(
+  #describeToolsLocally(scope: BridgeScope, rawNames: readonly string[]): CallToolResult {
+    const cleaned = rawNames
+      .map((item) => item.trim().replace(ROUTER_PREFIX_RE, ''))
+      .filter((item) => item.length > 0)
+      .slice(0, 10)
+    if (cleaned.length === 0) {
+      return {
+        content: [{
+          type: 'text',
+          text: `${AGY_BRIDGE_ERROR.INVALID_ARGUMENTS}: 请至少传入 1 个 DSH 工具短名（见 <dsh-tool-signatures>）。`,
+        }],
+        isError: true,
+      }
+    }
+    const found: string[] = []
+    const unknown: string[] = []
+    for (const targetName of cleaned) {
+      const tool = scope.tools.find((item) => item.name === targetName)
+      if (tool) found.push(formatFullToolSchema(tool))
+      else unknown.push(targetName)
+    }
+    if (found.length === 0) {
+      return {
+        content: [{
+          type: 'text',
+          text: `${AGY_BRIDGE_ERROR.UNKNOWN_TOOL}: ${unknown.join(', ')}（请对照 <dsh-tool-signatures> 中的准确工具短名）`,
+        }],
+        isError: true,
+      }
+    }
+    const suffix = unknown.length > 0 ? `\n\n未找到以下工具：${unknown.join(', ')}` : ''
+    return {
+      content: [{ type: 'text', text: `${found.join('\n\n')}${suffix}` }],
+      isError: false,
+    }
+  }
+
+  #parkCall(
     scope: BridgeScope,
     name: string,
     args: Record<string, unknown> | undefined,
     generation: number,
+    sendNotification?: ToolListNotifier,
   ): Promise<CallToolResult> {
     if (this.#closed || !scope.valid || generation !== scope.generation) {
       return Promise.resolve({
@@ -627,83 +775,52 @@ export class McpToolBridge {
       })
     }
 
-    if (name === BRIDGE_DISCOVER_TOOL_NAME) {
-      const result = discoverToolsLocally(scope.tools, args, {
-        stripPrefixRe: ROUTER_PREFIX_RE,
-        invalidArgsCode: AGY_BRIDGE_ERROR.INVALID_ARGUMENTS,
-        unknownToolCode: AGY_BRIDGE_ERROR.UNKNOWN_TOOL,
-      })
-      return Promise.resolve({
-        content: [{ type: 'text', text: result.text }],
-        isError: result.isError,
-      })
+    let resolvedName = name
+    let resolvedArgs: Record<string, unknown> = args ?? {}
+    const isSyntheticRouter = name === BRIDGE_ROUTER_TOOL_NAME
+      && !scope.tools.some((tool) => tool.name === BRIDGE_ROUTER_TOOL_NAME)
+    if (isSyntheticRouter) {
+      if (args?.describe === true) {
+        const rawName = typeof args.name === 'string' ? args.name : ''
+        return Promise.resolve(this.#describeToolsLocally(scope, rawName ? [rawName] : []))
+      }
+      const unwrapped = this.#unwrapRouterCall(scope, args)
+      if (!unwrapped.ok) {
+        return Promise.resolve({
+          content: [{ type: 'text', text: unwrapped.message }],
+          isError: true,
+        })
+      }
+      resolvedName = unwrapped.name
+      resolvedArgs = unwrapped.args
     }
 
-    if (name !== BRIDGE_CALL_TOOL_NAME) {
-      return Promise.resolve({
-        content: [{
-          type: 'text',
-          text: `${AGY_BRIDGE_ERROR.UNKNOWN_TOOL}: ${name}（本桥仅暴露 ${BRIDGE_DISCOVER_TOOL_NAME} 与 ${BRIDGE_CALL_TOOL_NAME} 两个固定入口；请通过 ${BRIDGE_CALL_TOOL_NAME}({ name: "<DSH 工具名>", arguments: ... }) 调用 DSH 工具）`,
-        }],
-        isError: true,
-      })
-    }
-
-    if (args && Object.hasOwn(args, 'describe')) {
-      return Promise.resolve({ content: [{ type: 'text', text: 'Use dsh_discover_tools({names:[name]}) to inspect a tool. No tool was called.' }], isError: true })
-    }
-    const rawName = typeof args?.name === 'string' ? args.name.trim() : ''
-    if (!rawName) {
-      return Promise.resolve({
-        content: [{
-          type: 'text',
-          text: `${AGY_BRIDGE_ERROR.INVALID_ARGUMENTS}: ${BRIDGE_CALL_TOOL_NAME} 缺少必填参数 name（目标 DSH 工具名，可由 ${BRIDGE_DISCOVER_TOOL_NAME} 实时获取）。`,
-        }],
-        isError: true,
-      })
-    }
-
-    const parsedArgs = this.#parseSuppliedArguments(args?.arguments)
-    if (!parsedArgs.ok) {
-      return Promise.resolve({
-        content: [{ type: 'text', text: parsedArgs.message }],
-        isError: true,
-      })
-    }
-    const resolvedArgs = parsedArgs.args
-
-    const tool = scope.tools.find((candidate) => candidate.name === rawName)
+    const tool = scope.tools.find((item) => item.name === resolvedName)
     if (!tool) {
       return Promise.resolve({
-        content: [{
-          type: 'text',
-          text: `${AGY_BRIDGE_ERROR.UNKNOWN_TOOL}: ${rawName}（当前会话实时工具表中不存在该工具；请先调用 ${BRIDGE_DISCOVER_TOOL_NAME} 查询当前可用工具名）`,
-        }],
+        content: [{ type: 'text', text: `${AGY_BRIDGE_ERROR.UNKNOWN_TOOL}: ${resolvedName}` }],
         isError: true,
       })
     }
-
     const { missing } = inspectToolArguments(tool, resolvedArgs)
     if (missing.length > 0) {
       const hints = formatMissingParameterHints(tool, missing)
       return Promise.resolve({
         content: [{
           type: 'text',
-          text: `${AGY_BRIDGE_ERROR.INVALID_ARGUMENTS}: ${tool.name} 缺少必填参数 ${missing.join(', ')}。实时签名：${renderToolSignature(tool)}。${hints}\n请补齐后重新调用。`,
+          text: `${AGY_BRIDGE_ERROR.INVALID_ARGUMENTS}: ${resolvedName} 缺少必填参数 ${safeKeyNames(missing).join(', ')}。正确签名：${renderToolSignature(tool)}。${hints}\n请补齐后重新调用。`,
         }],
         isError: true,
       })
     }
-
-    // 前缀保证跨实例唯一：适配器重载后计数器归零，只靠递增会撞上本会话已用过的调用号，
-    // 宿主据此判定整份会话日志损坏（见 newCallIdNamespace 的说明）。
-    const callId = `${BRIDGE_MCP_SERVER_NAME}-${this.#callIdNamespace}-${++this.#callSeq}`
-    const call: BridgeParkedCall = { callId, name: tool.name, arguments: JSON.stringify(resolvedArgs) }
+    const callId = `${BRIDGE_MCP_SERVER_NAME}-${++this.#callSeq}`
+    const call: BridgeParkedCall = { callId, name: resolvedName, arguments: JSON.stringify(resolvedArgs) }
     return new Promise<CallToolResult>((resolve) => {
       scope.pending.set(callId, {
         owner: scope.owner,
         call,
         settle: resolve,
+        ...(sendNotification ? { sendNotification } : {}),
       })
       this.#callOwners.set(callId, scope.owner)
       for (const listener of scope.listeners) listener(call)

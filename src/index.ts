@@ -177,6 +177,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     subprocess: ctx.subprocess,
     readConfig: () => config,
     resolveAccount: () => accounts.active(),
+    cacheDir,
     isLinkBusy: (link) => adapterRef?.isLinkBusy(link) ?? false,
     resolveOtelConfig: () => adapterRef?.ensureOtelConfig() ?? Promise.resolve(undefined),
     log,
@@ -418,6 +419,6 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     deadline = setTimeout(() => { void old.close() }, config.promptTimeoutMs ?? 1_800_000)
     deadline.unref?.()
     reload.retired.add(old)
-    adapter.retire(() => { void old.close() })
+    adapter.retire('插件受管升级，旧实例进入挂起回合移交')
   }, 'antigravity-acp: lifecycle teardown')
 }
