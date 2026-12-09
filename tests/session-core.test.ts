@@ -221,7 +221,7 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
       .toEqual({ ok: true, needsConfigUpdate: false })
   })
 
-  it('evaluateRecordContinuity allows in-place effort/model switch without replay, resets on account/cwd/inFlight/compaction, rejects system change', () => {
+  it('evaluateRecordContinuity allows in-place effort/model switch without replay, resets on account/cwd/inFlight/compaction/system change, rejects invalid or legacy mismatch', () => {
     const u1 = createUserMessage({ content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } })
     const a1 = createAssistantMessage({ content: [{ type: 'text', text: 'ok' }], source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
     const u2 = createUserMessage({ content: [{ type: 'text', text: 'again' }], source: { kind: 'user' } })
@@ -249,8 +249,11 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     // 3. 同 provider 切换模型（system 不变）→ 允许原位复用/resume（免重放），标 needsConfigUpdate: true
     expect(evaluateRecordContinuity(record, { ...base, model: 'claude-sonnet-5-5', reasoningEffort: effort('high'), messages: [u1, a1, u2] }, '/work', 'primary'))
       .toEqual({ ok: true, needsConfigUpdate: true })
-    // 4. 换系统提示 → unrecoverable
+    // 4. 换系统提示（历史前缀与上一轮输出均合法）→ reset-fresh（保留历史重建会话，不把对话永久锁死在 unrecoverable）；
+    //    若同时缺失上一轮合法输出或重复旧前缀，则仍判 unrecoverable
     expect(evaluateRecordContinuity(record, { ...base, system: 'OTHER', reasoningEffort: effort('high'), messages: [u1, a1, u2] }, '/work', 'primary'))
+      .toMatchObject({ ok: false, kind: 'reset-fresh', reason: '系统提示已变化，按新会话继续（历史保留）' })
+    expect(evaluateRecordContinuity(record, { ...base, system: 'OTHER', reasoningEffort: effort('high'), messages: [u1, u2] }, '/work', 'primary'))
       .toMatchObject({ ok: false, kind: 'unrecoverable' })
     // 5. 旧映射同时缺少 routeBase / routeSystem 时保持保守语义
     const legacy = { ...record } as Record<string, unknown>

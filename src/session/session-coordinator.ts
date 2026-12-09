@@ -5,9 +5,9 @@
  * 所有决策走同一个纯函数 `evaluateRecordContinuity`，结果显式分为四种：
  * - `reuse`：当前内存连接、账号与桥作用域均有效，直接增量发送（模型或思考档位变化时先原位 `session/set_config_option`，免重放）；
  * - `resume`：历史合法，走 `session/resume` 接回原 ACP 会话并同步当前模型/档位（免重放）；
- * - `reset-fresh`：账号切换 / 前缀压缩 / 异常中断 / 指纹升级 / 上轮失效会话清理后重试，
+ * - `reset-fresh`：账号切换 / 系统提示变化 / 前缀压缩 / 异常中断 / 指纹升级 / 上轮失效会话清理后重试，
  *   丢弃旧映射并明确重开新会话（保留历史）；
- * - `unrecoverable`：系统提示变化、历史不合法或映射缺失，直接报 `AGY_SESSION_UNRECOVERABLE`。
+ * - `unrecoverable`：历史不合法、旧版无路由基线映射失配或映射缺失，直接报 `AGY_SESSION_UNRECOVERABLE`。
  */
 import type { SessionConfigOption } from '@agentclientprotocol/sdk'
 import type { ContentBlock, GenerateOptions } from '@deepseek-ai/dsh-llm'
@@ -121,7 +121,7 @@ export function evaluateRecordContinuity(
   currentAccountId?: string,
 ):
   | { ok: true; needsConfigUpdate: boolean; deltaStartIndex?: number }
-  | { ok: false; kind: 'reset-fresh' | 'unrecoverable'; reason: string } {
+  | { ok: false; kind: 'reset-fresh' | 'unrecoverable'; reason: string; deltaStartIndex?: number } {
   if (record.inFlight === true) {
     return { ok: false, kind: 'reset-fresh', reason: '上一轮在途时进程中断或未正常收尾，按新会话继续（历史保留）' }
   }
@@ -135,6 +135,7 @@ export function evaluateRecordContinuity(
     return { ok: false, kind: 'reset-fresh', reason: '当前账号已切换，按新会话继续（历史保留）' }
   }
   let needsConfigUpdate = false
+  let systemChanged = false
   if (record.route !== routeFingerprint(options)) {
     // 模型与思考档位均是 ACP 运行时可调的 `config_option`（真机实测：live 复用与跨进程 resume
     // 均支持原位 `session/set_config_option` 热切模型与思考档位并保留上下文）。
@@ -143,9 +144,17 @@ export function evaluateRecordContinuity(
     const sameBase = record.routeBase !== undefined && record.routeBase === routeBaseFingerprint(options)
     const sameSystem = record.routeSystem !== undefined && record.routeSystem === routeSystemFingerprint(options)
     if (!sameBase && !sameSystem) {
-      return { ok: false, kind: 'unrecoverable', reason: '模型、思考档位或系统提示已变化' }
+      // [dsh-bundle-antigravity-acp 2026-12-08 -06:00] 旧映射同时缺少 routeBase / routeSystem 时保持保守
+      // unrecoverable；现代映射若因 options.system 变化（如宿主/插件升级、预设或模式切换）而失配，先继续完成
+      // 下文历史前缀、上一轮输出、工具调用 ID 与非空增量校验——非法/伪造历史仍判 unrecoverable，合法对话则走
+      // reset-fresh 重开新 ACP 会话（保留对话历史并替换旧映射），彻底杜绝把已有会话永久锁死在 AGY_SESSION_UNRECOVERABLE。
+      if (record.routeBase === undefined && record.routeSystem === undefined) {
+        return { ok: false, kind: 'unrecoverable', reason: '模型、思考档位或系统提示已变化' }
+      }
+      systemChanged = true
+    } else {
+      needsConfigUpdate = true
     }
-    needsConfigUpdate = true
   }
 
   let deltaStartIndex: number | undefined
@@ -210,6 +219,14 @@ export function evaluateRecordContinuity(
   const skipToolResults = shouldSkipToolResultsForRecord(options.messages, deltaStartIndex, record.cancelled)
   if (incrementalMessages(options.messages, deltaStartIndex, { skipToolResults }).length === 0) {
     return { ok: false, kind: 'unrecoverable', reason: '没有可发送的增量消息' }
+  }
+  if (systemChanged) {
+    return {
+      ok: false,
+      kind: 'reset-fresh',
+      reason: '系统提示已变化，按新会话继续（历史保留）',
+      deltaStartIndex,
+    }
   }
   return adjustedByDevRetirement
     ? { ok: true, needsConfigUpdate, deltaStartIndex }

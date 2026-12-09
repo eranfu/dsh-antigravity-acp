@@ -130,7 +130,7 @@ export function routeBaseFingerprint(
  *
  * 模型与思考档位均为 ACP 的运行时 `config_option`，只要 provider 与 system 保持一致，
  * 切换模型或档位均可在原 ACP 会话上通过 `session/set_config_option` 原位续聊（免重放）；
- * 只有 system 本身变化才视为不可恢复。
+ * 当 system 本身变化且历史合法时，协调器走 `reset-fresh` 保留历史重建 ACP 会话。
  */
 export function routeSystemFingerprint(
   options: Pick<GenerateOptions, 'provider' | 'system'>,

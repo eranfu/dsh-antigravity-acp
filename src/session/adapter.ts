@@ -535,8 +535,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
    * 旧 `session/cancel` 收敛并关闭旧进程会话句柄的机制。
    * 选择：新增异步 `handoffParked`（保留 `continueParked` 兼容旧代退休实例）：精确匹配仍原地续轮；
    * 不匹配时先复用 `evaluateRecordContinuity({ ...live, cancelled: true })` 与身份/任务输入校验做
-   * 无副作用预判——非法请求（伪造 toolCallId、system 变化、同 revision 异常 dir、陈旧重复前缀、
-   * 仅含被动宿主上下文而无工具结果或任务输入）仍直接 fail-closed 且不破坏原挂起回合；合法偏离则先
+   * 无副作用预判——非法请求（伪造 toolCallId、同 revision 异常 dir、陈旧重复前缀、
+   * 仅含被动宿主上下文而无工具结果或任务输入）仍直接 fail-closed 且不破坏原挂起回合；合法偏离
+   * （含切模型/档位、系统提示变化且携带合法工具结果或任务输入、上下文压缩/裁剪、切账号/重登录）则先
    * `abort` 旧回合、等待 `pendingCancel` 收敛（使 `onPromptSettled` 落盘 `cancelled: true`）并
    * 关闭旧链路上的 ACP 会话，再交还新实例走 `session/resume` + `session/set_config_option` 或
    * `reset-fresh` 接管，同时对前一次取消未决的 `pendingCancel` 串行等待，避免新旧进程并发写同一会话。
@@ -623,6 +624,15 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     )
     if (!check.ok) {
       if (check.kind === 'reset-fresh') {
+        if (check.deltaStartIndex !== undefined) {
+          const skipTools = shouldSkipToolResultsForRecord(options.messages, check.deltaStartIndex, true)
+          const deltaItems = incrementalMessages(options.messages, check.deltaStartIndex, { skipToolResults: skipTools })
+          const verifiedTool = !skipTools && deltaItems.some((message) => message.role === 'tool')
+          const taskInput = deltaItems.some((message) => isUserTaskInput(message))
+          if (!verifiedTool && !taskInput) {
+            return { allow: false }
+          }
+        }
         return { allow: true, resetFresh: true, reason: check.reason }
       }
       return { allow: false }
