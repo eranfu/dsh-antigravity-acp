@@ -577,7 +577,20 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       yield { type: 'finish', reason: { kind: 'aborted', failure: { code: AGY_TURN_ERROR.ABORTED, message: 'Antigravity ACP 请求已取消' } } }
       return
     }
-    if (this.#options.hasAccountProviders?.() && options.purpose !== undefined
+    // [antigravity-acp team 2026-12-09 -06:00] 只拦「没有点名账号」的内部辅助请求。
+    // 现象：会话最近一步跑在 agy-<slug>/gemini-4-carbon 上，用户改选任何模型（Codex、Orchestrator、
+    // 内网 Claude）都立即失败：MODEL_SWITCH_COMPACTION_FAILED「context compaction failed: Antigravity
+    // 内部辅助请求必须显式指定一个已登录账号」，compaction/start→end 仅 7 ms，没有发出任何模型请求。
+    // 证据：宿主切换模型前用上一步的路由做压缩（purpose 已设置）；团队账号插件
+    // dsh-codex-accounts 的 openAccountStream 在每个 agy-<slug> 请求上都带 antigravityAccount
+    // （id+dir），#resolveRoundAccount 据此得到 round.explicit；但本拦截只看 purpose 和 provider，
+    // 从不看 round.explicit，于是已经点名账号的压缩/标题请求也被一律拒绝。
+    // 为什么：拦截的本意是「不能依赖可能并发切换的当前账号」，点名账号的请求不依赖当前账号，
+    // 本就该放行；错误拦截让整段长会话无法换模型，也无法被压缩。
+    // 选择：在原条件上加 round.explicit === undefined，未点名账号的辅助请求仍然拒绝，行为不放宽。
+    // 验证：临时回归在构建后的 dist 上驱动 stream()：带 antigravityAccount 的 purpose 请求不再
+    // 产出 AGY_AMBIGUOUS_ACCOUNT_ROUTE；不带账号的 purpose 请求仍然拒绝。
+    if (this.#options.hasAccountProviders?.() && options.purpose !== undefined && round.explicit === undefined
       && (options.provider === AGY_PROVIDER_ID || options.provider.startsWith('agy-'))) {
       yield { type: 'finish', reason: { kind: 'error', failure: {
         code: 'AGY_AMBIGUOUS_ACCOUNT_ROUTE',
