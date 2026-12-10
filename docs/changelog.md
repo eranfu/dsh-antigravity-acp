@@ -4,6 +4,12 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.16-team.1 · 2026-12-10
+
+- 合并上游 1.3.16，保留团队对上游通告与正文的区分；在分块进入缓冲前捕获 ACP 消息 ID，供精确压缩分叉使用。
+- 精确分叉用对话主干和回复一起定位边界，避免两轮回复相同（如两次「收到」）时误把较晚一轮压进摘要。
+- 恢复团队会话与重试保护：记住旧会话迁移后实际使用的 bridge agent；有权限活动不自动重试，恢复派发被拒后忽略迟到更新。
+
 ## 1.3.15-team.2 · 2026-12-10（点名账号的压缩/标题请求不再被拒，长会话可以换模型）
 
 - **修复**：账号插件已经在请求上点名 Google 账号（`antigravityAccount`）时，后台辅助请求（上下文压缩、标题）照常执行；只有没点名账号的辅助请求仍以 `AGY_AMBIGUOUS_ACCOUNT_ROUTE` 拒绝。此前这类请求一律被拒，最近一步跑在 `agy-<账号>` 上的长会话切到任何其他模型都失败：`MODEL_SWITCH_COMPACTION_FAILED … Antigravity 内部辅助请求必须显式指定一个已登录账号`。
@@ -25,6 +31,15 @@
 - **退役（上游已等效实现）**：跨重载唯一工具调用 id（上游 1.3.15 #17 实例前缀）；自定义 bridge agent 启动（上游 1.3.14 托管 `dsh-bridge`）；两个固定 MCP 入口（上游 1.3.14 直出工具目录，当前回合工具始终可见）。
 - **保留**：1.3.14-team.1 自身的重启会话恢复与编排器路由兼容，及其余团队修复；并入上游 `im`/`webhook` 直接请求来源。
 - **验证**：`npm run typecheck`、`npm run build`、离线套件（不含需真实账号的用例）全绿；22 个临时行为探针覆盖全部 22 条团队提交并在合并树上通过。
+
+## 1.3.16 · 2026-12-10（适配 `agy 1.5.28` 逐轮精确分叉与 `agy login --status` 快速账号探测）
+
+- **优化：接入 `agy 1.5.28+` `messageId` 与 `_meta.jetbrains.air.fork` 实现带尾巴压缩服务端精确截断**（[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/session-store.ts](../src/session/session-store.ts)、[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/session-lifecycle.ts](../src/session/session-lifecycle.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：
+  - `PromptTurn` 捕获 `agent_message_chunk` / `agent_thought_chunk` 上的 `messageId`（`step-<N>`），`SessionCoordinator` 与 `sessions.json` 按 `outputHash -> messageId` 持久化最近 64 轮映射；
+  - 当 `purpose === 'compaction'` 保留近期尾巴（`shadowedPrefix.length < record.sentCount`）且截断点命中历史 `assistant` 回复的 `messageId` 时，在 `session/fork` 的 `_meta` 中透传 `jetbrains.air.fork: { messageId }`（与 `_meta.antigravity.systemPrompt.append` 共存）由服务端精确硬截断尾部对话，并直接省略 `<dsh-compaction-scope>` 软提示；若过期 ID 被拒（`-32602`）则平滑回退冷重放且绝不删除源映射；旧版 `agy < 1.5.28` 自动保持原路径无影响。
+- **优化：账号登录态与邮箱探测优先走 `agy 1.5.28+` 顶层 `agy login --status`**（[src/accounts/agy-auth-driver.ts](../src/accounts/agy-auth-driver.ts)）：
+  - 通过 `HOME` + `ANTIGRAVITY_GEMINI_DIR` + `ANTIGRAVITY_APP_DATA_DIR` + `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 严格隔离调用 `agy login --status`（在线 OAuth 校验并直接解析 `Signed in as <email>`，免起完整 ACP 进程，真机探测耗时从 ~6–8s 降至 ~2.7s）；旧版 CLI（`<1.5.28`）报未知子命令时自动无缝降级回 `agy acp --log-file` 探测。
+- **台账与验证**：新增 [docs/claims.md](../docs/claims.md) #58–#59 真机实测断言；补齐 [tests/session-core.test.ts](../tests/session-core.test.ts) 与 [tests/real-session-core.test.ts](../tests/real-session-core.test.ts) 服务端截断压缩单测/真机端到端回归；`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 157/157）、`tests/real-session-core.test.ts`（8/8）、`tests/integration-real-agent.test.ts`（8/8）及 `tests/real-usage-accounting.test.ts`（2/2）均在本机 `agy 1.5.28` 全绿通过。
 
 ## 1.3.15 · 2026-12-09（修复 #17 跨重启 `callId` 撞号、上下文压缩 `session/fork` 免重放 #16 与 `agy 1.5.27` 适配）
 

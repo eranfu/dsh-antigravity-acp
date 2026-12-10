@@ -157,6 +157,7 @@ export class PromptTurn {
   readonly #stepToolCallIds = new Set<string>()
   readonly #priorStepToolCallIds = new Set<string>()
   readonly #permissionIds = new Set<string>()
+  #lastMessageId: string | undefined
   #deferred: Array<{ kind: 'call'; call: BridgeParkedCall } | { kind: 'update'; update: SessionUpdate }> = []
   readonly #callbacks: Pick<
     PromptTurnOptions,
@@ -183,18 +184,21 @@ export class PromptTurn {
   get terminated(): boolean { return this.#terminated }
   get hasEmittedChunks(): boolean { return this.#hasEmittedChunks }
   get retryableUpstreamFailure(): boolean { return this.#retryableUpstreamFailure }
+  get lastMessageId(): string | undefined { return this.#lastMessageId }
   get parkedCalls(): readonly BridgeParkedCall[] { return this.#parked }
   get awaitingToolResults(): boolean {
     return !this.#terminated && this.#roundEnded && this.#parked.some((call) => this.#bridge.hasPending(call.callId))
   }
 
   noteOtelUsage(sample: OtelUsageSample): boolean {
-    if (sample.sessionId !== this.sessionId || this.#terminated || this.#promptSettled) return false
+    if (sample.sessionId !== this.sessionId || this.#terminated || this.#promptSettled || this.#recoveryDispatchRefused) return false
     return this.#usage.noteOtelUsage(sample)
   }
 
   handleSessionUpdate(notification: SessionNotification): void {
-    if (notification.sessionId !== this.sessionId || this.#terminated || this.#promptSettled) return
+    // [antigravity-acp 2026-12-10 -06:00] The d69887b recovery fence also ignored late events.
+    // Do not surface output, account usage or refresh timers after refusing dispatch (late-update probe).
+    if (notification.sessionId !== this.sessionId || this.#terminated || this.#promptSettled || this.#recoveryDispatchRefused) return
     this.#promptTimer?.touch()
     if (notification.update.sessionUpdate === 'usage_update') {
       const update = notification.update as { size?: number; used?: number }
@@ -216,7 +220,10 @@ export class PromptTurn {
       this.#reportPermissionDiagnostic(request)
       return { outcome: { outcome: 'cancelled' } }
     }
-    this.#promptTimer?.touch()
+    if (!this.#recoveryDispatchRefused) this.#promptTimer?.touch()
+    // [antigravity-acp 2026-12-10 -06:00] 96ac323 marked all permission activity, not only denials.
+    // A valid allow can precede a retryable-looking error; keep automatic retries off in that case (activity-guard probe).
+    this.#stepPermissionActivity = true
     const rejection = request.options.find((option) => option.kind === 'reject_once')
       ?? request.options.find((option) => option.kind === 'reject_always')
     const handoff = parsePermissionHandoff(request, {
@@ -650,6 +657,12 @@ export class PromptTurn {
     }
     const text = renderContentText(content)
     if (text === undefined) return
+    // [antigravity-acp 2026-12-10 -06:00] Upstream 1.3.16 records ACP ids for compaction forks.
+    // Capture on receipt, before the team's notice buffer can delay or discard output;
+    // the combined-turn probe checks that buffering preserves both the text and its id.
+    if (typeof messageId === 'string' && messageId.trim().length > 0) {
+      this.#lastMessageId = messageId.trim()
+    }
     if (blockType === 'text') {
       this.#stepTextParts.push(text)
       if (text.trim().length > 0) {

@@ -707,6 +707,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     let deltaStartIndex: number | undefined
     let compactionForkSourceKey: string | undefined
     let compactionForkSentCount: number | undefined
+    let compactionForkedAtCutoff = false
     let compactionWarmContextTokens: number | undefined
     let ephemeralForked = false
 
@@ -856,12 +857,14 @@ export class AntigravityAcpAdapter extends LlmAdapter {
             settings.promptTimeoutMs,
             account,
             resolved.source.needsConfigUpdate,
+            resolved.source.forkMessageId,
           )
           if (forked) {
             ephemeralForked = true
             configChanged = resolved.source.needsConfigUpdate
             compactionForkSourceKey = sourceKey
             compactionForkSentCount = resolved.source.sentCount
+            compactionForkedAtCutoff = resolved.source.forkMessageId !== undefined
             compactionWarmContextTokens = resolved.source.warmContextTokens
           }
         } else {
@@ -894,6 +897,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           options,
           systemViaMeta,
           configOptions: prepared.configOptions,
+          // [antigravity-acp 2026-12-10 -06:00] The legacy-agent probe found a fresh managed session was
+          // reopened after reload when fork was unavailable. Persist the actual link's agent, as on fork/resume,
+          // so the next resume recognizes the migration; an unmarked link is still treated as legacy.
+          ...(link.bridgeAgent === undefined ? {} : { agent: link.bridgeAgent }),
           accountId: account?.id,
           accountRevision: account?.revision,
         })
@@ -905,7 +912,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     yield* this.#runActiveTurn({ lockKey, active, live, options, settings, account, reused, configChanged, deltaStartIndex, systemViaMeta,
       ephemeralForked,
       ...(compactionForkSourceKey === undefined ? {} : { compactionForkSourceKey }),
-      ...(compactionForkSentCount === undefined ? {} : { compactionForkSentCount }) })
+      ...(compactionForkSentCount === undefined ? {} : { compactionForkSentCount }), compactionForkedAtCutoff })
   }
 
   #createActiveTurn(input: {
@@ -1065,9 +1072,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     ephemeralForked?: boolean
     compactionForkSourceKey?: string
     compactionForkSentCount?: number
+    // [antigravity-acp 2026-12-10 -06:00] v1.3.16's exact fork reached the split runner with an unbound flag (TS2552).
+    // Carry the successful fork result explicitly; the session-core cutoff test checks that only a precise fork skips the scope marker.
+    compactionForkedAtCutoff?: boolean
   }): AsyncGenerator<StreamChunk> {
     const { lockKey, active, live, options, account, reused, deltaStartIndex, systemViaMeta,
-      ephemeralForked = false, compactionForkSourceKey, compactionForkSentCount } = input
+      ephemeralForked = false, compactionForkSourceKey, compactionForkSentCount, compactionForkedAtCutoff = false } = input
     const { turn, continuation, link } = active
     const sessionId = turn.sessionId
     const chatKey = reusableSessionKey(options)
@@ -1091,7 +1101,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       } else if (ephemeralForked) {
         promptContent = await buildCompactionDeltaPrompt(options.messages, {
           ...imageOpts,
-          ...(compactionForkSentCount === undefined ? {} : { sourceSentCount: compactionForkSentCount }),
+          ...(!compactionForkedAtCutoff && compactionForkSentCount !== undefined
+            ? { sourceSentCount: compactionForkSentCount }
+            : {}),
         })
       } else {
         const systemBlock = systemViaMeta ? undefined : options.system
@@ -1277,6 +1289,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         }
         this.#coordinator.advance(live, options, emitted, turn.promptSettled, outcome, {
           allowFreshRetry: chunk.reason.kind === 'error' && turn.promptSettled,
+          ...(turn.lastMessageId ? { acpMessageId: turn.lastMessageId } : {}),
         })
         if (outcome === 'failed') onFailed()
       }
