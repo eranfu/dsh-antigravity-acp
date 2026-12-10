@@ -876,13 +876,13 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         sessionId = forked.sessionId
         systemViaMeta = forked.systemViaMeta
       } else {
-        const prepared = await this.#lifecycle.openNew(bridgeOwner, options, account)
+        const prepared = await this.#lifecycle.openNew(bridgeOwner, options, settings.promptTimeoutMs, account)
         link = prepared.link
         sessionId = prepared.sessionId
         systemViaMeta = prepared.systemViaMeta
       }
     } else {
-      const prepared = await this.#lifecycle.openNew(bridgeOwner, options, account, round.explicit)
+      const prepared = await this.#lifecycle.openNew(bridgeOwner, options, settings.promptTimeoutMs, account, round.explicit)
       link = prepared.link
       sessionId = prepared.sessionId
       systemViaMeta = prepared.systemViaMeta

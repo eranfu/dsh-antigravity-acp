@@ -329,7 +329,9 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     })
     expect(retryDecision).toMatchObject({ kind: 'reset-fresh' })
 
-    // 一次性标记消耗后，若真的没有映射则仍保持保守的 unrecoverable
+    // 一次性标记消耗后，恢复方式不再是「不可恢复」而是「按新会话重建并重放历史」：
+    // [2026-12-09 -06:00] 映射缺失可能是「上一轮 reset-fresh 删了映射、随后建会话失败」的产物，
+    // 判成不可恢复会让用户只能新开对话（真实事故证据见 decide() 内注释）。
     const missingDecision = await coord.decide({
       key: 'sess-1::chat',
       options: opts,
@@ -337,7 +339,7 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
       resumeEnabled: true,
       hasValidBridgeScope: () => true,
     })
-    expect(missingDecision).toMatchObject({ kind: 'unrecoverable' })
+    expect(missingDecision).toMatchObject({ kind: 'reset-fresh' })
   })
 
   it('CatalogStore isolates thought_level per model, unions CLI family tiers, ignores non-authoritative currentValue, and omits tierless models', async () => {
@@ -793,7 +795,11 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     const options: GenerateOptions = { provider: 'antigravity-acp', model: 'gemini-4-neon', messages: [u1, agyA1, u2, foreignA2, u3] }
     const base = { key: 'switch-back::chat', options, hasPriorHistory: true, hasValidBridgeScope: () => true }
     expect(await coord.decide({ ...base, resumeEnabled: true, lastAssistantForeign: true })).toMatchObject({ kind: 'reset-fresh' })
-    expect(await coord.decide({ ...base, resumeEnabled: true, lastAssistantForeign: false })).toMatchObject({ kind: 'unrecoverable' })
+    // [2026-12-09 -06:00] 行为变更：映射缺失本身不再是不可恢复的理由（旧行为会让一次 session/new 超时
+    // 之后该对话永远报 AGY_SESSION_UNRECOVERABLE，只能新开对话）。无映射且有历史一律按新会话重放历史重建，
+    // 与上一条「上一轮回复来自其它 provider」同语义；`resumeSessions` 关闭仍保持不可恢复。
+    // 证据与取舍见 `SessionCoordinator.decide()` 中「缺少会话映射，按新会话重建」注释。
+    expect(await coord.decide({ ...base, resumeEnabled: true, lastAssistantForeign: false })).toMatchObject({ kind: 'reset-fresh' })
     expect(await coord.decide({ ...base, resumeEnabled: false, lastAssistantForeign: true })).toMatchObject({ kind: 'unrecoverable' })
 
     // 字节预算：短对话不裁剪

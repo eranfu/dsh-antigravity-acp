@@ -22,6 +22,26 @@ import { isModelNotFoundErrorText } from './turn-runner.js'
 
 const DEFAULT_MODEL_RECOVERY_COOLDOWN_MS = 60_000
 
+/**
+ * [antigravity-acp team 2026-12-09 -06:00] 会话「开新 / 恢复 / 分叉」共用的等待上限。
+ *
+ * 现象：DSH 进程非维护退出后重启，续跑那一轮立刻报 `ACP 请求超时（30000ms）: session/new`；
+ * 用户手动重试几次都失败，对话实际报废。
+ * 证据：本机实测同一 `agy` 进程 `initialize` 305ms、**首次** `session/new` 5.1s（暖盘且未挂 MCP 工具
+ * 目录）、同进程后续并发 `session/new` 各约 0.25s——这条 RPC 的耗时是「在冷进程里启动一次 agy 引擎、
+ * 并按 `_meta.eagerMcpServers` 急切加载 DSH 工具目录」的一次性开销，不是并发排队；代码自己记的
+ * 「agy CLI 单次冷启约 6–7s」也指向同一种量级。
+ * 为什么需要：`session/resume` 与 `session/fork`（含 `forkEphemeral`）早已各自写了
+ * `min(promptTimeoutMs, 120_000)`，只有 `session/new` 一直吃通用单请求预算（`settings.requestTimeoutMs`
+ * 默认 30 秒）。三者做的是同一件事——让远端把一个会话跑起来——却被给了两套预算，冷机上必然只有
+ * `session/new` 被判超时。
+ * 选择：抽成这一个函数，四处共用；不动 `requestTimeoutMs` 的默认值，其它请求的预算语义不变。
+ * 验证：临时回归覆盖「session/new 使用同一份开会话预算」（发布前删除）。
+ */
+export function sessionOpenTimeoutMs(promptTimeoutMs: number | undefined): number {
+  return Math.min(promptTimeoutMs ?? 1_800_000, 120_000)
+}
+
 export const AGY_ADAPTER_ERROR = {
   SESSION_UNRECOVERABLE: 'AGY_SESSION_UNRECOVERABLE',
 } as const
@@ -138,6 +158,7 @@ export class SessionLifecycleService {
   async openNew(
     bridgeOwner: string,
     options: GenerateOptions,
+    promptTimeoutMs: number | undefined,
     account: LifecycleAccountRef | undefined,
     explicit?: ResolvedAccount,
     attempt = 0,
@@ -157,6 +178,9 @@ export class SessionLifecycleService {
       // 仅显式 one-shot `options.system` 走 `_meta.antigravity.systemPrompt.append`。
       // 严禁将 DSH 主循环的前导 `role === 'system'` 提升进 `systemPrompt.append`（见 claims.md #39）。
       const systemViaMeta = Boolean(options.system) && link.supportsSystemPromptAppend()
+      // [antigravity-acp team 2026-12-09 -06:00] 与 `session/resume` / `session/fork` 共用同一份开会话预算；
+      // 现象、证据与选择理由见 `sessionOpenTimeoutMs()`。
+      const timeoutMs = sessionOpenTimeoutMs(promptTimeoutMs)
       const session = await link.newSession({
         cwd: this.#options.cwd,
         mcpServers,
@@ -164,7 +188,7 @@ export class SessionLifecycleService {
           hasBridgeTools: mcpServers.length > 0,
           ...(systemViaMeta && options.system ? { systemAppend: options.system } : {}),
         }),
-      }, { signal: options.signal })
+      }, { signal: options.signal, timeoutMs })
       sessionId = session.sessionId
       this.observeSessionTier(session._meta, account)
       throwIfAborted(options.signal)
@@ -172,7 +196,7 @@ export class SessionLifecycleService {
       if (await this.#shouldRetryMissingModel('session/new', attempt, link, avoidLink, session.configOptions, options.model, account)) {
         if (bridgeBegun) this.#options.bridge.invalidateScope(bridgeOwner, '模型目录残缺，退位旧链路重试')
         void this.closeSessionQuietly(link, sessionId)
-        return await this.openNew(bridgeOwner, options, account, explicit, 1, link)
+        return await this.openNew(bridgeOwner, options, promptTimeoutMs, account, explicit, 1, link)
       }
 
       const configOptions = await this.#syncOpenedSession({
@@ -199,7 +223,7 @@ export class SessionLifecycleService {
         this.#options.log?.warn(
           `antigravity-acp: session/new 选型命中 Unknown model ID（${options.model}），已优雅退位旧进程并冷启新进程重试`,
         )
-        return await this.openNew(bridgeOwner, options, account, explicit, 1, link)
+        return await this.openNew(bridgeOwner, options, promptTimeoutMs, account, explicit, 1, link)
       }
       throw error
     }
@@ -239,7 +263,7 @@ export class SessionLifecycleService {
     const tools = options.tools ?? []
     try {
       const mcpServers = await this.#prepareBridgeRegistration(tools, bridgeOwner, options.signal)
-      const timeoutMs = Math.min(promptTimeoutMs ?? 1_800_000, 120_000)
+      const timeoutMs = sessionOpenTimeoutMs(promptTimeoutMs)
       // [antigravity-acp team 2026-12-08 -06:00] 升级前的旧 ACP 会话（无 `entry.agent` 或不等于本链路托管 agent）
       // 直接 `session/resume` 时，`agy` 会忽略进程级 `--agent` 沿用默认 agent：内置工具继续暴露，工作区内
       // `read_file` 不经 `session/request_permission` 直接执行（绕过 DSH 权限边界）。证据：`docs/claims.md`
@@ -355,7 +379,7 @@ export class SessionLifecycleService {
       const mcpServers = await this.#prepareBridgeRegistration(tools, bridgeOwner, options.signal)
       bridgeBegun = tools.length > 0
 
-      const timeoutMs = Math.min(promptTimeoutMs ?? 1_800_000, 120_000)
+      const timeoutMs = sessionOpenTimeoutMs(promptTimeoutMs)
       const response = await link.forkSession({
         sessionId: parentEntry.sessionId,
         cwd: this.#options.cwd,
@@ -455,7 +479,7 @@ export class SessionLifecycleService {
 
     let forkedSessionId: string | undefined
     try {
-      const timeoutMs = Math.min(promptTimeoutMs ?? 1_800_000, 120_000)
+      const timeoutMs = sessionOpenTimeoutMs(promptTimeoutMs)
       const systemViaMeta = Boolean(options.system && link.supportsSystemPromptAppend())
       const response = await link.forkSession({
         sessionId: sourceSessionId,

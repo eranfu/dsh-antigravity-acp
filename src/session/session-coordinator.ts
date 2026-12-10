@@ -5,9 +5,9 @@
  * 所有决策走同一个纯函数 `evaluateRecordContinuity`，结果显式分为四种：
  * - `reuse`：当前内存连接、账号与桥作用域均有效，直接增量发送（模型或思考档位变化时先原位 `session/set_config_option`，免重放）；
  * - `resume`：历史合法，走 `session/resume` 接回原 ACP 会话并同步当前模型/档位（免重放）；
- * - `reset-fresh`：账号切换 / 系统提示变化 / 前缀压缩 / 异常中断 / 指纹升级 / 上轮失效会话清理后重试，
- *   丢弃旧映射并明确重开新会话（保留历史）；
- * - `unrecoverable`：历史不合法、旧版无路由基线映射失配或映射缺失，直接报 `AGY_SESSION_UNRECOVERABLE`。
+ * - `reset-fresh`：账号切换 / 系统提示变化 / 前缀压缩 / 异常中断 / 指纹升级 / 上轮失效会话清理后重试 / 映射缺失但有历史，
+ *   保留旧映射并明确重开新会话（保留历史）；
+ * - `unrecoverable`：历史确实对不上（旧版无路由基线映射失配、外来输出、无可发送增量），直接报 `AGY_SESSION_UNRECOVERABLE`。
  */
 import type { SessionConfigOption } from '@agentclientprotocol/sdk'
 import type { ContentBlock, GenerateOptions } from '@deepseek-ai/dsh-llm'
@@ -426,14 +426,16 @@ export class SessionCoordinator {
         && live.accountRevision !== undefined
         && live.accountRevision !== currentAccountRevision
       ) {
-        this.drop(key, true)
+        this.drop(key, false)
         return { kind: 'reset-fresh', reason: '当前账号已重新登录，按新会话继续（历史保留）' }
       }
       const check = evaluateRecordContinuity(live, options, this.#cwd, currentAccountId)
       if (!check.ok) {
-        // 仅 reset-fresh 需要销毁旧映射准备重建；unrecoverable 仅拒绝本次异常请求，
-        // 绝不顺手清空原本有效的会话映射，避免把一次性异常放大为永久「无映射」死锁。
-        if (check.kind === 'reset-fresh') this.drop(key, true)
+        // [antigravity-acp team 2026-12-09 -06:00] 只丢内存句柄、保留磁盘映射：reset-fresh 会在随后重建新
+        // ACP 会话，若重建失败（真实观测：`session/new` 超时），删掉的映射无法重建，该对话从此只能
+        // 报 `AGY_SESSION_UNRECOVERABLE（没有可用的会话映射）`。
+        // 证据与取舍见下面「缺少会话映射，按新会话重建」的注释。
+        if (check.kind === 'reset-fresh') this.drop(key, false)
         return { kind: check.kind, reason: check.reason }
       }
       const linkAlive = !live.link.closed
@@ -523,11 +525,27 @@ export class SessionCoordinator {
         // 切回场景：上一条回复明确来自其它 provider，ACP 侧不存在需要对齐的输出，冷重放安全。
         return { kind: 'reset-fresh', reason: '从其它 provider 切回且缺少会话映射，按新会话继续（历史保留）' }
       }
-      return { kind: 'unrecoverable', reason: '没有可用的会话映射' }
+      // [antigravity-acp team 2026-12-09 -06:00] 现象：DSH 进程被强制结束后重启，续跑那一轮报
+      // `ACP 请求超时（30000ms）: session/new`；用户随后每次重试都只得到 `AGY_SESSION_UNRECOVERABLE
+      // （没有可用的会话映射）。请新开一个会话后再试。`，该对话再也接不回来。
+      // 证据：`~/.dsh/cache/antigravity-acp/sessions.json` 里该对话的 key 已不存在，同文件另有 5 条
+      // 映射仍带 `inFlight: true`（同一批被强杀的在途回合）。失败那一轮报的错是 `session/new` 超时，
+      // 说明它走的是 reset-fresh（openNew）分支——而"reset-fresh 先删映射、再建会话"就是映射消失的
+      // 唯一来源，因此这不是推测而是该路径的必然结果。
+      // 为什么需要：映射缺失本身不代表历史不合法——它正是「上一次 reset-fresh 已经删了映射、随后
+      // 建新会话失败」的产物。把这种情况判成不可恢复，等于让一次瞬时失败永久废掉对话。
+      // 选择：有历史却没有映射时按 `reset-fresh` 重建（新 ACP 会话 + 重放历史，与上面两个分支同一语义），
+      // 真正的不可恢复只留给历史确实对不上（前缀篡改、外来输出、无可发送增量）的情况。
+      // 验证：临时回归已验证（旧代码复现失败、修复后通过），发布前已删除。
+      return { kind: 'reset-fresh', reason: '缺少会话映射，按新会话重建（历史保留）' }
     }
     const check = evaluateRecordContinuity(entry, options, this.#cwd, currentAccountId)
     if (!check.ok) {
-      if (check.kind === 'reset-fresh') this.#store?.delete(key)
+      // [antigravity-acp team 2026-12-09 -06:00] 现象/证据/动机同下面对内存句柄的处理：reset-fresh 的每个
+      // 触发条件（inFlight、异常中断、cwd/账号/系统提示变化、指纹升级、压缩点）都是**黏性**的，重建成功前
+      // 每次重算都会再次得到同一个 reset-fresh；所以保留映射不会让错误决策变久，却能在重建失败后重来。
+      // 选择：这里只保留映射、不删除；映射真正被替换是新会话登记并落盘那一刻（markInFlightBeforePrompt /
+      // advance → persist）。
       return { kind: check.kind, reason: check.reason }
     }
     if (check.deltaStartIndex !== undefined) {
