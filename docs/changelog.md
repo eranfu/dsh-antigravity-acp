@@ -4,6 +4,14 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.18-team.2 · 2026-12-11
+
+- **修复：模型误调一次原生 `read_file` 就让整轮空结束（`AGY_NATIVE_ACTIVITY_REFUSED`）**（[src/runtime/custom-agent.ts](../src/runtime/custom-agent.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)）：
+  - 原因：托管 hook 把所有原生读文件都转成 ACP 权限请求，插件拒绝后 agy 把它当成「用户否决」，取消剩余步骤并不再调用模型，模型没机会改用 DSH 工具（[docs/claims.md](claims.md) #62）。
+  - 现在普通原生读文件由 hook 直接拒绝，拒绝原因写明改用 dsh-tools 的 `read`（及 `grep`/`glob`/`list_dir`），模型在同一轮继续；只有落盘图片形状的路径仍交给原四重锁死审决。不放行任何新的读取；hook 读不到或看不懂输入时回到原来的 `force_ask`，从不输出 `allow`。脚本沿用 `force-ask.mjs` 文件名，运行中的 agy 下次调用即生效。
+  - 仍会走到权限拒绝的少数情况（如不属于本会话的落盘图片路径），报错改为说明 agy 已停止本轮、请直接重试。
+- **验证**：临时 hook 输入探针（node 与 DeepSeek Harness 内置 Node 两种运行器，14 种输入含 JSON 编码参数、`file://` 图片路径、乱码、空输入与 stdin 不关闭）全部按预期判定且 2.6 秒内必有决定；真机 `agy 1.5.29` A/B 探针：旧 hook 拒绝后 0 字正文结束，新闸门拒绝后模型继续回复；`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 154 通过 / 5 跳过）通过，探针已删除。
+
 ## 1.3.18-team.1
 
 - 合并上游 #19 的挂起回合清理。保留团队账号隔离及工具调用 ID 校验：正常迟到的结果可续接，提前结束的回合按新会话恢复。

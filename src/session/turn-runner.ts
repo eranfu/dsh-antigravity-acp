@@ -524,9 +524,15 @@ export class PromptTurn {
       this.#bufferingPotentialNotice = false
       if (this.#stepRefusals > 0) {
         const refusedNames = this.#stepRefusedTools.size > 0 ? `（${[...this.#stepRefusedTools].join(', ')}）` : ''
+        // [antigravity-acp team 2026-12-11 -06:00] 现象：旧文案只说「因拒绝而空结束」，用户看不出为什么模型没改用
+        // DSH 工具、该怎么办。证据：agy 把 ACP 权限拒绝记为 `user denied permission` 并停止本轮（docs/claims.md #62）。
+        // 普通原生读文件现已由托管 hook 直接 deny 并提示改道（`MANAGED_READ_GATE_HOOK_SCRIPT`），还能走到这里的只有
+        // 被插件拒绝的权限请求（如不属于本会话的落盘图片路径、未识别工具），此时 agy 确实不会再调用模型。
+        // 选择：保留错误码，文案写清停止原因与下一步。验证：仅文案变化，离线套件覆盖该分支的错误码。
         this.#fail({
           code: AGY_TURN_ERROR.NATIVE_ACTIVITY_REFUSED,
-          message: `Antigravity ACP 本轮因拒绝了 ${this.#stepRefusals} 次非预期原生能力或未识别工具权限请求${refusedNames}而空结束回合`,
+          message: `Antigravity ACP 拒绝了 ${this.#stepRefusals} 次原生能力或未识别工具的权限请求${refusedNames}；`
+            + 'agy 把权限拒绝当作用户否决并停止了本轮，模型没有机会改用 DSH 工具，本轮没有回复。请直接重试本轮。',
         }, true)
         return
       }
