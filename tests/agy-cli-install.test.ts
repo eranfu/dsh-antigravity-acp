@@ -1,14 +1,20 @@
 /**
  * 官方 CLI 一键安装测试：纯函数校验（平台、白名单、manifest、tar 提取）+ 实机访问官方 manifest 端点。
  */
-import { describe, expect, it } from 'vitest'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { describe, expect, it, vi } from 'vitest'
+import { createHash } from 'node:crypto'
+import { access, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { gzipSync } from 'node:zlib'
 import {
+  AGY_CLI_INSTALL_ERROR,
   AGY_CLI_MANIFEST_BASE,
+  AgyCliInstallError,
+  MAX_BINARY_UNCOMPRESSED_BYTES,
   assertAgyCliUrl,
   extractExecutableFromTar,
+  gunzipArchive,
   installAgyCli,
   parseAgyCliManifest,
   resolveAgyCliTarget,
@@ -36,9 +42,58 @@ describe('官方 CLI 一键安装', () => {
     expect(resolveAgyCliTarget({ platform: 'linux', arch: 'x64' })).toEqual({ platform: 'linux_amd64', executable: 'agy' })
     expect(resolveAgyCliTarget({ platform: 'linux', arch: 'x64', isMusl: true }).platform).toBe('linux_amd64_musl')
     expect(resolveAgyCliTarget({ platform: 'linux', arch: 'arm64', isAndroid: true }).platform).toBe('android_arm64')
+    expect(resolveAgyCliTarget({ platform: 'android', arch: 'arm64' })).toEqual({ platform: 'android_arm64', executable: 'agy' })
     expect(resolveAgyCliTarget({ platform: 'darwin', arch: 'arm64' }).platform).toBe('darwin_arm64')
     expect(() => resolveAgyCliTarget({ platform: 'linux', arch: 'ia32' })).toThrow(/64 位/)
     expect(() => resolveAgyCliTarget({ platform: 'win32', arch: 'x64' })).toThrow(/Windows/)
+  })
+
+  it('P3: resolveAgyCliTarget 缺省输入时自动探测 android 与 Linux musl', () => {
+    const originalPlatformDesc = Object.getOwnPropertyDescriptor(process, 'platform')
+    const originalArchDesc = Object.getOwnPropertyDescriptor(process, 'arch')
+    try {
+      // 1. process.platform === 'android' 时自动映射 android_<arch>
+      Object.defineProperty(process, 'platform', { value: 'android', configurable: true })
+      Object.defineProperty(process, 'arch', { value: 'arm64', configurable: true })
+      expect(resolveAgyCliTarget()).toEqual({ platform: 'android_arm64', executable: 'agy' })
+
+      // 2. Linux 下根据 process.report.getReport() 自动探测 musl 与 glibc，并吞掉 getReport 异常
+      Object.defineProperty(process, 'platform', { value: 'linux', configurable: true })
+      Object.defineProperty(process, 'arch', { value: 'x64', configurable: true })
+
+      const reportSpy = vi.spyOn(process.report, 'getReport')
+      try {
+        // glibcVersionRuntime 为空 -> musl
+        reportSpy.mockReturnValue({ header: { glibcVersionRuntime: '' }, sharedObjects: [] } as unknown as ReturnType<typeof process.report.getReport>)
+        expect(resolveAgyCliTarget()).toEqual({ platform: 'linux_amd64_musl', executable: 'agy' })
+
+        // sharedObjects 含 musl -> musl
+        reportSpy.mockReturnValue({
+          header: { glibcVersionRuntime: '2.39' },
+          sharedObjects: ['/lib/ld-musl-x86_64.so.1'],
+        } as unknown as ReturnType<typeof process.report.getReport>)
+        expect(resolveAgyCliTarget()).toEqual({ platform: 'linux_amd64_musl', executable: 'agy' })
+
+        // 显式 isMusl: false 优先于自动探测
+        expect(resolveAgyCliTarget({ isMusl: false })).toEqual({ platform: 'linux_amd64', executable: 'agy' })
+
+        // 正常 glibc -> linux_amd64
+        reportSpy.mockReturnValue({
+          header: { glibcVersionRuntime: '2.39' },
+          sharedObjects: ['/lib/x86_64-linux-gnu/libc.so.6'],
+        } as unknown as ReturnType<typeof process.report.getReport>)
+        expect(resolveAgyCliTarget()).toEqual({ platform: 'linux_amd64', executable: 'agy' })
+
+        // getReport 抛错时安全回退 glibc
+        reportSpy.mockImplementation(() => { throw new Error('report unavailable') })
+        expect(resolveAgyCliTarget()).toEqual({ platform: 'linux_amd64', executable: 'agy' })
+      } finally {
+        reportSpy.mockRestore()
+      }
+    } finally {
+      if (originalPlatformDesc) Object.defineProperty(process, 'platform', originalPlatformDesc)
+      if (originalArchDesc) Object.defineProperty(process, 'arch', originalArchDesc)
+    }
   })
 
   it('只接受白名单内的 https 地址', () => {
@@ -74,6 +129,53 @@ describe('官方 CLI 一键安装', () => {
       })
       expect(result.installed).toBe(false)
     } finally { await rm(dir, { recursive: true, force: true }) }
+  })
+
+  it('gunzipArchive 与 installAgyCli 强制限制解压输出上限，阻断 gzip 炸弹且不误杀真实二进制', async () => {
+    // 默认上限不低于 512 MiB，确保 320+ MiB 真实官方 agy 二进制不被误杀
+    expect(MAX_BINARY_UNCOMPRESSED_BYTES).toBeGreaterThanOrEqual(512 * 1024 * 1024)
+
+    const small = Buffer.from('hello-agy-archive')
+    expect((await gunzipArchive(gzipSync(small), 1024)).equals(small)).toBe(true)
+
+    // 压缩后仅几百字节、解压后 128 KiB 的全零 gzip 超过 64 KiB 上限时必须抛出 EXTRACT_FAILED
+    const bombGz = gzipSync(Buffer.alloc(128 * 1024))
+    expect(bombGz.byteLength).toBeLessThan(2048)
+    await expect(gunzipArchive(bombGz, 64 * 1024)).rejects.toSatisfy((error: unknown) => (
+      error instanceof AgyCliInstallError && error.code === AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED
+    ))
+
+    // 端到端 installAgyCli：即使 manifest 合法且 sha512 与压缩包匹配，解压超限也必须中止且不落盘
+    const dir = await mkdtemp(join(tmpdir(), 'agy-bomb-'))
+    try {
+      const bombSha512 = createHash('sha512').update(bombGz).digest('hex')
+      const manifestUrl = `${AGY_CLI_MANIFEST_BASE}/manifests/linux_amd64.json`
+      const archiveUrl = 'https://storage.googleapis.com/agy-test/agy-linux-amd64.tar.gz'
+      const fakeFetch: typeof fetch = (async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url === manifestUrl) {
+          return new Response(JSON.stringify({ version: '9.9.9', url: archiveUrl, sha512: bombSha512 }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        if (url === archiveUrl) {
+          return new Response(new Uint8Array(bombGz), { status: 200 })
+        }
+        return new Response('not found', { status: 404 })
+      }) as typeof fetch
+
+      await expect(installAgyCli({
+        targetDir: dir,
+        fetchImpl: fakeFetch,
+        target: { platform: 'linux_amd64', executable: 'agy' },
+        maxUncompressedBytes: 64 * 1024,
+      })).rejects.toMatchObject({ code: AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED })
+
+      await expect(access(join(dir, 'agy'))).rejects.toThrow()
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 
   it.skipIf(!REAL_TESTS_ENABLED)('实机拉取官方 release manifest 并通过地址白名单与 sha512 校验', async () => {

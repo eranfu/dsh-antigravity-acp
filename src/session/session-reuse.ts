@@ -329,6 +329,37 @@ export function outputMatches(fresh: readonly RequestMessage[], expected: string
   return outputHash(blocks) === expected
 }
 
+/**
+ * 迟到结果只能配对本次已交付输出中的调用，不能从历史其它轮次搜索同名 ID。
+ * 输出必须完整命中 outputHash；调用与结果 ID 均唯一、非空且集合相等。
+ * system/developer 与宿主上下文通知不开启新轮次，真实 user 输入之后的结果则不属于本次工具续轮。
+ */
+export function hasMatchingLateToolResults(fresh: readonly RequestMessage[], expected: string | undefined): boolean {
+  if (expected === undefined) return false
+  const blocks: ContentBlock[] = []
+  const callIds = new Set<string>()
+  const remaining = new Set<string>()
+  let resultsSeen = false
+  let inputSeen = false
+  for (const message of fresh) {
+    if (isUserTaskInput(message)) inputSeen = true
+    if (message.role === 'assistant') {
+      if (inputSeen || resultsSeen) return false
+      blocks.push(...message.content)
+      for (const block of message.content) {
+        if (block.type !== 'tool-call') continue
+        if (typeof block.id !== 'string' || block.id.trim() === '' || callIds.has(block.id)) return false
+        callIds.add(block.id)
+        remaining.add(block.id)
+      }
+    } else if (message.role === 'tool') {
+      if (inputSeen || !remaining.delete(message.toolCallId)) return false
+      resultsSeen = true
+    }
+  }
+  return callIds.size > 0 && remaining.size === 0 && outputHash(blocks) === expected
+}
+
 export function looksLikeInterruptedTurn(fresh: readonly RequestMessage[], expected: string | undefined): boolean {
   if (expected === undefined) return false
   return fresh.some((message) => message.role === 'assistant')
@@ -366,13 +397,11 @@ export function shouldSkipToolResultsForRecord(
   messages: readonly RequestMessage[],
   deltaStartIndex: number,
   cancelled: boolean | undefined,
+  expectedOutputHash: string | undefined,
 ): boolean {
   if (cancelled !== true) return false
   const fresh = messages.slice(deltaStartIndex)
-  const tools = fresh.filter((message) => message.role === 'tool')
-  if (tools.length === 0) return false
-  const callIds = emittedToolCallIds(fresh)
-  return !tools.every((message) => callIds.has(String(message.toolCallId)))
+  return fresh.some((message) => message.role === 'tool') && !hasMatchingLateToolResults(fresh, expectedOutputHash)
 }
 
 export function incrementalMessages(
@@ -396,7 +425,7 @@ export function incrementalMessages(
     if (id !== '') seen.add(id)
     result.push(message)
   }
-  const latestUser = result.findLastIndex((message) => isUserTaskInput(message))
+  const latestUser = result.findLastIndex(isUserTaskInput)
   if (latestUser >= 0 && latestUser < result.length - 1) result.push(...result.splice(latestUser, 1))
   return result
 }
@@ -430,7 +459,7 @@ export class ContinuationState {
       role: message.role,
       value: stableJson(messageValue(message)),
     }))
-    this.#knownIds = new Set(this.#history.map((entry) => entry.id))
+    this.#knownIds = new Set(this.#history.map((entry) => entry.id).filter((id) => id !== ''))
   }
 
   emitted(block: ContentBlock): void {
@@ -440,8 +469,7 @@ export class ContinuationState {
   isHostContext(message: RequestMessage): boolean {
     if (message.role === 'system' || message.role === 'developer') return !this.#knownIds.has(messageId(message))
     if (message.role !== 'user') return false
-    // 真实任务输入（人类发言、跨会话转交/子代理消息、团队消息、定时任务、目标续轮、维护恢复、重试、问答回复等）
-    // 不得视为宿主上下文，避免把真实打断/转向请求伪装成步间宿主通知。
+    // 真实任务输入不得作为步间宿主通知透传（含团队转交以及 schedule/im/webhook）。
     if (isUserTaskInput(message)) return false
     return !this.#knownIds.has(messageId(message))
   }
@@ -453,17 +481,50 @@ export class ContinuationState {
   }
 
   /**
+   * 从消息尾部提取当前批次全部 `role === 'tool'` 结果，跨越其中穿插及尾随的新到达宿主上下文通知。
+   * 遇到任何真实用户输入或非宿主通知消息即停止，保证不跨越回合边界。
+   */
+  extractTrailingToolBatch(messages: readonly RequestMessage[]): {
+    readonly toolResults: RequestMessage[]
+    readonly tailStartIndex: number
+    readonly tailHostMessages: RequestMessage[]
+  } {
+    const toolResults: RequestMessage[] = []
+    let firstToolIndex = -1
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const message = messages[index]
+      if (!message) break
+      if (message.role === 'tool') {
+        toolResults.unshift(message)
+        firstToolIndex = index
+        continue
+      }
+      if (this.isHostContext(message)) continue
+      break
+    }
+    if (firstToolIndex < 0) {
+      return { toolResults: [], tailStartIndex: messages.length, tailHostMessages: [] }
+    }
+    const tailHostMessages: RequestMessage[] = []
+    for (let index = firstToolIndex; index < messages.length; index += 1) {
+      const message = messages[index]
+      if (message && message.role !== 'tool') tailHostMessages.push(message)
+    }
+    return { toolResults, tailStartIndex: firstToolIndex, tailHostMessages }
+  }
+
+  /**
    * 校验当前请求是否严格延续本回合，并在匹配时同时提取所有步间新到达、尚未发给 ACP 的宿主消息
-   * （同时覆盖 `assistant` 与 `tool` 之间夹带的 + `tool` 结果尾部被裁掉的宿主事件与上下文通知）。
+   * （同时覆盖 `assistant` 与 `tool` 之间夹带、并行 `tool` 结果间穿插以及 `tool` 结果尾部追加的宿主事件与上下文通知）。
    */
   #matchContinuation(
     options: GenerateOptions,
     resultCount: number,
   ): { readonly hostMessages: RequestMessage[] } | undefined {
     if (routeBaseFingerprint(options) !== this.#routeBase) return undefined
-    const current = this.trimTrailingHostContext(options.messages)
-    if (resultCount <= 0 || resultCount > current.length) return undefined
-    const prefix = current.slice(0, -resultCount)
+    const batch = this.extractTrailingToolBatch(options.messages)
+    if (resultCount <= 0 || batch.toolResults.length !== resultCount) return undefined
+    const prefix = options.messages.slice(0, batch.tailStartIndex)
 
     // 双指针校验前缀：允许宿主在工具等待期间原地刷新 `role === 'system'`，
     // 以及退休（置空消失）已发送的历史 `role === 'developer'` 注入消息；
@@ -502,10 +563,9 @@ export class ContinuationState {
       return undefined
     }
 
-    const trailingHost = options.messages.slice(current.length)
     const hostMessages: RequestMessage[] = []
     const seen = new Set<string>()
-    for (const message of [...betweenHost, ...trailingHost]) {
+    for (const message of [...betweenHost, ...batch.tailHostMessages]) {
       const id = messageId(message)
       if (id !== '' && seen.has(id)) continue
       if (id !== '') seen.add(id)

@@ -7,7 +7,7 @@
 ## 1.3.18-team.2 · 2026-12-11
 
 - **修复：模型误调一次原生 `read_file` 就让整轮空结束（`AGY_NATIVE_ACTIVITY_REFUSED`）**（[src/runtime/custom-agent.ts](../src/runtime/custom-agent.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)）：
-  - 原因：托管 hook 把所有原生读文件都转成 ACP 权限请求，插件拒绝后 agy 把它当成「用户否决」，取消剩余步骤并不再调用模型，模型没机会改用 DSH 工具（[docs/claims.md](claims.md) #62）。
+  - 原因：托管 hook 把所有原生读文件都转成 ACP 权限请求，插件拒绝后 agy 把它当成「用户否决」，取消剩余步骤并不再调用模型，模型没机会改用 DSH 工具（[docs/claims.md](claims.md) #63）。
   - 现在普通原生读文件由 hook 直接拒绝，拒绝原因写明改用 dsh-tools 的 `read`（及 `grep`/`glob`/`list_dir`），模型在同一轮继续；只有落盘图片形状的路径仍交给原四重锁死审决。不放行任何新的读取；hook 读不到或看不懂输入时回到原来的 `force_ask`，从不输出 `allow`。脚本沿用 `force-ask.mjs` 文件名，运行中的 agy 下次调用即生效。
   - 仍会走到权限拒绝的少数情况（如不属于本会话的落盘图片路径），报错改为说明 agy 已停止本轮、请直接重试。
 - **验证**：临时 hook 输入探针（node 与 DeepSeek Harness 内置 Node 两种运行器，14 种输入含 JSON 编码参数、`file://` 图片路径、乱码、空输入与 stdin 不关闭）全部按预期判定且 2.6 秒内必有决定；真机 `agy 1.5.29` A/B 探针：旧 hook 拒绝后 0 字正文结束，新闸门拒绝后模型继续回复；`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 154 通过 / 5 跳过）通过，探针已删除。
@@ -16,6 +16,60 @@
 
 - 合并上游 #19 的挂起回合清理。保留团队账号隔离及工具调用 ID 校验：正常迟到的结果可续接，提前结束的回合按新会话恢复。
 - 修正未显式指定账号修订号时，把同一账号误判为切换的问题。已交付的工具结果交回原回合；后续自动恢复不能再派发宿主工具。
+
+## 1.3.20 · 2026-12-11（全仓深度回溯审计 P1/P2/P3 全量加固与适配 `antigravity-cli 1.5.29`）
+
+- **适配 `antigravity-cli 1.5.29`**：
+  - **计次型额度桶支持**（[src/shared/rpc-contract.ts](../src/shared/rpc-contract.ts)、[src/runtime/agy-cli.ts](../src/runtime/agy-cli.ts)、[src/client/quota-view.tsx](../src/client/quota-view.tsx)、[src/client/i18n.ts](../src/client/i18n.ts)）：`QuotaBucket` 新增可选 `remainingAmount`，`parseAgyUsage` 解析 `remaining_amount`（保留缺省字段不伪造 `0%` 的行为）；额度详情与输入框药丸在无 `remaining_fraction` 时按中英文展示「剩余 N」/「N remaining」并在余量为 `0` 时触发告警色。
+  - **offload 图片权限路径防御纵深**（[src/session/permission.ts](../src/session/permission.ts)）：对齐 `1.5.29` Windows 与符号链接校验标准，在 `matchOffloadedMediaRead` 显式拒绝控制字符、Windows 设备前缀（`\\?\`、`\\.\`）、NTFS Alternate Data Streams（非盘符冒号）、尾部点/空格段以及双斜杠盘符 URI（`file://C:/...`）；`resolveForContainment` 对 `ELOOP` / 权限错误、悬空符号链接与符号链接祖先逃逸全部 fail-closed 拒绝。
+  - **实测台账同步**（[docs/claims.md](claims.md)）：补充登记 #62 `agy 1.5.29` 核查结论。
+- **加固（Batch 1）：系统性修复历史回溯审计确认的全部 12 项 P1 严重缺陷并补齐回归测试**：
+  - **会话状态机与持久化**（[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/session-lifecycle.ts](../src/session/session-lifecycle.ts)、[src/session/session-reuse.ts](../src/session/session-reuse.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)）：
+    - `SessionCoordinator.advance()` 将 `this.#live.get(live.key) !== live` 身份守卫移至首行并在 `outcome === 'failed'` 时保留磁盘 `inFlight: true`（不覆写 `onTerminate` 的容错清理），消除同进程与跨重启永久 `AGY_SESSION_UNRECOVERABLE` 死锁；
+    - 消费者提前关闭流（`for await` break）的 `turn.abort()` 下沉至 `#runNewRound` / `#runContinuation` 内部 `finally`，未 `advance` 时丢弃旧内存句柄（防下轮重复投递）并在延迟取消落定后静默关闭旧会话；统一一次性会话清理路径（覆盖提前关流、prompt 构造失败及 `openNew`/`forkEphemeral` 失败重试）；`promptStarted === false` 时中止不发无效 `session/cancel` 且不误杀共享链路；
+    - `evaluateCompactionForkSource()` 拒绝 `record.cancelled === true`，对 `shadowedPrefix.length < record.sentCount` 先核验 `developer` 退休再合并连续 `assistant` 校验 `turnMessageIds` 与 `compact-checkpoint` 锚点，防止重启后二次压缩误分叉过期源会话；`PromptTurn.resume()` 重置 `#lastMessageId` 防止多步工具续轮分叉点错位；
+    - `ContinuationState.#knownIds` 过滤空串 `""`；新增 `extractTrailingToolBatch()` 跨越并行工具结果间穿插的宿主通知并完整透传；
+    - `reuse` 路径无条件调用 `activateRound(tools, bridgeOwner)`、`#prepareBridgeRegistration` 在空工具集时 `invalidateScope()`，杜绝禁工具回合残留上一轮 MCP 工具权限。
+  - **安全边界、进程启动与 OOM 防护**（[src/runtime/acp-runtime.ts](../src/runtime/acp-runtime.ts)、[src/session/permission.ts](../src/session/permission.ts)、[src/runtime/custom-agent.ts](../src/runtime/custom-agent.ts)、[src/bridge/mcp-bridge.ts](../src/bridge/mcp-bridge.ts)、[src/runtime/agy-cli-install.ts](../src/runtime/agy-cli-install.ts)）：
+    - `AcpRuntimeManager` 解除一次性启动 `launchSignal` 与常驻子进程的永久绑定，新增 `InflightLaunch.settled` 标记与 `initialize()` 后中止复检，消除单方等待取消反向击杀已上线共享进程或发布僵尸进程的微任务竞态；
+    - Issue #13 安全边界全部收紧为 fail-closed：`ensureManagedCustomAgent` 失败默认抛错阻断启动（不静默降级默认 Agent），`isInsideBrainSteps()` 在 `allowedBrainRoots` 为空时返回 `false`，`custom-agent.ts` 改用 `writeAtomicText` 原子写入 `hooks.json`/`agent.md`；
+    - OTel `/v1/traces` 的 `gunzipSync` 增加 `maxOutputLength: OTEL_MAX_BODY_BYTES`（超限返 `413`），`agy-cli-install.ts` 同类路径增加 `MAX_BINARY_UNCOMPRESSED_BYTES`（`1 GiB`）解压上限。
+  - **Host HMR、客户端世代守卫与账号生命周期**（[src/remote/service.ts](../src/remote/service.ts)、[src/client/remote.ts](../src/client/remote.ts)、[src/accounts/manager.ts](../src/accounts/manager.ts)、[src/index.ts](../src/index.ts)、[src/runtime/acp-runtime.ts](../src/runtime/acp-runtime.ts)）：
+    - `AntigravityRemoteService` 区分首次同步注册与 `setTimeout` 异步重试，异步重试遇非冲突错误记 warn 并停止重试，不再抛 `uncaughtException` 击穿 Host；
+    - 客户端 `remote.ts` 为 `listAccounts()` 增加 `accountsEpoch` 世代守卫，并在 `activateAccount`/`removeAccount` 入口立即失效 `currentQuotaEpoch` 与缓存，消除慢探针倒退活跃账号及冷启药丸额度串台；
+    - `AccountsManager.finishLogin` 与 `importRefreshToken` 将 `refreshSystemReady(true)` 提前到 `replaceAccountDir` 之前并在每次 `await` 后复检取消/切锁/卸载/删号，新增 `ActiveImport` 取消跟踪与移入后回滚清理；
+    - 新增 `beforeReplaceOrRemoveAccountDir` 钩子与 `AcpRuntimeManager.retireForAccount()`（跟踪 `#recycling` 真正等待子进程退出），在重登替换或删除隔离账号目录前先退位并回收该账号 ACP 进程释放 Windows 文件句柄。
+- **加固（Batch 2 + 3）：清零历史回溯审计剩余全部 P2（18 项）与 P3（8 项）边界缺陷并补齐回归测试**：
+  - **会话/目录/OTel**（[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/session-lifecycle.ts](../src/session/session-lifecycle.ts)、[src/session/session-reuse.ts](../src/session/session-reuse.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/turn-registry.ts](../src/session/turn-registry.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/usage-accounting.ts](../src/session/usage-accounting.ts)、[src/session/catalog-store.ts](../src/session/catalog-store.ts)）：
+    - `#runContinuation` 入口即置 `checkpointDirty = true`、`onTerminate` 调 `markCancelled` 加 `checkpointDirty === false` 守卫；`session/resume` 遇 `-32002` 与 `openNew`/`buildFullPrompt` 瞬态失败保留 `allowFreshRetry`；
+    - `fitMessagesToBudget` 在无直接用户请求时锚定最后一条 `user`/`assistant` 防清空对话；`incrementalMessages` 统一改用 `isDirectUserRequest`；
+    - seeded `fork` 补齐父会话活跃/取消/`#pendingCloses` 守卫；`TurnRegistry` 宽限强回收期间不被 `settled()` 抢跑且 `dispose()` 解除全部挂起等待；`PromptTurn.resume()` 重置 `#hasOutput`/`#nativeRefusals` 捕获续轮空回复；
+    - OTel `noteOtelUsage` 拦截晚到单步 span（`generatorIndex === 0`）防劫持 `#executionId`，`#handleOtelUsage` 活跃回合被拒 span 不再倒灌覆盖 `lastContextTokens`；
+    - `CatalogStore` 强制刷新同步裁剪 `#modelThoughtLevels`/`#contextWindows` 并复检 `#cliEpoch`，`refreshCliModels(true)` 不再降级并入 `force=false`，`clearCliModels()` 经 `#cliRefreshRequested` 解耦 `#hasDiskCache` 触发重并集；`discoverModels` 收缩补标 `configDirty` 并按账号中止旧探针；`registerResumed`/`registerForked` 同步清理 `#compactionPendingReset`。
+  - **MCP 桥/协议/脱敏/运行时**（[src/bridge/mcp-bridge.ts](../src/bridge/mcp-bridge.ts)、[src/protocol/agent-link.ts](../src/protocol/agent-link.ts)、[src/runtime/redact.ts](../src/runtime/redact.ts)、[src/runtime/acp-runtime.ts](../src/runtime/acp-runtime.ts)、[src/runtime/agy-cli.ts](../src/runtime/agy-cli.ts)、[src/runtime/custom-agent.ts](../src/runtime/custom-agent.ts)、[src/runtime/process-env.ts](../src/runtime/process-env.ts)、[src/runtime/agy-cli-install.ts](../src/runtime/agy-cli-install.ts)）：
+    - `McpToolBridge` 校验 `generation`/`#closed` 防僵尸通道回插，`bridge.close()` 统一取消并等待 `setImmediate` 延迟关闭通道；`deliverResults` 批前同步摘除整批 `pending` 并仅在 `sendNotification` 成功后推进 `lastNotifiedVersion`；
+    - `AgentLink.request()` 单方 `signal` 极早 abort 不再误关共享链路；
+    - `redactSensitiveText` 补齐 `\u0026` 参数与 `Basic` 代理头脱敏，全仓 9 处错误尾部截取统一改为先脱敏再 `.slice`；
+    - `custom-agent.ts` 引入平台安全 `quoteShellExecutable`（POSIX 单引号 / Windows 双引号不翻倍 UNC 反斜杠）；`buildSubprocessEnv` 修复 Windows `Path` 大小写转发与空白 `proxyUrl` 回退；`resolveAgyCliTarget()` 自动探测 `android` 与 Linux `musl`。
+  - **工具 Schema/预算与权限**（[src/session/tool-schema.ts](../src/session/tool-schema.ts)、[src/session/tool-args.ts](../src/session/tool-args.ts)、[src/session/permission.ts](../src/session/permission.ts)）：
+    - `sanitizeRe2Pattern` 收紧 Go RE2 ∩ ECMA-262 严格白名单（空字符类、`\letter`、`\xHH`、`{n,m} <= 1000`、简写范围与 Unicode 属性）；`mergeAllOfBranches` 保留全部合法关键字并递归合并同名属性；支持 `"#"`/RFC 6901 URI 解码并彻底清除未解析 `$ref`；可空枚举 `[enum, null]` 折叠追加 `null`；
+    - `planExposedTools` 动态按实际 `buildRouterToolSchema` 估算路由工具字节/token，且 `forcedRoutedIndices.size > 0` 时严格校验 `hardTokens`；
+    - `stripFileScheme` 捕获 `URIError` 并拒绝非空/非 `localhost` 主机回退。
+  - **账号/额度/存储与客户端 UI**（[src/accounts/agy-auth-driver.ts](../src/accounts/agy-auth-driver.ts)、[src/accounts/manager.ts](../src/accounts/manager.ts)、[src/remote/service.ts](../src/remote/service.ts)、[src/index.ts](../src/index.ts)、[src/client/quota-view.tsx](../src/client/quota-view.tsx)、[src/client/settings/AccountsTab.tsx](../src/client/settings/AccountsTab.tsx)、[src/client/settings/AdvancedTab.tsx](../src/client/settings/AdvancedTab.tsx)、[src/client/settings/SettingsCard.tsx](../src/client/settings/SettingsCard.tsx)）：
+    - `startInteractiveLogin` 支持 `AbortSignal` 使占位期取消/删号/卸载立即终止子进程；`startLogin` 入口补 `syncFromDisk()`；系统账号登出清空 `systemEmail`；
+    - `readQuota`/`finalizeQuota` 校验 `account.revision` 防原地重登窗口返回旧额度；`getStorageStats` 等锁后复核活跃账号，并与 `ephemeralCleaner` 共享 `withStorageDirLock` 目录互斥；`installCli` 成功后刷新模型目录缓存；
+    - 客户端修复药丸切 Provider 漏清零、`AccountQuotaBlock` 重登不刷、`refreshing` 按钮并发静默刷新卡死、`AdvancedTab` 后台切号统计陈旧及 `SettingsCard` 报错清空模型列表。
+- **台账与验证**：登记 [docs/claims.md](../docs/claims.md) #62（`agy 1.5.29` 实测台账）；`npm run typecheck`、`npm run build` 与 `npm run test:fast`（14 套件 217/217 全绿）通过。
+
+## 1.3.19 · 2026-12-11（合并 PR #20：收紧迟到工具结果校验、请求来源统一、冷重放整批工具结果保护与取消/重置边界）
+
+- **加固：合并 PR #20 收紧迟到工具结果校验、请求来源统一、冷重放整批工具结果保护与取消/重置边界**（[src/session/message-source.ts](../src/session/message-source.ts)、[src/session/session-reuse.ts](../src/session/session-reuse.ts)、[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/turn-registry.ts](../src/session/turn-registry.ts)、[src/bridge/mcp-bridge.ts](../src/bridge/mcp-bridge.ts)）：
+  - 新增 `hasMatchingLateToolResults()`，对静态映射中出现迟到 `role: 'tool'` 的场景严格校验 `outputHash` 与工具调用 ID 一一对应完整后再走 `reset-fresh`，孤儿/重复/缺失/跨真实请求的结果继续拒绝；
+  - 抽取统一 `isDirectUserRequest()` 供 `latestUserRequest()`、`hasMatchingLateToolResults()` 与 `ContinuationState.isHostContext()` 共用，`schedule` / `im` / `webhook` 与 `user` 一致打断活动工具续轮，宿主上下文通知仍透传；
+  - `fitMessagesToBudget()` 改为保护当前请求最后一条 `assistant` 之后的整批工具结果，避免并行多工具结果在冷重放超预算时提前省略同批次前序结果；
+  - 确认 `reset-fresh` 后显式 `invalidateScope()` 覆盖空工具集（`tools=[]`）场景，`#closeScopeChannels()` 延后一轮 `setImmediate` 关闭旧传输让挂起调用先收到错误响应；
+  - 新增 `checkpointDirty` 保护延迟取消确认的落盘时机，并将 `delete live.cancelled` 移至 `markInFlightBeforePrompt()`（新 prompt 起点），避免排队中的工具交付覆盖本轮取消标记；同时保留 `v1.3.18` 的后台提前落定即时清理策略（工具挂起期间上游提前结束 `session/prompt` 时绝不清除磁盘 `inFlight`，立刻回收 `TurnRegistry` 防止 `isLinkBusy` 泄漏并关闭已分叉旧 ACP 会话，避免无 `tool` 结果时误复用分叉会话）。
+- **台账与验证**：整合 PR #20 真实故障现场 SQLite 超时证据至 [docs/claims.md](../docs/claims.md) #61；[tests/session-core.test.ts](../tests/session-core.test.ts) 补齐迟到工具结果严格校验、请求来源统一、预算整批保护、取消/settle 交错及防分叉复用回归；`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 182/182）及 `npm run test:real`（`tests/real-session-core.test.ts` 8/8）全绿通过。
 
 ## 1.3.18 · 2026-12-11（修复 #19 工具长挂起超时后触发 `AGY_SESSION_UNRECOVERABLE` 永久锁死与句柄泄漏）
 

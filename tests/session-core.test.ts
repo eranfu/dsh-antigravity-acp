@@ -1,5 +1,6 @@
 /**
- * 会话核心纯逻辑与持久化回归测试（零 mock / 零假 ACP agent）。
+ * 会话核心逻辑、持久化及 adapter / PromptTurn 回归测试。
+ * adapter 回归使用受控 AgentLink 与本地 MCP 桥，不启动官方 agy 或访问凭据。
  *
  * 所有涉及真实 ACP 进程、MCP 桥、工具续轮、取消宽限、多账号切换与并发的端到端测试
  * 均在 `tests/real-session-core.test.ts` 中使用本机真实 `agy acp` 与真实凭据运行。
@@ -19,7 +20,7 @@ import {
   createToolResultMessage,
   createUserMessage,
 } from '@deepseek-ai/dsh-llm'
-import type { ContentBlock, GenerateOptions, RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, GenerateOptions, RequestMessage, StreamChunk, ToolCallBlock, ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { SessionConfigOption } from '@agentclientprotocol/sdk'
 import { AGY_LINK_ERROR, AgentLinkError } from '../src/protocol/agent-link.js'
 import type { AgentLink, AgentLinkHandlers } from '../src/protocol/agent-link.js'
@@ -34,6 +35,7 @@ import {
   coreMessages,
   corePrefixHash,
   developerMessageDigests,
+  hasMatchingLateToolResults,
   incrementalMessages,
   outputHash,
   prefixHash,
@@ -51,6 +53,7 @@ import {
   MID_TURN_EVENTS_CLOSE,
   MID_TURN_EVENTS_OPEN,
   buildCompactionDeltaPrompt,
+  fitMessagesToBudget,
   buildFullPrompt,
   buildMidTurnHostContent,
   currentRequestBlock,
@@ -109,7 +112,7 @@ function configOptionsFor(
   ]
 }
 
-describe('v1.0 session core pure invariants (zero mocks)', () => {
+describe('v1.0 session core invariants and adapter regressions', () => {
   it('session-store persists routeVersion, routeBase, and accountId strictly', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'agy-smap-'))
     dirs.push(dir)
@@ -305,6 +308,707 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     const foreign = createToolResultMessage({ callId: ToolCallId('foreign-call'), content: [], isError: false })
     expect(evaluateRecordContinuity(toolRecord, { ...optionsWithLateResult, messages: [u1, aTool, foreign] }, '/work', 'primary'))
       .toMatchObject({ ok: false, kind: 'unrecoverable' })
+  })
+
+  it('resets only complete output-anchored late results, preserving replay and developer retirement', async () => {
+    const user = createUserMessage({ content: [{ type: 'text', text: 'run long tools' }], source: { kind: 'user' } })
+    const hostNotice = createUserMessage({ content: [{ type: 'text', text: 'host notification' }], source: { kind: 'time-context' } as never })
+    const developer = createDeveloperMessage({ content: [{ type: 'text', text: 'retirable context' }], source: { kind: 'system-prompt' } })
+    const base: GenerateOptions = { provider: 'antigravity-acp', model: 'gemini-4-neon', messages: [developer, user] }
+    const calls: ToolCallBlock[] = ['late-a', 'late-b'].map((id) => ({
+      type: 'tool-call', id: ToolCallId(id), name: 'long_tool', arguments: '{}',
+    }))
+    const assistant = (content: ContentBlock[]) => createAssistantMessage({ content, source: { provider: base.provider, model: base.model } })
+    const result = (id: string) => createToolResultMessage({ callId: ToolCallId(id), content: [{ type: 'text', text: `completed:${id}` }], isError: false })
+    const record: SessionMapEntry = {
+      sessionId: 'old-acp', cwd: '/work', sentCount: base.messages.length, sentHash: prefixHash(base.messages),
+      coreSentCount: coreMessages(base.messages).length, coreSentHash: corePrefixHash(base.messages),
+      sentDeveloperDigests: developerMessageDigests(base.messages), outputHash: outputHash(calls),
+      route: routeFingerprint(base), routeBase: routeBaseFingerprint(base), routeSystem: routeSystemFingerprint(base),
+      routeVersion: ROUTE_FINGERPRINT_VERSION, updatedAt: Date.now(),
+    }
+    const fresh = [assistant([calls[0]!]), assistant([calls[1]!]), result('late-b'), result('late-a')]
+    for (const prefix of [base.messages, [user]]) {
+      const options = { ...base, messages: [...prefix, ...fresh] }
+      expect(evaluateRecordContinuity(record, options, '/work')).toMatchObject({ kind: 'reset-fresh' })
+      const replay = parsePromptTranscript(await buildFullPrompt(undefined, options.messages, [], { supported: false }))
+      expect(replay.entries).toEqual(options.messages.map((m) => m.role === 'tool'
+        ? { role: m.role, content: m.content, toolCallId: m.toolCallId, isError: false }
+        : { role: m.role, content: m.content }))
+    }
+    // 注入的 system/developer 消息不改变调用所属轮次。
+    expect(evaluateRecordContinuity(record, { ...base, messages: [...base.messages, fresh[0]!, fresh[1]!, developer, ...fresh.slice(2)] }, '/work'))
+      .toMatchObject({ kind: 'reset-fresh' })
+    expect(evaluateRecordContinuity(record, { ...base, messages: [...base.messages, fresh[0]!, fresh[1]!, fresh[2]!, hostNotice, fresh[3]!] }, '/work'))
+      .toMatchObject({ kind: 'reset-fresh' })
+
+    // 合法宿主上下文可前置或穿插于输出片段；按 assistant 内容顺序锚定输出。
+    const notices = [createSystemMessage('dynamic system'), developer, ...['time-context', 'agent-message', 'subagent-settled'].map((kind) =>
+      createUserMessage({ content: [{ type: 'text', text: `notice:${kind}` }], source: { kind, ...(kind === 'agent-message' ? { form: 'notice' } : {}) } as never }))]
+    for (const notice of notices) {
+      for (const messages of [[notice, ...fresh], [fresh[0]!, notice, ...fresh.slice(1)],
+        [fresh[0]!, fresh[1]!, fresh[2]!, notice, fresh[3]!]]) {
+        expect(evaluateRecordContinuity(record, { ...base, messages: [...base.messages, ...messages] }, '/work'))
+          .toMatchObject({ kind: 'reset-fresh' })
+      }
+    }
+    for (const kind of [undefined, 'user', 'schedule', 'im', 'webhook', 'agent-message']) {
+      const request = { role: 'user', content: [{ type: 'text', text: `request:${kind}` }],
+        ...(kind === undefined ? {} : { source: { kind } }) } as RequestMessage
+      for (const messages of [[assistant(calls), request, result('late-a'), result('late-b')],
+        [fresh[0]!, request, ...fresh.slice(1)], [request, ...fresh],
+        [...fresh, request, assistant([{ type: 'text', text: 'new response' }])]]) {
+        expect(evaluateRecordContinuity(record, { ...base, messages: [...base.messages, ...messages] }, '/work'), `cross ${kind} request`)
+          .toMatchObject({ kind: 'unrecoverable' })
+      }
+      // 完成本批结果之后的新请求允许存在，但不再接收 assistant/tool。
+      expect(evaluateRecordContinuity(record, { ...base, messages: [...base.messages, ...fresh, request] }, '/work'))
+        .toMatchObject({ kind: 'reset-fresh' })
+    }
+
+    const invalid: Array<[string, RequestMessage[], string | undefined]> = [
+      ['orphan', [assistant(calls), result('orphan')], record.outputHash],
+      ['duplicate result', [assistant(calls), result('late-a'), result('late-a'), result('late-b')], record.outputHash],
+      ['missing result', [assistant(calls), result('late-a')], record.outputHash],
+      ['cross user turn', [assistant(calls), user, result('late-a'), result('late-b')], record.outputHash],
+      ['cross assistant turn', [assistant(calls), result('late-a'), assistant([{ type: 'text', text: 'later turn' }]), result('late-b')], record.outputHash],
+      ['assistant after complete results', [...fresh, assistant([{ type: 'text', text: 'later turn' }])], record.outputHash],
+      ['results before output', [result('late-a'), assistant(calls), result('late-b')], record.outputHash],
+      ['changed output', [assistant([{ ...calls[0]!, arguments: '{"changed":true}' }, calls[1]!]), result('late-a'), result('late-b')], record.outputHash],
+      ['missing output hash', fresh, undefined],
+      ['duplicate call', [assistant([calls[0]!, calls[0]!]), result('late-a')], outputHash([calls[0]!, calls[0]!])],
+      ['no call', [assistant([{ type: 'text', text: 'done' }]), result('late-a')], outputHash([{ type: 'text', text: 'done' }])],
+      ['empty call ID', [assistant([{ ...calls[0]!, id: ToolCallId('') }]), result('')], outputHash([{ ...calls[0]!, id: ToolCallId('') }])],
+    ]
+    for (const [label, messages, hash] of invalid) {
+      expect(evaluateRecordContinuity({ ...record, outputHash: hash }, { ...base, messages: [...base.messages, ...messages] }, '/work'), label)
+        .toMatchObject({ kind: 'unrecoverable' })
+    }
+    // 前缀中的旧调用不能为本轮孤立结果提供匹配。
+    const prior = [...base.messages, assistant([calls[0]!]), result('late-a'), user]
+    expect(evaluateRecordContinuity({ ...record, sentCount: prior.length, sentHash: prefixHash(prior), outputHash: outputHash([calls[1]!]) }, {
+      ...base, messages: [...prior, assistant([calls[1]!]), result('late-a')],
+    }, '/work')).toMatchObject({ kind: 'unrecoverable' })
+    expect(evaluateRecordContinuity(record, { ...base, system: 'changed system', messages: [...base.messages, ...fresh] }, '/work'))
+      .toMatchObject({ kind: 'reset-fresh' })
+    expect(evaluateRecordContinuity(record, { ...base, system: 'changed system', messages: [...base.messages, ...fresh.slice(0, -1)] }, '/work'))
+      .toMatchObject({ kind: 'unrecoverable' })
+    // 已取消回合仍跳过残余工具结果，继续发送新的用户输入。
+    expect(evaluateRecordContinuity({ ...record, cancelled: true }, {
+      ...base, messages: [...base.messages, assistant(calls), result('orphan'),
+        createUserMessage({ content: [{ type: 'text', text: 'continue after cancel' }], source: { kind: 'user' } })],
+    }, '/work')).toMatchObject({ ok: true })
+
+    const latestResult = createToolResultMessage({ callId: calls[1]!.id, content: [{ type: 'text', text: 'latest-result-'.repeat(1000) }], isError: false })
+    const budgeted = parsePromptTranscript(await buildFullPrompt(undefined, [...base.messages, assistant(calls), result('late-a'), latestResult], [], {
+      supported: false, byteBudget: 1000,
+    }))
+    expect(budgeted.entries.at(-1)).toEqual({ role: 'tool', toolCallId: calls[1]!.id, content: latestResult.content, isError: false })
+
+    // 内存与磁盘使用相同决策；合法迟到结果只丢弃内存句柄，等新会话落盘后才替换旧映射。
+    for (const inMemory of [true, false]) {
+      const dir = mkdtempSync(join(tmpdir(), 'agy-late-record-'))
+      dirs.push(dir)
+      const store = createFileSessionStore(dir)
+      store.set('late::chat', record)
+      const coordinator = new SessionCoordinator('/work', store)
+      if (inMemory) coordinator.registerResumed({ key: 'late::chat', entry: record, link: { closed: false } as AgentLink })
+      const decide = (messages: RequestMessage[]) => coordinator.decide({
+        key: 'late::chat', options: { ...base, messages: [...base.messages, ...messages] },
+        hasPriorHistory: true, resumeEnabled: true, hasValidBridgeScope: () => true,
+      })
+      try {
+        expect(await decide([assistant(calls), result('orphan')])).toMatchObject({ kind: 'unrecoverable' })
+        expect(await store.get('late::chat')).toMatchObject({ sessionId: 'old-acp' })
+        expect(await decide(fresh)).toMatchObject({ kind: 'reset-fresh' })
+        expect(coordinator.getLive('late::chat')).toBeUndefined()
+        expect(await store.get('late::chat')).toMatchObject({ sessionId: 'old-acp' })
+      } finally {
+        await store.close()
+      }
+    }
+  })
+
+  it.each([undefined, 'user', 'schedule', 'im', 'webhook'])('preserves the entire latest tool batch over budget (request source=%s)', async (kind) => {
+    const request = { role: 'user', content: [{ type: 'text', text: `current-request:${kind}` }],
+      ...(kind === undefined ? {} : { source: { kind } }) } as RequestMessage
+    const assistant = (content: ContentBlock[]) => createAssistantMessage({ content, source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    const calls: ToolCallBlock[] = ['old', 'current-a', 'current-b'].map((id) => ({
+      type: 'tool-call', id: ToolCallId(id), name: 'read', arguments: '{}',
+    }))
+    const results = calls.map((call) => createToolResultMessage({ callId: call.id,
+      content: [{ type: 'text', text: `${call.id}:` + 'x'.repeat(100 * 1024) }], isError: false }))
+    const notices = ['time-context', 'agent-message', 'subagent-settled'].map((source) =>
+      createUserMessage({ content: [{ type: 'text', text: `notice:${source}` }], source: { kind: source } as never }))
+    const messages = [request, assistant([calls[0]!]), results[0]!, assistant(calls.slice(1)),
+      notices[0]!, results[1]!, notices[1]!, results[2]!, notices[2]!]
+    let report: unknown
+    const prompt = await buildFullPrompt(undefined, messages, [], {
+      supported: false, byteBudget: 1000, onBudget: (value) => { report = value },
+    })
+    const entries = parsePromptTranscript(prompt).entries
+    for (const result of results.slice(1)) {
+      expect(entries.find((entry) => entry.role === 'tool' && entry.toolCallId === result.toolCallId))
+        .toEqual({ role: 'tool', toolCallId: result.toolCallId, content: result.content, isError: false })
+    }
+    expect(JSON.stringify(entries)).not.toContain('old:' + 'x'.repeat(100))
+    expect(report).toMatchObject({ elidedToolResults: 1 })
+    expect(latestUserRequest(messages)).toBe(request)
+    expect(prompt.at(-1)).toEqual(currentRequestBlock(messages))
+    expect(currentRequestBlock(messages)).toMatchObject({ type: 'text', text: expect.stringContaining(`current-request:${kind}`) })
+
+    // 最终文字 assistant 已消费本批结果，不能再把它们当成待续轮输出保护。
+    const finished = [...messages, assistant([{ type: 'text', text: 'final answer' }]), notices[0]!]
+    const finishedPrompt = await buildFullPrompt(undefined, finished, [], {
+      supported: false, byteBudget: 1000, onBudget: (value) => { report = value },
+    })
+    expect(report).toMatchObject({ elidedToolResults: 3 })
+    expect(JSON.stringify(finishedPrompt)).not.toContain('x'.repeat(100))
+    expect(finishedPrompt.at(-1)).toEqual(currentRequestBlock(finished))
+
+    // 新请求前的工具历史仍可裁剪，不能因曾经是最新一批而永久保留。
+    const newer = createUserMessage({ content: [{ type: 'text', text: 'new request' }], source: { kind: 'user' } })
+    const historical = await buildFullPrompt(undefined, [...messages, newer], [], { supported: false, byteBudget: 1000 })
+    expect(JSON.stringify(historical)).not.toContain('x'.repeat(100))
+    expect(historical.at(-1)).toEqual(currentRequestBlock([newer]))
+  })
+
+  it.each([[true, false, false], [false, false, false], [true, true, false], [true, false, true]])('replays a late MCP result (or plain follow-up) without reusing diverged session and revokes the old scope (tools=%s, prior cancellation=%s, plain followup=%s)', async (withTools, cancelFirst, plainFollowup) => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-late-adapter-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+    const clients: Client[] = []
+    const prompts: Array<Parameters<AgentLink['prompt']>[0]> = []
+    let handlers!: AgentLinkHandlers
+    let settlePrompt!: (response: { stopReason: 'end_turn' }) => void
+    const pendingPrompt = new Promise<{ stopReason: 'end_turn' }>((resolve) => { settlePrompt = resolve })
+    let pendingCall: Promise<unknown> | undefined
+    let pendingSettled = false
+    let oldEndpoint!: { url: string; headers: Record<string, string> }
+    let newCount = 0
+    let cancelled = 0
+    let resumed = 0
+    let recycled = 0
+    const abort = new AbortController()
+    let settleCancelled!: (response: { stopReason: 'cancelled' }) => void
+    const cancelledPrompt = new Promise<{ stopReason: 'cancelled' }>((resolve) => { settleCancelled = resolve })
+    const link = {
+      closed: false,
+      supportsSystemPromptAppend: () => true,
+      newSession: async (params: Parameters<AgentLink['newSession']>[0]) => {
+        newCount += 1
+        if (newCount === 1) {
+          const server = params.mcpServers[0]!
+          if (!('type' in server) || server.type !== 'http') throw new Error('expected HTTP MCP bridge')
+          oldEndpoint = { url: server.url, headers: Object.fromEntries(server.headers.map((h) => [h.name, h.value])) }
+          const client = new Client({ name: 'late-result-test', version: '1' })
+          clients.push(client)
+          await client.connect(new StreamableHTTPClientTransport(new URL(server.url), {
+            requestInit: { headers: Object.fromEntries(server.headers.map((h) => [h.name, h.value])) },
+          }))
+        }
+        if (newCount === 2) expect(params.mcpServers).toHaveLength(withTools ? 1 : 0)
+        return { sessionId: `late-acp-${newCount}`, configOptions: configOptionsFor('gemini-4-neon', 'high') }
+      },
+      prompt: (params: Parameters<AgentLink['prompt']>[0]) => {
+        if (cancelFirst && !abort.signal.aborted) {
+          // 真实 PromptTurn 先进入在途取消，随后由 cancel 回包结束旧 prompt。
+          queueMicrotask(() => abort.abort())
+          return cancelledPrompt
+        }
+        prompts.push(params)
+        if (prompts.length === 1) {
+          // MCP 挂起并交付 DSH 后，由测试单独结束 prompt，模拟上游超时后继续结束。
+          pendingCall = clients[0]!.callTool({ name: 'long_tool', arguments: {} }).catch((error: unknown) => error)
+            .finally(() => { pendingSettled = true })
+          return pendingPrompt
+        }
+        handlers.onSessionUpdate?.({ sessionId: params.sessionId, update: {
+          sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'recovered' },
+        } })
+        return Promise.resolve({ stopReason: 'end_turn' as const })
+      },
+      resumeSession: async () => { resumed += 1; throw new Error('must not resume expired prompt') },
+      setMode: async () => ({}),
+      closeSession: async () => ({}),
+      cancel: async () => { cancelled += 1; settleCancelled({ stopReason: 'cancelled' }) },
+    } as unknown as AgentLink
+    const adapter = new AntigravityAcpAdapter({
+      cwd: '/work', catalog: new CatalogStore({ cacheDir: dir }), sessionStore: store,
+      getLink: async (h) => { handlers = h; return link },
+      recycleLink: async () => { recycled += 1 },
+      readSettings: () => ({ resumeSessions: true, bridgeParkSettleMs: 1, idleRecycleMs: 0 }),
+    })
+    let base: GenerateOptions = {
+      provider: 'antigravity-acp', model: 'gemini-4-neon', reasoningEffort: ReasoningEffortId('high'),
+      sessionId: 'late-dsh' as GenerateOptions['sessionId'],
+      messages: [createUserMessage({ content: [{ type: 'text', text: 'run long tool' }], source: { kind: 'user' } })],
+      tools: [{ name: 'long_tool', description: 'long tool', parameters: { type: 'object', properties: {} } }],
+    }
+    const run = async (options: GenerateOptions) => {
+      const blocks: ContentBlock[] = []
+      const finishes: string[] = []
+      for await (const chunk of adapter.stream(options)) {
+        if (chunk.type === 'block-end') blocks.push(chunk.block)
+        if (chunk.type === 'finish') finishes.push(chunk.reason.kind)
+      }
+      return { blocks, finishes }
+    }
+    try {
+      if (cancelFirst) {
+        const initial = await run({ ...base, signal: abort.signal })
+        expect(initial.finishes).toEqual(['aborted'])
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        await store.flush()
+        expect((await readSessionMap(dir))['late-dsh::chat']).toMatchObject({ cancelled: true })
+        expect((await readSessionMap(dir))['late-dsh::chat']).not.toHaveProperty('inFlight')
+        base = { ...base, messages: [...base.messages, createUserMessage({ content: [{ type: 'text', text: 'try the tool again' }], source: { kind: 'user' } })] }
+      }
+      const first = await run(base)
+      expect(first.finishes).toEqual(['tool-calls'])
+      const call = first.blocks.find((block) => block.type === 'tool-call')!
+      expect(call).toBeDefined()
+      expect(adapter.busy).toBe(true)
+      expect((await readSessionMap(dir))['late-dsh::chat']).toMatchObject({ inFlight: true })
+      settlePrompt({ stopReason: 'end_turn' })
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      // 工具挂起期间上游提前结束 prompt：已分叉的旧会话必须立刻回收 TurnRegistry/桥挂起项，且绝不能清除磁盘 inFlight。
+      expect(adapter.busy).toBe(false)
+      expect(adapter.isLinkBusy(link)).toBe(false)
+      await expect.poll(() => pendingSettled).toBe(true)
+      await store.flush()
+      const persisted = (await readSessionMap(dir))['late-dsh::chat']!
+      expect(persisted).toMatchObject({ inFlight: true })
+      const assistantMsg = createAssistantMessage({ content: first.blocks, source: { provider: base.provider, model: base.model } })
+      const result = createToolResultMessage({ callId: call.id, content: [{ type: 'text', text: 'late result: full successful output' }], isError: false })
+      const plainUser = createUserMessage({ content: [{ type: 'text', text: 'switch topic without tool result' }], source: { kind: 'user' } })
+      const next = {
+        ...base,
+        tools: withTools ? base.tools : [],
+        messages: plainFollowup ? [...base.messages, assistantMsg, plainUser] : [...base.messages, assistantMsg, result],
+      }
+      // 重载后磁盘上的 inFlight: true 同样保证不会误复用已分叉的 late-acp-1，统一走 reset-fresh。
+      const reloaded = createFileSessionStore(dir)
+      const coordinator = new SessionCoordinator('/work', reloaded)
+      try {
+        expect(await coordinator.decide({
+          key: 'late-dsh::chat', options: next,
+          hasPriorHistory: true, resumeEnabled: true, hasValidBridgeScope: () => true,
+        })).toMatchObject({ kind: 'reset-fresh' })
+      } finally {
+        await reloaded.close()
+      }
+      const second = await run(next)
+      const obsolete = await fetch(oldEndpoint.url, {
+        method: 'POST', headers: { ...oldEndpoint.headers, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'tools/call', params: { name: 'long_tool', arguments: {} } }),
+      })
+      expect(obsolete.status).toBe(401)
+      await obsolete.body?.cancel()
+      await expect(clients[0]!.listTools()).rejects.toThrow()
+      expect(second.finishes).toEqual(['stop'])
+      expect(newCount).toBe(2)
+      expect(resumed).toBe(0)
+      expect(cancelled).toBe(cancelFirst ? 1 : 0)
+      expect(recycled).toBe(0)
+      expect(prompts.map((p) => p.sessionId)).toEqual(['late-acp-1', 'late-acp-2'])
+      expect(parsePromptTranscript(prompts[1]!.prompt).entries).toEqual([
+        ...base.messages.map((message) => ({ role: message.role, content: message.content })),
+        { role: 'assistant', content: first.blocks },
+        plainFollowup
+          ? { role: 'user', content: plainUser.content }
+          : { role: 'tool', toolCallId: call.id, content: result.content, isError: false },
+      ])
+      expect(adapter.busy).toBe(false)
+      expect(adapter.isLinkBusy(link)).toBe(false)
+      expect(await store.get('late-dsh::chat')).toMatchObject({ sessionId: 'late-acp-2', sentCount: next.messages.length, sentHash: prefixHash(next.messages) })
+      // 重建后继续按原有增量语义复用；旧 turn 不应再占用 session 索引。
+      await run({ ...next, messages: [...next.messages, createAssistantMessage({ content: second.blocks, source: { provider: base.provider, model: base.model } }),
+        createUserMessage({ content: [{ type: 'text', text: 'continue' }], source: { kind: 'user' } })] })
+      expect(newCount).toBe(2)
+      expect(parsePromptTranscript(prompts[2]!.prompt).entries).toEqual([{ role: 'user', content: [{ type: 'text', text: 'continue' }] }])
+      expect(adapter.busy).toBe(false)
+    } finally {
+      settlePrompt({ stopReason: 'end_turn' })
+      await adapter.dispose()
+      await Promise.all(clients.map((client) => client.close()))
+      await pendingCall
+      await store.close()
+    }
+  })
+
+  it('clears cancellation only at a new prompt boundary, not when a queued tool finish is consumed', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-cancel-race-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+    const coordinator = new SessionCoordinator('/work', store)
+    const options: GenerateOptions = {
+      provider: 'antigravity-acp', model: 'gemini-4-neon', sessionId: 'cancel-race' as GenerateOptions['sessionId'],
+      messages: [createUserMessage({ content: [{ type: 'text', text: 'run tools' }], source: { kind: 'user' } })],
+    }
+    const live = coordinator.registerNew({
+      key: 'cancel-race::chat', sessionId: 'cancel-race-acp', link: { closed: false } as AgentLink,
+      options, systemViaMeta: true,
+    })
+    try {
+      live.cancelled = true // 上一轮遗留状态必须在新 prompt 开始时清除。
+      await coordinator.markInFlightBeforePrompt(live)
+      expect(live.cancelled).toBeUndefined()
+
+      // 本轮 finish 已排队但尚未 advance 时发生取消，后续交付不得覆盖本轮取消。
+      coordinator.markCancelled(live.sessionId, false)
+      const calls: ToolCallBlock[] = ['call-a', 'call-b'].map((id) => ({ type: 'tool-call', id: ToolCallId(id), name: 'read', arguments: '{}' }))
+      coordinator.advance(live, options, calls, false, 'delivered')
+      expect(live.cancelled).toBe(true)
+
+      const messages = [
+        ...options.messages,
+        createAssistantMessage({ content: calls, source: { provider: options.provider, model: options.model } }),
+        createToolResultMessage({ callId: calls[0]!.id, content: [{ type: 'text', text: 'partial residual result' }], isError: false }),
+        createUserMessage({ content: [{ type: 'text', text: 'continue' }], source: { kind: 'user' } }),
+      ]
+      expect(evaluateRecordContinuity(live, { ...options, messages }, '/work')).toMatchObject({ ok: true })
+
+      // 取消回包先 settle 的交错也不能由排队中的 delivered 清除本轮取消。
+      await coordinator.markInFlightBeforePrompt(live)
+      expect(live.cancelled).toBeUndefined()
+      coordinator.markCancelled(live.sessionId, true)
+      coordinator.advance(live, options, calls, true, 'delivered')
+      expect(live.cancelled).toBe(true)
+     } finally {
+      await store.close()
+    }
+  })
+
+  it('keeps inFlight when prompt settlement races ahead of the consumer advance', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-settle-race-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+    let handlers!: AgentLinkHandlers
+    let promptCount = 0
+    const link = {
+      closed: false,
+      supportsSystemPromptAppend: () => true,
+      newSession: async () => ({ sessionId: 'settle-race-acp', configOptions: configOptionsFor('gemini-4-neon', 'high') }),
+      prompt: (params: Parameters<AgentLink['prompt']>[0]) => {
+        promptCount += 1
+        handlers.onSessionUpdate?.({ sessionId: params.sessionId, update: {
+          sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: promptCount === 1 ? 'first' : 'second' },
+        } })
+        return Promise.resolve({ stopReason: 'end_turn' as const })
+      },
+      setMode: async () => ({}),
+      closeSession: async () => ({}),
+      cancel: async () => undefined,
+    } as unknown as AgentLink
+    const adapter = new AntigravityAcpAdapter({
+      cwd: '/work', catalog: new CatalogStore({ cacheDir: dir }), sessionStore: store,
+      getLink: async (h) => { handlers = h; return link },
+      recycleLink: async () => undefined,
+      readSettings: () => ({ resumeSessions: true, bridgeParkSettleMs: 1, idleRecycleMs: 0 }),
+    })
+    const base: GenerateOptions = {
+      provider: 'antigravity-acp', model: 'gemini-4-neon', reasoningEffort: ReasoningEffortId('high'),
+      sessionId: 'settle-race-dsh' as GenerateOptions['sessionId'],
+      messages: [createUserMessage({ content: [{ type: 'text', text: 'first request' }], source: { kind: 'user' } })],
+      tools: [],
+    }
+    const run = async (options: GenerateOptions) => {
+      const blocks: ContentBlock[] = []
+      for await (const chunk of adapter.stream(options)) if (chunk.type === 'block-end') blocks.push(chunk.block)
+      return blocks
+    }
+    try {
+      const firstBlocks = await run(base)
+      const second = {
+        ...base,
+        messages: [...base.messages,
+          createAssistantMessage({ content: firstBlocks, source: { provider: base.provider, model: base.model } }),
+          createUserMessage({ content: [{ type: 'text', text: 'second request' }], source: { kind: 'user' } })],
+      }
+      const stream = adapter.stream(second)[Symbol.asyncIterator]()
+      const firstChunk = await stream.next()
+      expect(firstChunk.done).toBe(false)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      await store.flush()
+      expect((await readSessionMap(dir))['settle-race-dsh::chat']).toMatchObject({
+        sentCount: base.messages.length, sentHash: prefixHash(base.messages), outputHash: outputHash(firstBlocks), inFlight: true,
+      })
+
+      const secondBlocks: ContentBlock[] = []
+      for (let chunk = await stream.next(); !chunk.done; chunk = await stream.next()) {
+        if (chunk.value.type === 'block-end') secondBlocks.push(chunk.value.block)
+      }
+      await store.flush()
+      expect((await readSessionMap(dir))['settle-race-dsh::chat']).toMatchObject({
+        sentCount: second.messages.length, sentHash: prefixHash(second.messages), outputHash: outputHash(secondBlocks),
+      })
+      expect((await readSessionMap(dir))['settle-race-dsh::chat']).not.toHaveProperty('inFlight')
+    } finally {
+      await adapter.dispose()
+      await store.close()
+    }
+  })
+
+  it('keeps inFlight through a later continuation until that step advances', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-continuation-settle-race-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+    const client = new Client({ name: 'continuation-settle-race', version: '1' })
+    let handlers!: AgentLinkHandlers
+    let settlePrompt!: (response: { stopReason: 'end_turn' }) => void
+    const pendingPrompt = new Promise<{ stopReason: 'end_turn' }>((resolve) => { settlePrompt = resolve })
+    let pendingCall: Promise<unknown> | undefined
+    const link = {
+      closed: false,
+      supportsSystemPromptAppend: () => true,
+      newSession: async (params: Parameters<AgentLink['newSession']>[0]) => {
+        const server = params.mcpServers[0]!
+        if (!('type' in server) || server.type !== 'http') throw new Error('expected HTTP MCP bridge')
+        await client.connect(new StreamableHTTPClientTransport(new URL(server.url), {
+          requestInit: { headers: Object.fromEntries(server.headers.map((h) => [h.name, h.value])) },
+        }))
+        return { sessionId: 'continuation-settle-race-acp', configOptions: configOptionsFor('gemini-4-neon', 'high') }
+      },
+      prompt: (params: Parameters<AgentLink['prompt']>[0]) => {
+        pendingCall = client.callTool({ name: 'read', arguments: {} }).then((result) => {
+          handlers.onSessionUpdate?.({ sessionId: params.sessionId, update: {
+            sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'continuation output' },
+          } })
+          settlePrompt({ stopReason: 'end_turn' })
+          return result
+        }).catch((error: unknown) => error)
+        return pendingPrompt
+      },
+      setMode: async () => ({}),
+      closeSession: async () => ({}),
+      cancel: async () => undefined,
+    } as unknown as AgentLink
+    const adapter = new AntigravityAcpAdapter({
+      cwd: '/work', catalog: new CatalogStore({ cacheDir: dir }), sessionStore: store,
+      getLink: async (h) => { handlers = h; return link },
+      recycleLink: async () => undefined,
+      readSettings: () => ({ resumeSessions: true, bridgeParkSettleMs: 1, idleRecycleMs: 0 }),
+    })
+    const base: GenerateOptions = {
+      provider: 'antigravity-acp', model: 'gemini-4-neon', reasoningEffort: ReasoningEffortId('high'),
+      sessionId: 'continuation-settle-race-dsh' as GenerateOptions['sessionId'],
+      messages: [createUserMessage({ content: [{ type: 'text', text: 'run tool' }], source: { kind: 'user' } })],
+      tools: [{ name: 'read', description: 'read', parameters: { type: 'object', properties: {} } }],
+    }
+    try {
+      const firstBlocks: ContentBlock[] = []
+      for await (const chunk of adapter.stream(base)) if (chunk.type === 'block-end') firstBlocks.push(chunk.block)
+      const call = firstBlocks.find((block) => block.type === 'tool-call')
+      expect(call).toBeDefined()
+      const result = createToolResultMessage({ callId: call!.id, content: [{ type: 'text', text: 'tool output' }], isError: false })
+      const next = {
+        ...base,
+        messages: [...base.messages,
+          createAssistantMessage({ content: firstBlocks, source: { provider: base.provider, model: base.model } }), result],
+      }
+      const stream = adapter.stream(next)[Symbol.asyncIterator]()
+      expect((await stream.next()).done).toBe(false)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      await store.flush()
+      expect((await readSessionMap(dir))['continuation-settle-race-dsh::chat']).toMatchObject({
+        sentCount: base.messages.length, sentHash: prefixHash(base.messages), inFlight: true,
+      })
+
+      const secondBlocks: ContentBlock[] = []
+      for (let chunk = await stream.next(); !chunk.done; chunk = await stream.next()) {
+        if (chunk.value.type === 'block-end') secondBlocks.push(chunk.value.block)
+      }
+      await store.flush()
+      expect((await readSessionMap(dir))['continuation-settle-race-dsh::chat']).toMatchObject({
+        sentCount: next.messages.length, sentHash: prefixHash(next.messages), outputHash: outputHash(secondBlocks),
+      })
+      expect((await readSessionMap(dir))['continuation-settle-race-dsh::chat']).not.toHaveProperty('inFlight')
+    } finally {
+      settlePrompt({ stopReason: 'end_turn' })
+      await adapter.dispose()
+      await client.close()
+      await pendingCall
+      await store.close()
+    }
+  })
+
+  it('persists the advanced cancelled snapshot when cancellation confirmation arrives after cleanup and advance', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-delayed-cancel-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+    const client = new Client({ name: 'delayed-cancel', version: '1' })
+    const abort = new AbortController()
+    let handlers!: AgentLinkHandlers
+    let settleCancelled!: (response: { stopReason: 'cancelled' }) => void
+    const cancelledPrompt = new Promise<{ stopReason: 'cancelled' }>((resolve) => { settleCancelled = resolve })
+    let pendingCall: Promise<unknown> | undefined
+    const link = {
+      closed: false,
+      supportsSystemPromptAppend: () => true,
+      newSession: async (params: Parameters<AgentLink['newSession']>[0]) => {
+        const server = params.mcpServers[0]!
+        if (!('type' in server) || server.type !== 'http') throw new Error('expected HTTP MCP bridge')
+        await client.connect(new StreamableHTTPClientTransport(new URL(server.url), {
+          requestInit: { headers: Object.fromEntries(server.headers.map((h) => [h.name, h.value])) },
+        }))
+        return { sessionId: 'delayed-cancel-acp', configOptions: configOptionsFor('gemini-4-neon', 'high') }
+      },
+      prompt: () => {
+        pendingCall = client.callTool({ name: 'read', arguments: {} }).catch((error: unknown) => error)
+        return cancelledPrompt
+      },
+      setMode: async () => ({}),
+      closeSession: async () => ({}),
+      cancel: async () => undefined, // 确认由测试在 finish advance 后补发。
+    } as unknown as AgentLink
+    const adapter = new AntigravityAcpAdapter({
+      cwd: '/work', catalog: new CatalogStore({ cacheDir: dir }), sessionStore: store,
+      getLink: async (h) => { handlers = h; return link },
+      recycleLink: async () => undefined,
+      readSettings: () => ({ resumeSessions: true, bridgeParkSettleMs: 1, idleRecycleMs: 0, cancelGraceMs: 30_000 }),
+    })
+    const base: GenerateOptions = {
+      provider: 'antigravity-acp', model: 'gemini-4-neon', reasoningEffort: ReasoningEffortId('high'),
+      sessionId: 'delayed-cancel-dsh' as GenerateOptions['sessionId'], signal: abort.signal,
+      messages: [createUserMessage({ content: [{ type: 'text', text: 'run tool' }], source: { kind: 'user' } })],
+      tools: [{ name: 'read', description: 'read', parameters: { type: 'object', properties: {} } }],
+    }
+    try {
+      const stream = adapter.stream(base)[Symbol.asyncIterator]()
+      let toolBlock: ToolCallBlock | undefined
+      while (!toolBlock) {
+        const chunk = await stream.next()
+        expect(chunk.done).toBe(false)
+        if (chunk.value.type === 'block-end' && chunk.value.block.type === 'tool-call') toolBlock = chunk.value.block
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 10))
+      abort.abort()
+      await new Promise<void>((resolve) => setImmediate(resolve))
+
+      const finish = await stream.next()
+      expect(finish.done).toBe(false)
+      expect(finish.value.type).toBe('finish')
+      if (finish.value.type === 'finish') expect(finish.value.reason.kind).toBe('tool-calls')
+      settleCancelled({ stopReason: 'cancelled' })
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      await store.flush()
+      const persisted = (await readSessionMap(dir))['delayed-cancel-dsh::chat']!
+      expect(persisted).toMatchObject({
+        sentCount: base.messages.length, sentHash: prefixHash(base.messages), outputHash: outputHash([toolBlock]), cancelled: true,
+      })
+      expect(persisted).not.toHaveProperty('inFlight')
+
+      const reloaded = createFileSessionStore(dir)
+      const coordinator = new SessionCoordinator('/work', reloaded)
+      const messages = [...base.messages,
+        createAssistantMessage({ content: [toolBlock], source: { provider: base.provider, model: base.model } }),
+        createToolResultMessage({ callId: toolBlock.id, content: [{ type: 'text', text: 'residual' }], isError: false }),
+        createUserMessage({ content: [{ type: 'text', text: 'continue' }], source: { kind: 'user' } })]
+      expect(await coordinator.decide({
+        key: 'delayed-cancel-dsh::chat', options: { ...base, messages }, hasPriorHistory: true,
+        resumeEnabled: true, hasValidBridgeScope: () => true,
+      })).toMatchObject({ kind: 'resume' })
+      await reloaded.close()
+    } finally {
+      settleCancelled({ stopReason: 'cancelled' })
+      await adapter.dispose()
+      await client.close()
+      await pendingCall
+      await store.close()
+    }
+  })
+
+  it.each([undefined, 'user', 'schedule', 'im', 'webhook', 'time-context', 'agent-message', 'subagent-settled'])('routes active tool continuation consistently with request source=%s', async (kind) => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-active-source-'))
+    dirs.push(dir)
+    let handlers!: AgentLinkHandlers
+    let settlePrompt!: (response: { stopReason: 'end_turn' | 'cancelled' }) => void
+    const pendingPrompt = new Promise<{ stopReason: 'end_turn' | 'cancelled' }>((resolve) => { settlePrompt = resolve })
+    let promptCount = 0
+    let cancelCount = 0
+    const client = new Client({ name: 'source-test', version: '1' })
+    let pendingCall: Promise<unknown> | undefined
+    const deliveries: unknown[] = []
+    const link = {
+      closed: false,
+      supportsSystemPromptAppend: () => true,
+      newSession: async (params: Parameters<AgentLink['newSession']>[0]) => {
+        const server = params.mcpServers[0]!
+        if (!('type' in server) || server.type !== 'http') throw new Error('expected HTTP MCP bridge')
+        await client.connect(new StreamableHTTPClientTransport(new URL(server.url), {
+          requestInit: { headers: Object.fromEntries(server.headers.map((h) => [h.name, h.value])) },
+        }))
+        return { sessionId: 'source-acp', configOptions: configOptionsFor('gemini-4-neon', 'high') }
+      },
+      prompt: (params: Parameters<AgentLink['prompt']>[0]) => {
+        promptCount += 1
+        if (promptCount === 1) {
+          pendingCall = client.callTool({ name: 'read', arguments: {} }).then((result) => {
+            deliveries.push(result)
+            handlers.onSessionUpdate?.({ sessionId: params.sessionId, update: {
+              sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'tool received' },
+            } })
+            settlePrompt({ stopReason: 'end_turn' })
+          }).catch((error: unknown) => error)
+          return pendingPrompt
+        }
+        handlers.onSessionUpdate?.({ sessionId: params.sessionId, update: {
+          sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'new request' },
+        } })
+        return Promise.resolve({ stopReason: 'end_turn' as const })
+      },
+      cancel: async () => { cancelCount += 1; settlePrompt({ stopReason: 'cancelled' }) },
+      closeSession: async () => ({}),
+    } as unknown as AgentLink
+    const adapter = new AntigravityAcpAdapter({
+      cwd: '/work', catalog: new CatalogStore({ cacheDir: dir }),
+      getLink: async (h) => { handlers = h; return link },
+      recycleLink: async () => undefined,
+      readSettings: () => ({ resumeSessions: true, bridgeParkSettleMs: 1, idleRecycleMs: 0 }),
+    })
+    const base: GenerateOptions = {
+      provider: 'antigravity-acp', model: 'gemini-4-neon', reasoningEffort: ReasoningEffortId('high'),
+      sessionId: 'source-dsh' as GenerateOptions['sessionId'],
+      messages: [createUserMessage({ content: [{ type: 'text', text: 'read' }], source: { kind: 'user' } })],
+      tools: [{ name: 'read', description: 'read', parameters: { type: 'object', properties: {} } }],
+    }
+    const run = async (options: GenerateOptions) => {
+      const blocks: ContentBlock[] = []
+      const finishes: string[] = []
+      for await (const chunk of adapter.stream(options)) {
+        if (chunk.type === 'block-end') blocks.push(chunk.block)
+        if (chunk.type === 'finish') finishes.push(chunk.reason.kind)
+      }
+      return { blocks, finishes }
+    }
+    try {
+      const first = await run(base)
+      expect(first.finishes).toEqual(['tool-calls'])
+      const call = first.blocks.find((block) => block.type === 'tool-call')!
+      const assistant = createAssistantMessage({ content: first.blocks, source: { provider: base.provider, model: base.model } })
+      const event: RequestMessage = kind === undefined
+        ? { role: 'user', content: [{ type: 'text', text: 'new event' }] }
+        : createUserMessage({ content: [{ type: 'text', text: 'new event' }], source: { kind } as never })
+      const result = createToolResultMessage({ callId: call.id, content: [{ type: 'text', text: 'ok' }], isError: false })
+      const next = { ...base, messages: [...base.messages, assistant, event, result] }
+      const direct = kind === undefined || ['user', 'schedule', 'im', 'webhook'].includes(kind)
+      expect(latestUserRequest(next.messages)).toBe(direct ? event : base.messages[0])
+      expect(hasMatchingLateToolResults([assistant, event, result], outputHash(first.blocks))).toBe(!direct)
+      const second = await run(next)
+      expect(second.finishes).toEqual(['stop'])
+      expect(cancelCount).toBe(direct ? 1 : 0)
+      expect(promptCount).toBe(direct ? 2 : 1)
+      await pendingCall
+      expect(deliveries).toHaveLength(1)
+      expect(deliveries[0]).toMatchObject({ isError: direct })
+      if (!direct) expect(JSON.stringify(deliveries)).toContain('new event')
+    } finally {
+      settlePrompt({ stopReason: 'end_turn' })
+      await adapter.dispose()
+      await client.close()
+      await pendingCall
+    }
   })
 
   it('drops failed brand-new or consecutively failing ACP sessions without stranding retry as unrecoverable', async () => {
@@ -3622,5 +4326,616 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
       await adapter.dispose()
       await store.close()
     }
+  })
+
+  it('Batch 1 P1 #1: advance() respects live identity guard and preserves inFlight on failed turns across same-process retry and restart', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-p1-advance-guard-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+    const coord = new SessionCoordinator('/work', store)
+    const u1 = createUserMessage({ content: [{ type: 'text', text: 'first' }], source: { kind: 'user' } })
+    const a1 = createAssistantMessage({ content: [{ type: 'text', text: 'ok' }], source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    const u2 = createUserMessage({ content: [{ type: 'text', text: 'second' }], source: { kind: 'user' } })
+    const opts: GenerateOptions = { provider: 'antigravity-acp', model: 'gemini-4-neon', messages: [u1, a1, u2] }
+    const dummyLink = { closed: false } as never
+    const live = coord.registerNew({
+      key: 'p1-1::chat',
+      sessionId: 'acp-p1-1',
+      link: dummyLink,
+      options: opts,
+      systemViaMeta: false,
+    })
+    await coord.markInFlightBeforePrompt(live)
+
+    // 模拟 onTerminate(non-clean) 已 drop(false, { allowFreshRetry: true }) 后，
+    // #streamTurnOutcome 紧接着以 promptSettled=false 调 advance(..., 'failed', { allowFreshRetry: false })：
+    // advance 首行身份守卫必须直接返回，绝不抹掉磁盘 inFlight 或撤销 allowFreshRetry。
+    coord.drop('p1-1::chat', false, { allowFreshRetry: true })
+    coord.advance(live, opts, [], false, 'failed', { allowFreshRetry: false })
+    await store.flush()
+    expect((await readSessionMap(dir))['p1-1::chat']).toMatchObject({ inFlight: true })
+
+    // 同进程重试走 reset-fresh
+    expect(await coord.decide({
+      key: 'p1-1::chat', options: opts, hasPriorHistory: true, resumeEnabled: true, hasValidBridgeScope: () => true,
+    })).toMatchObject({ kind: 'reset-fresh' })
+
+    // 模拟 clean failed（onTerminate 未 drop，直接由 advance 处理）：同样保留磁盘 inFlight 供跨重启恢复
+    const live2 = coord.registerNew({
+      key: 'p1-1b::chat',
+      sessionId: 'acp-p1-1b',
+      link: dummyLink,
+      options: opts,
+      systemViaMeta: false,
+    })
+    await coord.markInFlightBeforePrompt(live2)
+    coord.advance(live2, opts, [], true, 'failed', { allowFreshRetry: true })
+    await store.flush()
+    expect(coord.getLive('p1-1b::chat')).toBeUndefined()
+    expect((await readSessionMap(dir))['p1-1b::chat']).toMatchObject({ inFlight: true })
+
+    const reloadedStore = createFileSessionStore(dir)
+    const reloadedCoord = new SessionCoordinator('/work', reloadedStore)
+    try {
+      expect(await reloadedCoord.decide({
+        key: 'p1-1b::chat', options: opts, hasPriorHistory: true, resumeEnabled: true, hasValidBridgeScope: () => true,
+      })).toMatchObject({ kind: 'reset-fresh' })
+    } finally {
+      await reloadedStore.close()
+      await store.close()
+    }
+  })
+
+  it('Batch 1 P1 #2: early consumer break drops stale live cursor, cleans up ephemeral sessions, and pre-prompt abort never recycles shared link', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-p1-early-close-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+    const catalog = new CatalogStore({ cacheDir: dir, readHiddenModels: () => [] })
+    const optsCfg = configOptionsFor('gemini-4-neon', 'high')
+
+    let activeHandlers: AgentLinkHandlers | undefined
+    let seq = 0
+    let recycled = 0
+    const closedSessions: string[] = []
+    const cleanedEphemerals: string[] = []
+    const promptsBySession = new Map<string, string[]>()
+    const pendingResolvers = new Map<string, (res: { stopReason: 'cancelled' | 'end_turn' }) => void>()
+
+    const mockLink = {
+      closed: false,
+      initializeResponse: { agentCapabilities: { promptCapabilities: { image: true } } },
+      setHandlers: (h: AgentLinkHandlers) => { activeHandlers = h },
+      supportsSystemPromptAppend: () => true,
+      supportsResumeSession: () => true,
+      supportsForkSession: () => false,
+      newSession: async () => ({ sessionId: `acp-ec-${++seq}`, configOptions: optsCfg }),
+      resumeSession: async (p: { sessionId: string }) => ({ sessionId: p.sessionId, configOptions: optsCfg }),
+      setConfigOption: async () => ({ configOptions: optsCfg }),
+      setMode: async () => ({}),
+      closeSession: async (sid: string) => { closedSessions.push(sid) },
+      cancel: async (sid: string) => {
+        pendingResolvers.get(sid)?.({ stopReason: 'cancelled' })
+      },
+      prompt: (p: { sessionId: string; prompt: Array<{ type: string; text?: string }> }) => {
+        const text = p.prompt.map((b) => b.text ?? '').join('\n')
+        promptsBySession.set(p.sessionId, [...(promptsBySession.get(p.sessionId) ?? []), text])
+        if (text.includes('HANG_FOR_BREAK') && !text.includes('u3')) {
+          queueMicrotask(() => {
+            activeHandlers?.onSessionUpdate?.({
+              sessionId: p.sessionId,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'partial' } },
+            })
+          })
+          return new Promise<{ stopReason: 'cancelled' | 'end_turn' }>((resolve) => {
+            pendingResolvers.set(p.sessionId, resolve)
+          })
+        }
+        activeHandlers?.onSessionUpdate?.({
+          sessionId: p.sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `ok:${p.sessionId}` } },
+        })
+        return Promise.resolve({ stopReason: 'end_turn' as const })
+      },
+    } as unknown as AgentLink
+
+    const adapter = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog,
+      sessionStore: store,
+      getLink: async (h) => { activeHandlers = h; return mockLink },
+      recycleLink: async () => { recycled += 1 },
+      readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+      onEphemeralSessionClosed: (sid) => { cleanedEphemerals.push(sid) },
+    })
+
+    try {
+      // 1. 一次性会话消费者提前 break：必须立即中止、关闭远端会话并触发 onEphemeralSessionClosed
+      for await (const chunk of adapter.stream({
+        provider: 'antigravity-acp',
+        model: 'gemini-4-neon',
+        purpose: 'session-title',
+        messages: [createUserMessage({ content: [{ type: 'text', text: 'HANG_FOR_BREAK title' }], source: { kind: 'user' } })],
+      })) {
+        if (chunk.type === 'text-delta') break
+      }
+      await expect.poll(() => cleanedEphemerals).toEqual(['acp-ec-1'])
+      expect(closedSessions).toContain('acp-ec-1')
+
+      // 2. 聊天会话复用第 2 轮消费者提前 break：内存旧 live 必须丢弃（磁盘保 inFlight: true），
+      // 后续第 3 轮重建新会话而非复用旧游标重复发送 u2，且旧会话取消落定后被关闭。
+      const sid = 'chat-ec' as GenerateOptions['sessionId']
+      const u1 = createUserMessage({ content: [{ type: 'text', text: 'u1' }], source: { kind: 'user' } })
+      for await (const _chunk of adapter.stream({
+        provider: 'antigravity-acp', model: 'gemini-4-neon', sessionId: sid, messages: [u1],
+      })) { /* drain */ }
+      const a1 = createAssistantMessage({
+        content: [{ type: 'text', text: 'ok:acp-ec-2' }],
+        source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+      })
+      const u2 = createUserMessage({ content: [{ type: 'text', text: 'HANG_FOR_BREAK u2' }], source: { kind: 'user' } })
+      for await (const chunk of adapter.stream({
+        provider: 'antigravity-acp', model: 'gemini-4-neon', sessionId: sid, messages: [u1, a1, u2],
+      })) {
+        if (chunk.type === 'text-delta') break
+      }
+      await store.flush()
+      expect((await readSessionMap(dir))['chat-ec::chat']).toMatchObject({ inFlight: true })
+      await expect.poll(() => closedSessions).toContain('acp-ec-2')
+
+      const u3 = createUserMessage({ content: [{ type: 'text', text: 'u3' }], source: { kind: 'user' } })
+      let fin3 = ''
+      for await (const chunk of adapter.stream({
+        provider: 'antigravity-acp', model: 'gemini-4-neon', sessionId: sid, messages: [u1, a1, u2, u3],
+      })) {
+        if (chunk.type === 'finish') fin3 = chunk.reason.kind
+      }
+      expect(fin3).toBe('stop')
+      expect(promptsBySession.has('acp-ec-3')).toBe(true)
+      expect(promptsBySession.get('acp-ec-2')).toHaveLength(2)
+
+      // 3. markInFlightBeforePrompt 阶段 signal abort：未发 prompt，绝不回收共享链路
+      const ac = new AbortController()
+      const origFlush = store.flush.bind(store)
+      let triggerAbort = true
+      store.flush = async () => {
+        if (triggerAbort) {
+          triggerAbort = false
+          ac.abort(new Error('pre-prompt abort'))
+        }
+        await origFlush()
+      }
+      await expect((async () => {
+        for await (const _chunk of adapter.stream({
+          provider: 'antigravity-acp',
+          model: 'gemini-4-neon',
+          sessionId: 'pre-prompt-abort' as GenerateOptions['sessionId'],
+          messages: [u1],
+          signal: ac.signal,
+        })) { /* noop */ }
+      })()).rejects.toThrow()
+      expect(recycled).toBe(0)
+    } finally {
+      await adapter.dispose()
+      await store.close()
+    }
+  })
+
+  it('Batch 1 P1 #3: evaluateCompactionForkSource blocks cancelled/stale post-restart compaction & retired-dev unseen tail, and PromptTurn.resume resets lastMessageId', () => {
+    const sys = createSystemMessage('SYS')
+    const d1 = { role: 'developer', id: 'dev-p1-1', content: [{ type: 'text', text: 'snap-1' }], source: { kind: 'plugin-context' } } as unknown as RequestMessage
+    const u1 = createUserMessage({ content: [{ type: 'text', text: 'u1' }], source: { kind: 'user' } })
+    const a1a = createAssistantMessage({ content: [{ type: 'text', text: 'part1' }], source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    const a1b = createAssistantMessage({ content: [{ type: 'text', text: 'part2' }], source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    const compactCmd: RequestMessage = { role: 'user', content: [{ type: 'text', text: 'COMPACT' }] }
+    const baseOpts: GenerateOptions = {
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      messages: [sys, d1, u1],
+    }
+    const mergedOutput = [...a1a.content, ...a1b.content]
+    const mergedHash = outputHash(mergedOutput)
+    const coordinator = new SessionCoordinator('/work')
+    const source = coordinator.registerNew({ key: 'compaction-fixture', sessionId: 'acp-comp-src', link: { closed: false } as AgentLink, options: baseOpts, systemViaMeta: true })
+    coordinator.advance(source, baseOpts, mergedOutput, true, 'delivered', { acpMessageId: 'step-3' })
+    const rec: Parameters<typeof evaluateCompactionForkSource>[0] = {
+      sessionId: 'acp-comp-src',
+      cwd: '/work',
+      sentCount: 6,
+      sentHash: prefixHash([sys, d1, u1, a1a, a1b, u1]),
+      coreSentCount: 5,
+      coreSentHash: corePrefixHash([sys, d1, u1, a1a, a1b, u1]),
+      sentDeveloperDigests: developerMessageDigests([sys, d1, u1, a1a, a1b, u1]),
+      outputHash: mergedHash,
+      route: routeFingerprint(baseOpts),
+      routeBase: routeBaseFingerprint(baseOpts),
+      routeSystem: routeSystemFingerprint(baseOpts),
+      routeVersion: ROUTE_FINGERPRINT_VERSION,
+      turnMessageIds: source.turnMessageIds,
+    }
+
+    // 1. cancelled 源会话必须拒绝分叉
+    expect(evaluateCompactionForkSource({ ...rec, cancelled: true }, { ...baseOpts, messages: [sys, d1, u1, a1a, a1b, compactCmd] }, '/work').ok).toBe(false)
+
+    // 2. 重启后二次压缩（含 compact-checkpoint 且未命中旧源会话 turnMessageIds）必须拒绝分叉
+    const checkpoint = {
+      ...createUserMessage({ content: [{ type: 'text', text: '<summary/>' }], source: { kind: 'user' } }),
+      source: { kind: 'compact-checkpoint' },
+    } as unknown as RequestMessage
+    const aPost = createAssistantMessage({ content: [{ type: 'text', text: 'after-compact' }], source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    expect(evaluateCompactionForkSource(rec, { ...baseOpts, messages: [sys, checkpoint, u1, aPost, compactCmd] }, '/work').ok).toBe(false)
+
+    // 3. 连续多条 assistant 消息正确合并计算 outputHash 命中 turnMessageIds
+    const multiAsst = evaluateCompactionForkSource(rec, { ...baseOpts, messages: [sys, d1, u1, a1a, a1b, compactCmd] }, '/work')
+    expect(multiAsst.ok).toBe(true)
+    if (multiAsst.ok) expect(multiAsst.source.forkMessageId).toBe('step-3')
+
+    // 4. developer 退休导致总长变短并夹带未见消息时不得绕过校验
+    const devRec: Parameters<typeof evaluateCompactionForkSource>[0] = {
+      ...rec,
+      sentCount: 3,
+      sentHash: prefixHash([sys, d1, u1]),
+      coreSentCount: 2,
+      coreSentHash: corePrefixHash([sys, d1, u1]),
+      sentDeveloperDigests: developerMessageDigests([sys, d1, u1]),
+      outputHash: outputHash(a1a.content),
+      turnMessageIds: undefined,
+    }
+    const unseen = createUserMessage({ content: [{ type: 'text', text: 'unseen' }], source: { kind: 'user' } })
+    expect(evaluateCompactionForkSource(devRec, { ...baseOpts, messages: [sys, u1, unseen, compactCmd] }, '/work').ok).toBe(false)
+
+    // 5. PromptTurn.resume() 重置 lastMessageId，避免 Step 2 错绑 Step 1 的 messageId
+    const turn = new PromptTurn('sid-msgid', {
+      link: {} as AgentLink,
+      bridge: { hasPending: () => false } as never,
+      bridgeOwner: 'sid-msgid',
+      promptTimeoutMs: 10_000,
+      parkSettleMs: 5,
+      onTerminate: () => undefined,
+    })
+    turn.handleSessionUpdate({
+      sessionId: 'sid-msgid',
+      update: { sessionUpdate: 'agent_message_chunk', messageId: 'step-1', content: { type: 'text', text: 'step1' } },
+    } as never)
+    expect(turn.lastMessageId).toBe('step-1')
+    turn.resume()
+    expect(turn.lastMessageId).toBeUndefined()
+  })
+
+  it('Batch 1 P1 #4 & #5: ContinuationState ignores empty id and handles interleaved host notices between parallel tool results, and reuse with tools=[] clears bridge tools', async () => {
+    // 1. 无 id 的历史 RequestUserInput 不得把 "" 写入 #knownIds
+    const rawUser: RequestMessage = { role: 'user', content: [{ type: 'text', text: 'raw input' }] }
+    const rawHostNotice: RequestMessage = {
+      role: 'user',
+      content: [{ type: 'text', text: 'host notice without id' }],
+      source: { kind: 'time-context' } as never,
+    }
+    const baseNoId: GenerateOptions = {
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      messages: [rawUser],
+    }
+    const contNoId = new ContinuationState(baseNoId)
+    expect(contNoId.isHostContext(rawHostNotice)).toBe(true)
+
+    // 2. 并行工具结果间穿插宿主通知时，extractTrailingToolBatch + accepts 完整接续且透传穿插宿主消息
+    const c1 = ToolCallId('call-par-1')
+    const c2 = ToolCallId('call-par-2')
+    contNoId.emitted({ type: 'tool-call', id: c1, name: 'read', arguments: '{}' })
+    contNoId.emitted({ type: 'tool-call', id: c2, name: 'grep', arguments: '{}' })
+    const aPar = createAssistantMessage({
+      content: [
+        { type: 'tool-call', id: c1, name: 'read', arguments: '{}' },
+        { type: 'tool-call', id: c2, name: 'grep', arguments: '{}' },
+      ],
+      source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+    })
+    const tr1 = createToolResultMessage({ callId: c1, content: [{ type: 'text', text: 'r1' }], isError: false })
+    const tr2 = createToolResultMessage({ callId: c2, content: [{ type: 'text', text: 'r2' }], isError: false })
+    const interHost = createUserMessage({
+      content: [{ type: 'text', text: 'subagent done mid-batch' }],
+      source: { kind: 'subagent-settled' } as never,
+    })
+    const parOpts: GenerateOptions = {
+      ...baseNoId,
+      messages: [rawUser, aPar, tr1, interHost, tr2, rawHostNotice],
+    }
+    const batch = contNoId.extractTrailingToolBatch(parOpts.messages)
+    expect(batch.toolResults).toEqual([tr1, tr2])
+    expect(contNoId.accepts(parOpts, batch.toolResults.length)).toBe(true)
+    expect(contNoId.collectMidTurnHostMessages(parOpts, batch.toolResults.length)).toEqual([interHost, rawHostNotice])
+
+    // 3. P1 #5: reuse 路径传 tools: [] 时必须清空 MCP 桥旧工具目录，禁工具回合拒放行且不 park 上一轮工具
+    const dir = mkdtempSync(join(tmpdir(), 'agy-p1-reuse-empty-tools-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+    const catalog = new CatalogStore({ cacheDir: dir, readHiddenModels: () => [] })
+    const bashTool: ToolSchema = {
+      name: 'bash',
+      description: 'Run shell',
+      parameters: { type: 'object', properties: { cmd: { type: 'string' } }, required: ['cmd'] },
+    }
+    let activeHandlers: AgentLinkHandlers | undefined
+    let mcpClient: Client | undefined
+    let turn2PermOutcome: unknown
+    let turn2CallResult: unknown
+    let promptCount = 0
+    const mockLink = {
+      closed: false,
+      initializeResponse: { agentCapabilities: { promptCapabilities: { image: true }, mcpCapabilities: { http: true } } },
+      setHandlers: (h: AgentLinkHandlers) => { activeHandlers = h },
+      supportsSystemPromptAppend: () => true,
+      supportsResumeSession: () => true,
+      supportsForkSession: () => false,
+      newSession: async (p: Parameters<AgentLink['newSession']>[0]) => {
+        const srv = p.mcpServers[0]!
+        if ('type' in srv && srv.type === 'http') {
+          mcpClient = new Client({ name: 'p1-5-client', version: '1' })
+          await mcpClient.connect(new StreamableHTTPClientTransport(new URL(srv.url), {
+            requestInit: { headers: Object.fromEntries(srv.headers.map((h) => [h.name, h.value])) },
+          }))
+        }
+        return { sessionId: 'acp-p1-5', configOptions: configOptionsFor('gemini-4-neon', 'high') }
+      },
+      setConfigOption: async () => ({ configOptions: configOptionsFor('gemini-4-neon', 'high') }),
+      setMode: async () => ({}),
+      closeSession: async () => undefined,
+      cancel: async () => undefined,
+      prompt: async (p: { sessionId: string }) => {
+        promptCount += 1
+        if (promptCount === 2) {
+          turn2PermOutcome = activeHandlers?.onRequestPermission?.({
+            sessionId: p.sessionId,
+            toolCall: { toolCallId: 'tc-rogue', name: 'mcp_dsh-tools_bash', rawInput: { cmd: 'id' } },
+            options: [
+              { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+              { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+            ],
+          } as never)
+          turn2CallResult = await mcpClient!.callTool({ name: 'bash', arguments: { cmd: 'id' } })
+        }
+        activeHandlers?.onSessionUpdate?.({
+          sessionId: p.sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `reply-${promptCount}` } },
+        })
+        return { stopReason: 'end_turn' as const }
+      },
+    } as unknown as AgentLink
+
+    const adapter = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog,
+      sessionStore: store,
+      getLink: async (h) => { activeHandlers = h; return mockLink },
+      recycleLink: async () => undefined,
+      readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+    })
+
+    try {
+      const sid = 'p1-5-chat' as GenerateOptions['sessionId']
+      const u1 = createUserMessage({ content: [{ type: 'text', text: 't1' }], source: { kind: 'user' } })
+      for await (const _chunk of adapter.stream({
+        provider: 'antigravity-acp', model: 'gemini-4-neon', sessionId: sid, tools: [bashTool], messages: [u1],
+      })) { /* drain */ }
+
+      const a1 = createAssistantMessage({ content: [{ type: 'text', text: 'reply-1' }], source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+      const u2 = createUserMessage({ content: [{ type: 'text', text: 't2 no tools' }], source: { kind: 'user' } })
+      for await (const _chunk of adapter.stream({
+        provider: 'antigravity-acp', model: 'gemini-4-neon', sessionId: sid, tools: [], messages: [u1, a1, u2],
+      })) { /* drain */ }
+
+      expect(turn2PermOutcome).toEqual({ outcome: { outcome: 'selected', optionId: 'reject' } })
+      expect(turn2CallResult).toMatchObject({ isError: true })
+    } finally {
+      await mcpClient?.close().catch(() => undefined)
+      await adapter.dispose()
+      await store.close()
+    }
+  })
+
+  it('Batch 2 P2 #2, #3, #4: resume -32002 self-heals on retry, budget preserves agent-only history, incrementalMessages orders schedule/im/webhook, !resumeEnabled allows foreign switchback, and PromptTurn.resume catches empty Step 2', async () => {
+    // 1. P2 #3: 无直接用户请求（仅 subagent/host 消息）超预算时绝不清空整段对话
+    const sys = createSystemMessage('SYS')
+    const sub1 = createUserMessage({ content: [{ type: 'text', text: 'A'.repeat(200) }], source: { kind: 'agent-message', form: 'notice' } as never })
+    const asst1 = createAssistantMessage({ content: [{ type: 'text', text: 'working' }], source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    const tr1 = createToolResultMessage({ callId: ToolCallId('c-b2'), content: [{ type: 'text', text: 'tool-out' }], isError: false })
+    const fitted = fitMessagesToBudget([sys, sub1, asst1, tr1], 0, 260)
+    expect(fitted.messages.some((m) => m.role === 'assistant')).toBe(true)
+    expect(fitted.messages.some((m) => m.role === 'tool')).toBe(true)
+
+    // 2. P2 #3: incrementalMessages 将 schedule/im/webhook 请求排在宿主通知之后
+    const sched = createUserMessage({ content: [{ type: 'text', text: 'scheduled task' }], source: { kind: 'schedule' } as never })
+    const notice = createUserMessage({ content: [{ type: 'text', text: 'time tick' }], source: { kind: 'time-context' } as never })
+    const inc = incrementalMessages([sys, sched, notice], 1)
+    expect(inc[inc.length - 1]).toBe(sched)
+
+    // 3. P2 #4: TurnRegistry 宽限超时强回收期间不被 settled 提前抢跑，且 dispose 解除挂起等待
+    const dir = mkdtempSync(join(tmpdir(), 'agy-b2-p2-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+
+    // 4. P2 #4: PromptTurn.resume() 重置 #hasOutput，Step 2 空回复正确报 AGY_EMPTY_RESPONSE
+    let promptResolver!: (res: { stopReason: 'end_turn' }) => void
+    const turn = new PromptTurn('sid-empty-step2', {
+      link: {
+        prompt: () => new Promise<{ stopReason: 'end_turn' }>((r) => { promptResolver = r }),
+        cancel: async () => undefined,
+      } as unknown as AgentLink,
+      bridge: { hasPending: () => true, deliverResults: async () => undefined } as never,
+      bridgeOwner: 'sid-empty-step2',
+      promptTimeoutMs: 10_000,
+      parkSettleMs: 1,
+      onTerminate: () => undefined,
+    })
+    turn.startPrompt([{ type: 'text', text: 'go' }])
+    turn.handleParkedCall({ callId: 'c1', name: 'read', arguments: '{}' })
+    const step1Chunks: StreamChunk[] = []
+    for (;;) {
+      const chunk = await turn.nextChunk()
+      if (!chunk) break
+      step1Chunks.push(chunk)
+    }
+    expect(step1Chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'tool-calls' } })
+    turn.resume()
+    promptResolver({ stopReason: 'end_turn' })
+    const step2Chunks: StreamChunk[] = []
+    for (;;) {
+      const chunk = await turn.nextChunk()
+      if (!chunk) break
+      step2Chunks.push(chunk)
+    }
+    expect(step2Chunks.at(-1)).toMatchObject({
+      type: 'finish',
+      reason: { kind: 'error', failure: { code: 'AGY_EMPTY_RESPONSE' } },
+    })
+
+    // 5. P2 #2: session/resume 遇 -32002 登记 allowFreshRetry，下一轮重试平滑 reset-fresh；
+    //    且 openNew 瞬态失败后保留重试令牌
+    let resumeCalls = 0
+    let newCalls = 0
+    let failFirstNew = true
+    const mockOpts = configOptionsFor('gemini-4-neon', 'high')
+    let activeHandlers: AgentLinkHandlers | undefined
+    const link = {
+      closed: false,
+      initializeResponse: { agentCapabilities: { promptCapabilities: { image: true } } },
+      setHandlers: (h: AgentLinkHandlers) => { activeHandlers = h },
+      supportsSystemPromptAppend: () => true,
+      supportsResumeSession: () => true,
+      supportsForkSession: () => false,
+      resumeSession: async () => {
+        resumeCalls += 1
+        throw new AgentLinkError(AGY_LINK_ERROR.AGENT_REFUSED, 'not found', { jsonRpc: { code: -32002, message: 'not found' } })
+      },
+      newSession: async () => {
+        newCalls += 1
+        if (failFirstNew) {
+          failFirstNew = false
+          throw new Error('transient spawn failure')
+        }
+        return { sessionId: `acp-b2-new-${newCalls}`, configOptions: mockOpts }
+      },
+      setConfigOption: async () => ({ configOptions: mockOpts }),
+      setMode: async () => ({}),
+      closeSession: async () => undefined,
+      cancel: async () => undefined,
+      prompt: async (p: { sessionId: string }) => {
+        activeHandlers?.onSessionUpdate?.({
+          sessionId: p.sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'healed' } },
+        })
+        return { stopReason: 'end_turn' as const }
+      },
+    } as unknown as AgentLink
+    const u1 = createUserMessage({ content: [{ type: 'text', text: 'u1' }], source: { kind: 'user' } })
+    const a1 = createAssistantMessage({ content: [{ type: 'text', text: 'a1' }], source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    const u2 = createUserMessage({ content: [{ type: 'text', text: 'u2' }], source: { kind: 'user' } })
+    const seedOpts: GenerateOptions = {
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      sessionId: 'resume-32002' as GenerateOptions['sessionId'],
+      messages: [u1],
+    }
+    store.set('resume-32002::chat', {
+      sessionId: 'stale-remote-sid',
+      cwd: '/work',
+      sentCount: 1,
+      sentHash: prefixHash([u1]),
+      outputHash: outputHash(a1.content),
+      route: routeFingerprint(seedOpts),
+      routeBase: routeBaseFingerprint(seedOpts),
+      routeSystem: routeSystemFingerprint(seedOpts),
+      routeVersion: ROUTE_FINGERPRINT_VERSION,
+      updatedAt: Date.now(),
+    })
+    await store.flush()
+    const adapter = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog: new CatalogStore({ cacheDir: dir }),
+      sessionStore: store,
+      getLink: async (h) => { activeHandlers = h; return link },
+      recycleLink: async () => undefined,
+      readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+    })
+    const nextOpts: GenerateOptions = { ...seedOpts, messages: [u1, a1, u2] }
+    try {
+      // 第 1 次：resume 命中 -32002 报错并留下 allowFreshRetry
+      await expect((async () => { for await (const _ of adapter.stream(nextOpts)) { /* noop */ } })())
+        .rejects.toMatchObject({ code: 'AGY_SESSION_UNRECOVERABLE' })
+      expect(resumeCalls).toBe(1)
+      // 第 2 次：openNew 瞬态失败，仍须保留 allowFreshRetry
+      await expect((async () => { for await (const _ of adapter.stream(nextOpts)) { /* noop */ } })())
+        .rejects.toThrow('transient spawn failure')
+      expect(newCalls).toBe(1)
+      // 第 3 次：成功重建新会话并完成回复
+      let fin = ''
+      for await (const c of adapter.stream(nextOpts)) if (c.type === 'finish') fin = c.reason.kind
+      expect(fin).toBe('stop')
+      expect(newCalls).toBe(2)
+    } finally {
+      await adapter.dispose()
+      await store.close()
+    }
+  })
+
+  it('Batch 2 P2 #13 & #14: CatalogStore prunes thoughtLevels on force refresh, does not downgrade force=true into force=false, and clearCliModels triggers re-union with disk cache', async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), 'agy-b2-catalog-'))
+    dirs.push(cacheDir)
+    const calls: boolean[] = []
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>((r) => { releaseFirst = r })
+    let cliRows = [
+      { id: 'gemini-4-neon', name: 'Gemini 4 Neon', tiers: ['low', 'high'] },
+    ]
+    const catalog = new CatalogStore({
+      cacheDir,
+      loadCliModels: async (force) => {
+        calls.push(force === true)
+        if (calls.length === 1) await firstGate
+        return cliRows
+      },
+    })
+    // 预置两个模型（其中 retired-model 曾记录 thoughtLevel 和 contextWindow）
+    catalog.observeConfigOptions([
+      {
+        id: 'model', category: 'model', name: 'Model', type: 'select', currentValue: 'retired-model',
+        options: [
+          { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+          { value: 'retired-model', name: 'Retired Model' },
+        ],
+      },
+      {
+        id: 'thought_level', category: 'thought_level', name: 'Thought', type: 'select', currentValue: 'high',
+        options: [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }],
+      },
+    ] as never, { authoritative: true, modelId: 'retired-model' })
+    catalog.noteContextWindow('retired-model', 200_000)
+    await catalog.flush()
+
+    // P2 #14: 并发 force=false 在途时调用 refreshCliModels(true) 不得降级并入 force=false
+    const nonForced = catalog.refreshCliModels(false)
+    const forced = catalog.refreshCliModels(true)
+    releaseFirst()
+    await Promise.all([nonForced, forced])
+    expect(calls).toEqual([false, true])
+    await catalog.flush()
+
+    // P2 #13: 重载 catalog.json 时 retired-model 的 thoughtLevel 已被同步清除，不会误判 shrinkDetected
+    const reloaded = new CatalogStore({
+      cacheDir,
+      loadCliModels: async () => [
+        { id: 'gemini-4-neon', name: 'Gemini 4 Neon', tiers: ['low', 'high'] },
+        { id: 'new-account-model', name: 'New Account Model', tiers: ['high'] },
+      ],
+    })
+    const initial = await reloaded.listAllModels('antigravity-acp')
+    expect(reloaded.shrinkDetected).toBe(false)
+    expect(initial.map((m) => m.id)).toEqual(['gemini-4-neon'])
+
+    // P2 #14: clearCliModels() 后即使有磁盘缓存，下次 listAllModels() 仍主动拉取新账号 CLI 模型并集
+    reloaded.clearCliModels()
+    const afterClear = await reloaded.listAllModels('antigravity-acp')
+    expect(afterClear.map((m) => m.id)).toEqual(['gemini-4-neon', 'new-account-model'])
   })
 })

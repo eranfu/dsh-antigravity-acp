@@ -76,6 +76,7 @@ export interface SessionLifecycleOptions {
   modelRecoveryCooldownMs?: number
   resolveAccount?: () => LifecycleAccountRef | undefined
   onTierObserved?: (tierName: string, account?: LifecycleAccountRef) => void
+  onEphemeralSessionClosed?: (sessionId: string, account?: LifecycleAccountRef) => void
   log?: LifecycleLog
 }
 
@@ -153,6 +154,21 @@ export class SessionLifecycleService {
     return op
   }
 
+  #closeSessionAndNotifyIfEphemeral(
+    link: AgentLink,
+    sessionId: string | undefined,
+    ephemeral: boolean,
+    account: LifecycleAccountRef | undefined,
+  ): void {
+    if (!sessionId) return
+    const op = this.closeSessionQuietly(link, sessionId)
+    if (ephemeral) {
+      void op.finally(() => {
+        this.#options.onEphemeralSessionClosed?.(sessionId, account)
+      })
+    }
+  }
+
   /* ── 新建 / 恢复 / 分叉 ──────────────────────────────────────────── */
 
   async openNew(
@@ -195,8 +211,8 @@ export class SessionLifecycleService {
 
       if (await this.#shouldRetryMissingModel('session/new', attempt, link, avoidLink, session.configOptions, options.model, account)) {
         if (bridgeBegun) this.#options.bridge.invalidateScope(bridgeOwner, '模型目录残缺，退位旧链路重试')
-        void this.closeSessionQuietly(link, sessionId)
-        return await this.openNew(bridgeOwner, options, promptTimeoutMs, account, explicit, 1, link)
+        this.#closeSessionAndNotifyIfEphemeral(link, sessionId, options.purpose !== undefined, account)
+        return this.openNew(bridgeOwner, options, promptTimeoutMs, account, explicit, 1, link)
       }
 
       const configOptions = await this.#syncOpenedSession({
@@ -212,7 +228,7 @@ export class SessionLifecycleService {
       const missingModel = isModelNotFoundErrorText(error instanceof Error ? error.message : String(error))
       if (missingModel) this.#options.coordinator.markLinkConfigDirty(link)
       if (bridgeBegun) this.#options.bridge.invalidateScope(bridgeOwner, '会话初始化失败')
-      void this.closeSessionQuietly(link, sessionId)
+      this.#closeSessionAndNotifyIfEphemeral(link, sessionId, options.purpose !== undefined, account)
       if (
         missingModel
         && attempt === 0
@@ -346,7 +362,7 @@ export class SessionLifecycleService {
       // 仅当远端明确返回 `-32002`（会话不存在）时才删除磁盘 `sessions.json` 映射；
       // 其余失败（Unknown model ID、超时、断链等）只丢弃内存句柄并保留磁盘映射，避免瞬时故障永久掐断历史会话（Issue #15）。
       const notFound = isResourceNotFoundError(error)
-      this.#options.coordinator.drop(chatKey, notFound)
+      this.#options.coordinator.drop(chatKey, notFound, notFound ? { allowFreshRetry: true } : undefined)
       const detail = notFound
         ? `远端 ACP 会话不存在或已失效（-32002）：${error instanceof Error ? error.message : String(error)}`
         : `session/resume 失败：${error instanceof Error ? error.message : String(error)}`
@@ -369,6 +385,11 @@ export class SessionLifecycleService {
     attempt = 0,
     avoidLink?: AgentLink,
   ): Promise<LiveSession | undefined> {
+    const parentClosing = this.#pendingCloses.get(parentEntry.sessionId)
+    if (parentClosing) {
+      await parentClosing
+      throwIfAborted(options.signal)
+    }
     const link = await this.#options.getLink(this.#options.handlers, options.signal, explicit)
     this.#options.observeLink(link)
 
@@ -462,10 +483,11 @@ export class SessionLifecycleService {
     account: LifecycleAccountRef | undefined,
     needsConfigUpdate = false,
     forkMessageId?: string,
+    explicit?: ResolvedAccount,
     attempt = 0,
     avoidLink?: AgentLink,
   ): Promise<NewSessionResult | undefined> {
-    const link = await this.#options.getLink(this.#options.handlers, options.signal)
+    const link = await this.#options.getLink(this.#options.handlers, options.signal, explicit)
     this.#options.observeLink(link)
     if (!link.supportsForkSession()) {
       return undefined
@@ -496,8 +518,8 @@ export class SessionLifecycleService {
       throwIfAborted(options.signal)
 
       if (await this.#shouldRetryMissingModel('session/fork', attempt, link, avoidLink, response.configOptions, options.model, account)) {
-        void this.closeSessionQuietly(link, forkedSessionId)
-        return await this.forkEphemeral(sourceSessionId, options, promptTimeoutMs, account, needsConfigUpdate, forkMessageId, 1, link)
+        this.#closeSessionAndNotifyIfEphemeral(link, forkedSessionId, true, account)
+        return await this.forkEphemeral(sourceSessionId, options, promptTimeoutMs, account, needsConfigUpdate, forkMessageId, explicit, 1, link)
       }
 
       const configOptions = await this.#syncOpenedSession({
@@ -506,6 +528,7 @@ export class SessionLifecycleService {
         response,
         options,
         authoritative: false,
+        account,
       })
       this.#options.log?.info(
         `antigravity-acp: 已为上下文压缩免重放分叉临时 ACP 会话 source=${sourceSessionId} -> session=${forkedSessionId}`
@@ -521,7 +544,7 @@ export class SessionLifecycleService {
     } catch (error) {
       const missingModel = isModelNotFoundErrorText(error instanceof Error ? error.message : String(error))
       if (missingModel) this.#options.coordinator.markLinkConfigDirty(link)
-      void this.closeSessionQuietly(link, forkedSessionId)
+      this.#closeSessionAndNotifyIfEphemeral(link, forkedSessionId, true, account)
       if (options.signal?.aborted) throwIfAborted(options.signal)
       if (
         missingModel
@@ -532,7 +555,7 @@ export class SessionLifecycleService {
         this.#options.log?.warn(
           `antigravity-acp: 压缩临时 session/fork 选型命中 Unknown model ID（${options.model}），已优雅退位旧进程并冷启新进程重试`,
         )
-        return await this.forkEphemeral(sourceSessionId, options, promptTimeoutMs, account, needsConfigUpdate, forkMessageId, 1, link)
+        return await this.forkEphemeral(sourceSessionId, options, promptTimeoutMs, account, needsConfigUpdate, forkMessageId, explicit, 1, link)
       }
       const invalidForkPoint = forkMessageId !== undefined
         && error instanceof AgentLinkError
@@ -560,7 +583,7 @@ export class SessionLifecycleService {
     signal?: AbortSignal,
   ): Promise<AcpMcpServer[]> {
     if (tools.length === 0) {
-      if (!this.#options.bridge.matchesToolCatalog(bridgeOwner, tools)) this.#options.bridge.beginRound([], bridgeOwner)
+      this.#options.bridge.invalidateScope(bridgeOwner, '本轮未启用工具，作废旧工具作用域')
       return []
     }
     this.#options.bridge.beginRound(tools, bridgeOwner)

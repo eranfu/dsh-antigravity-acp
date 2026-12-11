@@ -17,8 +17,9 @@
  *   `{"decision":"deny"}` hook（上游 `CompileToolMatcher` 自动加 `\A(?:...)\z` 全串锚定，
  *   不会误伤 `mcp_dsh-tools_*` 桥工具）。
  */
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { writeAtomicText } from '../storage/atomic-json.js'
 import { resolveCacheDir } from './binary.js'
 
 export const MANAGED_CUSTOM_AGENT_NAME = 'dsh-bridge'
@@ -53,7 +54,7 @@ export const MANAGED_CUSTOM_AGENT_MARKDOWN = [
  * `user denied permission ... Do not attempt to circumvent this denial ... using alternative tools`，随后同步剩余步骤
  * 被 CANCELED、不再调用模型（2026-12-08～12-11 共 7 个会话一致，下一事件是新的用户输入或轨迹结束）；而同一 hook 文件里
  * 对残余内置工具的 `{"decision":"deny"}` 只产生 `tool call denied by pre-tool hook: <reason>` 错误步，模型下一步立即
- * 改用 DSH 工具继续（2026-12-10 会话实例）。见 docs/claims.md #62。
+ * 改用 DSH 工具继续（2026-12-10 会话实例）。见 docs/claims.md #63。
  * 为什么需要：ACP 权限拒绝在 agy 里语义是「用户否决、停下」，而这里的拒绝其实是会话工具策略，应当让模型改道继续。
  * 选择：在 hook 内按参数判定，而不是在适配器里事后自动续一轮——续轮要重放上下文、可能与已派发的同步 MCP 调用交错，
  * 且无法撤销 agy 已注入的「不要换工具绕过」指令；hook `deny` 从源头给出可执行的改道说明。
@@ -113,7 +114,31 @@ export const MANAGED_READ_GATE_HOOK_SCRIPT = [
 export const MANAGED_DENY_NATIVE_HOOK_SCRIPT =
   'process.stdout.write(\'{"decision":"deny","reason":"Native agy tool is disabled in DSH; use DSH session tools instead."}\\n\')\n'
 
-export function buildManagedHooksJson(nodeExecutable: string = process.execPath): string {
+/**
+ * 按目标平台安全引用可执行文件路径用于 hooks.json 的 Shell 命令：
+ * - POSIX（非 win32）：单引号包裹并把内部 `'` 转义为 `'\''`，彻底阻断 `$`/反引号/`\`/空格展开；
+ * - Windows（win32）：双引号包裹且不把普通路径分隔符 `\` 或 UNC `\\server\share\node.exe` 翻倍，
+ *   仅去除控制字符并按 Windows 规则转义引号前及尾部的反斜杠。
+ */
+export function quoteShellExecutable(
+  execPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const sanitized = execPath.replace(/[\0\r\n]/g, '')
+  if (platform === 'win32') {
+    const escaped = sanitized
+      .replace(/(\\*)"/g, '$1$1\\"')
+      .replace(/(\\+)$/, '$1$1')
+    return `"${escaped}"`
+  }
+  return `'${sanitized.replace(/'/g, "'\\''")}'`
+}
+
+export function buildManagedHooksJson(
+  nodeExecutable: string = process.execPath,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const quotedNode = quoteShellExecutable(nodeExecutable, platform)
   const payload = {
     'dsh-read-gate': {
       PreToolUse: [
@@ -122,7 +147,7 @@ export function buildManagedHooksJson(nodeExecutable: string = process.execPath)
           hooks: [
             {
               type: 'command',
-              command: `${JSON.stringify(nodeExecutable)} ./hooks/force-ask.mjs`,
+              command: `${quotedNode} ./hooks/force-ask.mjs`,
               timeout: 5,
             },
           ],
@@ -132,7 +157,7 @@ export function buildManagedHooksJson(nodeExecutable: string = process.execPath)
           hooks: [
             {
               type: 'command',
-              command: `${JSON.stringify(nodeExecutable)} ./hooks/deny-native.mjs`,
+              command: `${quotedNode} ./hooks/deny-native.mjs`,
               timeout: 5,
             },
           ],
@@ -161,7 +186,7 @@ export interface ManagedCustomAgentProfile {
 async function writeIfChanged(filePath: string, content: string): Promise<void> {
   const existing = await readFile(filePath, 'utf8').catch(() => undefined)
   if (existing !== content) {
-    await writeFile(filePath, content, { encoding: 'utf8', mode: 0o600 })
+    await writeAtomicText(filePath, content, 0o600)
   }
 }
 

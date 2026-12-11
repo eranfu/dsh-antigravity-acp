@@ -313,10 +313,11 @@ function isSubstantiveTaskInput(message: RequestMessage): boolean {
 
 /**
  * 在字节预算内挑选要重放的消息：
- * 1. 优先省略已被后续完整快照替换的运行环境，再按需缩短「当前请求之前」及「本轮较早（非末条）」的工具结果；
- * 2. 仍超出则从最旧开始优先省略当前请求之前的中间步骤（助手、工具、宿主上下文、旧续办提示），保留实质任务与反馈输入；
- * 3. 仍超出再按硬预算从最旧回退省略剩余非 system 消息，并插入一条省略说明。
- * 系统消息、最新用户请求及其后的 assistant 消息与末条工具结果永不丢弃；短对话原样返回。
+ * 1. 优先省略已被后续完整快照替换的运行环境，再按需缩短当前请求之前及本轮较早批次的工具结果；
+ * 2. 仍超出则优先省略当前请求之前的中间步骤，保留实质任务与反馈输入；
+ * 3. 仍超出再从最旧回退省略当前请求之前的非 system 消息，并插入一条省略说明。
+ * 系统消息、最新任务及其后的 assistant 消息和最后一条 assistant 之后的整批工具结果（含穿插的宿主通知）
+ * 即使超预算也保留；短对话原样返回。
  */
 export function fitMessagesToBudget(
   messages: readonly RequestMessage[],
@@ -329,7 +330,25 @@ export function fitMessagesToBudget(
   if (!Number.isFinite(budget) || originalBytes <= budget) return { messages: [...messages], report }
 
   const latest = latestUserRequest(messages)
-  const latestIndex = latest ? messages.lastIndexOf(latest) : messages.length
+  const finalAssistantIndex = messages.findLastIndex((message) => message.role === 'assistant')
+  let latestIndex = latest ? messages.lastIndexOf(latest) : -1
+  if (latestIndex < 0) {
+    // 会话无显式直接用户请求（例如仅含子智能体/宿主事件驱动的消息）时，回退锚定到最后一条 user 或 assistant，
+    // 绝不令 latestIndex = messages.length 导致整段对话被清空。
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const role = messages[index]?.role
+      if (role === 'user' || role === 'assistant') {
+        latestIndex = index
+        break
+      }
+    }
+    if (latestIndex < 0) latestIndex = 0
+    // 宿主通知可能穿插在最新工具批次中；回退锚定不能切开该批次。
+    if (finalAssistantIndex >= 0 && finalAssistantIndex < latestIndex
+      && messages.slice(finalAssistantIndex + 1).some((message) => message.role === 'tool')) {
+      latestIndex = finalAssistantIndex
+    }
+  }
   const working: (RequestMessage | undefined)[] = [...messages]
   const workingSizes = [...sizes]
   let total = originalBytes
@@ -342,8 +361,10 @@ export function fitMessagesToBudget(
   const markerBytes = (): number => dropped ? utf8Bytes(encodeMessage(droppedMarker(dropped))) : 0
   const overBudget = (): boolean => total + markerBytes() > budget
 
+  const lastAssistant = Math.max(latestIndex, finalAssistantIndex)
+
   const newestSnapshot = messages.findLastIndex(isRuntimeSnapshot)
-  for (let i = 0; i < newestSnapshot && overBudget(); i += 1) {
+  for (let i = 0; i < Math.min(newestSnapshot, lastAssistant) && overBudget(); i += 1) {
     const message = messages[i]
     if (message && isRuntimeSnapshot(message)) drop(i)
   }
@@ -362,11 +383,7 @@ export function fitMessagesToBudget(
 
   for (let index = 0; index < latestIndex && overBudget(); index += 1) elide(index)
 
-  let lastTool = -1
-  for (let index = messages.length - 1; index > latestIndex; index -= 1) {
-    if (messages[index]?.role === 'tool') { lastTool = index; break }
-  }
-  for (let index = latestIndex + 1; index < lastTool && overBudget(); index += 1) elide(index)
+  for (let index = latestIndex + 1; index < lastAssistant && overBudget(); index += 1) elide(index)
 
   for (let index = 0; index < latestIndex && overBudget(); index += 1) {
     const message = working[index]

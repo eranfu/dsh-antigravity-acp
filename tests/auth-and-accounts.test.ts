@@ -8,7 +8,7 @@
  *   系统账号 `--log-file` 状态与邮箱探测、真实 `agy --output-format json --print /usage` 与未登录快速中止。
  */
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
@@ -502,6 +502,466 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
     session.cancel()
     resolveDone({ exitCode: 1, signal: null })
     await expect(session.result).rejects.toThrow(/取消/)
+  })
+
+  it('finishLogin rechecks cancel/lock after refreshSystemReady(true) without committing cancelled account or wiping a newer login', async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'agy-finish-race-base-'))
+    const sysHome = mkdtempSync(join(tmpdir(), 'agy-finish-race-sys-'))
+    dirs.push(baseDir, sysHome)
+
+    let seq = 0
+    let probeSystemEntered!: () => void
+    const probeSystemEnteredPromise = new Promise<void>((r) => { probeSystemEntered = r })
+    let releaseSystemProbe!: (res: { signedIn: boolean; email?: string }) => void
+    let systemProbeCount = 0
+
+    const driver: AgyAuthDriver = {
+      async startInteractiveLogin({ accountDir }) {
+        const idx = ++seq
+        let resolveLogin!: (v: { email?: string }) => void
+        let rejectLogin!: (e: Error) => void
+        const result = new Promise<{ email?: string }>((res, rej) => {
+          resolveLogin = res
+          rejectLogin = rej
+        })
+        void result.catch(() => undefined)
+        return {
+          authUrl: `https://accounts.google.com/o/oauth2/v2/auth?state=login-${idx}`,
+          submitCode() {
+            ensureAccountSubdirs(accountDir)
+            writeFileSync(join(accountDir, ...CLI_TOKEN_SUBPATH), `{"token":{"refresh_token":"rt-${idx}"}}`)
+            resolveLogin({ email: `user${idx}@example.com` })
+          },
+          cancel() {
+            rejectLogin(new Error('登录已取消'))
+          },
+          result,
+        }
+      },
+      async probeAccountStatus(opts) {
+        if (!opts.accountDir) {
+          systemProbeCount += 1
+          if (systemProbeCount === 1) {
+            probeSystemEntered()
+            return await new Promise((resolve) => { releaseSystemProbe = resolve })
+          }
+          return { signedIn: false }
+        }
+        return { signedIn: true }
+      },
+    }
+
+    let idIdx = 0
+    const mgr = new AccountsManager({
+      baseDir,
+      homeDir: sysHome,
+      authDriver: driver,
+      randomId: () => `acc_login_${++idIdx}`,
+    })
+
+    // 1. 启动首次登录并提交回调，进入 refreshSystemReady(true) 长时间等待
+    await mgr.startLogin({ mode: 'add', alias: 'First Cancelled' })
+    mgr.submitCallback('4/0A-first')
+    await probeSystemEnteredPromise
+
+    // 2. 在 refreshSystemReady(true) 等待期间取消首次登录，并立即发起第二次登录
+    await mgr.cancelLogin()
+    await mgr.startLogin({ mode: 'add', alias: 'Second Active' })
+    expect(mgr.snapshot().auth.phase).toBe('waiting')
+    expect(mgr.snapshot().auth.accountId).toBe('acc_login_2')
+
+    // 3. 放行首次登录的 refreshSystemReady(true)：既不能落盘 acc_login_1，也不能抹掉 acc_login_2 的登录锁
+    releaseSystemProbe({ signedIn: false })
+    await new Promise((r) => setTimeout(r, 30))
+
+    expect(mgr.snapshot().accounts.some((a) => a.id === 'acc_login_1')).toBe(false)
+    expect(existsSync(join(baseDir, 'acc_login_1'))).toBe(false)
+    expect(mgr.snapshot().auth.phase).toBe('waiting')
+    expect(mgr.snapshot().auth.accountId).toBe('acc_login_2')
+
+    // 4. 第二次登录仍持有锁，可以正常 submitCallback 并完成落盘
+    mgr.submitCallback('4/0A-second')
+    await new Promise((r) => setTimeout(r, 40))
+    expect(mgr.snapshot().auth.phase).toBe('done')
+    expect(mgr.snapshot().accounts.some((a) => a.id === 'acc_login_1')).toBe(false)
+    expect(mgr.snapshot().accounts.some((a) => a.id === 'acc_login_2')).toBe(true)
+    expect(existsSync(join(baseDir, 'acc_login_2'))).toBe(true)
+
+    await mgr.dispose()
+  })
+
+  it('importRefreshToken(relogin) racing with remove(id) cleans up without leaving credential directories behind', async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'agy-rt-remove-base-'))
+    const sysHome = mkdtempSync(join(tmpdir(), 'agy-rt-remove-sys-'))
+    dirs.push(baseDir, sysHome)
+
+    let probeGate: Promise<void> | undefined
+    let probeEntered: (() => void) | undefined
+    const driver: AgyAuthDriver = {
+      async startInteractiveLogin() {
+        throw new Error('unused')
+      },
+      async probeAccountStatus(opts) {
+        if (opts.accountDir && probeGate) {
+          probeEntered?.()
+          await probeGate
+        }
+        return { signedIn: true, email: 'rt@example.com' }
+      },
+    }
+
+    let hookGate: Promise<void> | undefined
+    let hookEntered: (() => void) | undefined
+    const mgr = new AccountsManager({
+      baseDir,
+      homeDir: sysHome,
+      authDriver: driver,
+      beforeReplaceOrRemoveAccountDir: async () => {
+        if (hookGate) {
+          hookEntered?.()
+          await hookGate
+        }
+      },
+    })
+
+    // 准备账号 1：在 probeAccountStatus 等待期间并发 remove(acc1)
+    const added1 = await mgr.importRefreshToken({ mode: 'add', alias: 'Acc1', refreshToken: '1//0g-rt-seed-acc1-12345' })
+    const acc1Id = added1.snapshot.accounts.find((a) => !a.system)!.id
+    const acc1Dir = mgr.resolve(acc1Id)!.dir!
+    expect(existsSync(acc1Dir)).toBe(true)
+
+    let releaseProbe!: () => void
+    probeGate = new Promise<void>((r) => { releaseProbe = r })
+    const probeEnteredPromise = new Promise<void>((r) => { probeEntered = r })
+
+    const relogin1 = mgr.importRefreshToken({ mode: 'relogin', id: acc1Id, refreshToken: '1//0g-rt-relogin-1-12345' })
+    await probeEnteredPromise
+    await mgr.remove(acc1Id)
+    releaseProbe()
+    await expect(relogin1).rejects.toThrow(/取消|删除/)
+    expect(existsSync(acc1Dir)).toBe(false)
+    expect(mgr.snapshot().accounts.some((a) => a.id === acc1Id)).toBe(false)
+
+    // 准备账号 2：在 beforeReplaceOrRemoveAccountDir 退位等待期间并发 remove(acc2)
+    probeGate = undefined
+    const added2 = await mgr.importRefreshToken({ mode: 'add', alias: 'Acc2', refreshToken: '1//0g-rt-seed-acc2-12345' })
+    const acc2Id = added2.snapshot.accounts.find((a) => !a.system)!.id
+    const acc2Dir = mgr.resolve(acc2Id)!.dir!
+
+    let releaseHook!: () => void
+    hookGate = new Promise<void>((r) => { releaseHook = r })
+    const hookEnteredPromise = new Promise<void>((r) => { hookEntered = r })
+
+    const relogin2 = mgr.importRefreshToken({ mode: 'relogin', id: acc2Id, refreshToken: '1//0g-rt-relogin-2-12345' })
+    await hookEnteredPromise
+    hookGate = undefined // remove 自身的退位钩子直接放行
+    await mgr.remove(acc2Id)
+    releaseHook()
+    await expect(relogin2).rejects.toThrow(/取消|删除/)
+    expect(existsSync(acc2Dir)).toBe(false)
+    expect(mgr.snapshot().accounts.some((a) => a.id === acc2Id)).toBe(false)
+
+    // 准备账号 3：模拟 remove(acc3) 先删完目录，紧接着 replaceAccountDir 把 staging 移入 target.home 造成复活；
+    // importRefreshToken 必须在 catch 中对已移入且已删除目标同步清理 target.home，零凭据残留。
+    const added3 = await mgr.importRefreshToken({ mode: 'add', alias: 'Acc3', refreshToken: '1//0g-rt-seed-acc3-12345' })
+    const acc3Id = added3.snapshot.accounts.find((a) => !a.system)!.id
+    const acc3Dir = mgr.resolve(acc3Id)!.dir!
+    const mgrInternal = mgr as unknown as { replaceAccountDir: (s: string, t: string) => Promise<void> }
+    const origReplace = mgrInternal.replaceAccountDir.bind(mgr)
+    mgrInternal.replaceAccountDir = async (stagingPath, targetHome) => {
+      const heldStaging = `${stagingPath}-in-flight`
+      renameSync(stagingPath, heldStaging)
+      await mgr.remove(acc3Id)
+      expect(existsSync(targetHome)).toBe(false)
+      await origReplace(heldStaging, targetHome)
+      expect(existsSync(targetHome)).toBe(true)
+    }
+    await expect(
+      mgr.importRefreshToken({ mode: 'relogin', id: acc3Id, refreshToken: '1//0g-rt-relogin-3-12345' }),
+    ).rejects.toThrow(/取消|删除/)
+    expect(existsSync(acc3Dir)).toBe(false)
+    expect(mgr.snapshot().accounts.some((a) => a.id === acc3Id)).toBe(false)
+
+    await mgr.dispose()
+  })
+
+  it('invokes and awaits beforeReplaceOrRemoveAccountDir before replacing dir on relogin (interactive + RT) and before deleting dir on remove', async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'agy-retire-hook-base-'))
+    const sysHome = mkdtempSync(join(tmpdir(), 'agy-retire-hook-sys-'))
+    dirs.push(baseDir, sysHome)
+
+    let interactiveIdx = 0
+    const driver: AgyAuthDriver = {
+      async startInteractiveLogin({ accountDir }) {
+        const n = ++interactiveIdx
+        let resolveLogin!: (v: { email?: string }) => void
+        const result = new Promise<{ email?: string }>((res) => { resolveLogin = res })
+        return {
+          authUrl: `https://accounts.google.com/o/oauth2/v2/auth?state=hook-${n}`,
+          submitCode() {
+            ensureAccountSubdirs(accountDir)
+            writeFileSync(join(accountDir, ...CLI_TOKEN_SUBPATH), `{"token":{"refresh_token":"interactive-rt-${n}"}}`)
+            resolveLogin({ email: `interactive${n}@example.com` })
+          },
+          cancel() {},
+          result,
+        }
+      },
+      async probeAccountStatus() {
+        return { signedIn: true, email: 'rt-updated@example.com' }
+      },
+    }
+
+    const hookEvents: Array<{ accountId: string; dirExists: boolean; tokenContent: string }> = []
+    let releaseHook: (() => void) | undefined
+    let hookCalled: (() => void) | undefined
+    let pauseNextHook = false
+
+    const mgr = new AccountsManager({
+      baseDir,
+      homeDir: sysHome,
+      authDriver: driver,
+      beforeReplaceOrRemoveAccountDir: async (accountId) => {
+        const accPath = join(baseDir, accountId)
+        const tokenPath = join(accPath, ...CLI_TOKEN_SUBPATH)
+        hookEvents.push({
+          accountId,
+          dirExists: existsSync(accPath),
+          tokenContent: existsSync(tokenPath) ? readFileSync(tokenPath, 'utf8') : '',
+        })
+        if (pauseNextHook) {
+          pauseNextHook = false
+          hookCalled?.()
+          await new Promise<void>((r) => { releaseHook = r })
+        }
+      },
+    })
+
+    // 初始创建账号（add 不应触发退位钩子）
+    const added = await mgr.importRefreshToken({ mode: 'add', alias: 'Target', refreshToken: '1//0g-initial-token-12345' })
+    const accId = added.snapshot.accounts.find((a) => !a.system)!.id
+    const accDir = mgr.resolve(accId)!.dir!
+    expect(hookEvents).toHaveLength(0)
+
+    // 1. 交互式 relogin：必须在替换目录前先触发并等待退位钩子
+    pauseNextHook = true
+    let hookCalledPromise = new Promise<void>((r) => { hookCalled = r })
+    await mgr.startLogin({ mode: 'relogin', id: accId })
+    mgr.submitCallback('4/0A-relogin-hook')
+    await hookCalledPromise
+    expect(hookEvents).toHaveLength(1)
+    expect(hookEvents[0]?.accountId).toBe(accId)
+    expect(hookEvents[0]?.tokenContent).toContain('1//0g-initial-token-12345')
+    // 钩子尚未放行，目录仍保留旧凭据
+    expect(readFileSync(join(accDir, ...CLI_TOKEN_SUBPATH), 'utf8')).toContain('1//0g-initial-token-12345')
+    releaseHook!()
+    await new Promise((r) => setTimeout(r, 40))
+    expect(mgr.snapshot().auth.phase).toBe('done')
+    expect(readFileSync(join(accDir, ...CLI_TOKEN_SUBPATH), 'utf8')).toContain('interactive-rt-1')
+
+    // 2. RT 导入 relogin：必须在替换目录前先触发并等待退位钩子
+    pauseNextHook = true
+    hookCalledPromise = new Promise<void>((r) => { hookCalled = r })
+    const rtRelogin = mgr.importRefreshToken({ mode: 'relogin', id: accId, refreshToken: '1//0g-rt-relogin-token-99999' })
+    await hookCalledPromise
+    expect(hookEvents).toHaveLength(2)
+    expect(hookEvents[1]?.accountId).toBe(accId)
+    expect(hookEvents[1]?.tokenContent).toContain('interactive-rt-1')
+    expect(readFileSync(join(accDir, ...CLI_TOKEN_SUBPATH), 'utf8')).toContain('interactive-rt-1')
+    releaseHook!()
+    await rtRelogin
+    expect(readFileSync(join(accDir, ...CLI_TOKEN_SUBPATH), 'utf8')).toContain('1//0g-rt-relogin-token-99999')
+
+    // 3. remove：必须先从配置移除并触发等待退位钩子，再删除目录
+    pauseNextHook = true
+    hookCalledPromise = new Promise<void>((r) => { hookCalled = r })
+    const removePromise = mgr.remove(accId)
+    await hookCalledPromise
+    expect(hookEvents).toHaveLength(3)
+    expect(hookEvents[2]?.accountId).toBe(accId)
+    expect(hookEvents[2]?.dirExists).toBe(true)
+    // 钩子等待期间：accounts.json 已移除该账号，目录尚未被删
+    expect(mgr.snapshot().accounts.some((a) => a.id === accId)).toBe(false)
+    expect(existsSync(accDir)).toBe(true)
+    releaseHook!()
+    await removePromise
+    expect(existsSync(accDir)).toBe(false)
+
+    await mgr.dispose()
+  })
+
+  it('AgyAuthDriver redacts secrets before slicing tail and aborts interactive login immediately via signal', async () => {
+    const workDir = mkdtempSync(join(tmpdir(), 'agy-driver-abort-'))
+    dirs.push(workDir)
+
+    // 1. 先脱敏后截断：跨越 -300 截断边界的 refresh_token 绝不能泄露后半段
+    const leakedToken = '1//0gSuperSecretTokenValueThatCrossesTheThreeHundredCharBoundary9876543210'
+    const earlyExitSubprocess: SubprocessRuntime = {
+      spawn: () => {
+        const stdout = new EventEmitter()
+        const stderr = new EventEmitter()
+        let resolveDone!: (v: { exitCode: number | null }) => void
+        const done = new Promise<{ exitCode: number | null }>((res) => { resolveDone = res })
+        queueMicrotask(() => {
+          // 构造使 "refresh_token=" 位于 -300 之前、但 token 后半段落在 -300 之内的输出
+          const prefix = 'x'.repeat(80)
+          const suffix = 'y'.repeat(260)
+          stderr.emit('data', `${prefix} refresh_token=${leakedToken} ${suffix}`)
+          resolveDone({ exitCode: 1 })
+        })
+        return {
+          stdin: { write: () => true },
+          stdout,
+          stderr,
+          done,
+          collected: {},
+          terminate: () => {},
+          waitForExit: async () => ({ exitCode: 1 }),
+        } as unknown as ReturnType<SubprocessRuntime['spawn']>
+      },
+    } as unknown as SubprocessRuntime
+
+    const redactDriver = createAgyAuthDriver({
+      subprocess: earlyExitSubprocess,
+      resolveCliPath: () => '/usr/local/bin/agy',
+    })
+    await expect(
+      redactDriver.startInteractiveLogin({ accountDir: workDir, timeoutMs: 5_000 }),
+    ).rejects.toSatisfy((err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err)
+      return !msg.includes('Boundary9876543210') && !msg.includes('SuperSecretToken')
+    })
+
+    // 2. 预中止 signal：直接抛取消错误，绝不 spawn 子进程
+    let spawnCount = 0
+    let terminateCalls = 0
+    let spawnSignalAborted = false
+    let releasePendingDone!: (v: { exitCode: number | null }) => void
+    const abortableSubprocess: SubprocessRuntime = {
+      spawn: (opts: { signal?: AbortSignal }) => {
+        spawnCount += 1
+        opts.signal?.addEventListener('abort', () => { spawnSignalAborted = true })
+        const done = new Promise<{ exitCode: number | null }>((res) => { releasePendingDone = res })
+        return {
+          stdin: { write: () => true },
+          stdout: new EventEmitter(),
+          stderr: new EventEmitter(),
+          done,
+          collected: {},
+          terminate: () => {
+            terminateCalls += 1
+            releasePendingDone({ exitCode: null })
+          },
+          waitForExit: async () => ({ exitCode: null }),
+        } as unknown as ReturnType<SubprocessRuntime['spawn']>
+      },
+    } as unknown as SubprocessRuntime
+
+    const abortDriver = createAgyAuthDriver({
+      subprocess: abortableSubprocess,
+      resolveCliPath: () => '/usr/local/bin/agy',
+    })
+    const preAborted = new AbortController()
+    preAborted.abort()
+    await expect(
+      abortDriver.startInteractiveLogin({ accountDir: workDir, timeoutMs: 5_000, signal: preAborted.signal }),
+    ).rejects.toThrow(/取消/)
+    expect(spawnCount).toBe(0)
+
+    // 3. 启动等待 URL 期间中止 signal：立即 terminate 子进程并中止内部 controller
+    const liveAbort = new AbortController()
+    const startPromise = abortDriver.startInteractiveLogin({
+      accountDir: workDir,
+      timeoutMs: 15_000,
+      signal: liveAbort.signal,
+    })
+    await new Promise((r) => setTimeout(r, 10))
+    expect(spawnCount).toBe(1)
+    const t0 = Date.now()
+    liveAbort.abort()
+    await expect(startPromise).rejects.toThrow(/取消/)
+    expect(Date.now() - t0).toBeLessThan(1_000)
+    expect(terminateCalls).toBeGreaterThanOrEqual(1)
+    expect(spawnSignalAborted).toBe(true)
+  })
+
+  it('AccountsManager aborts startingLogin signal on cancel/remove/dispose, syncs disk in startLogin, and clears stale systemEmail on sign-out', async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'agy-p2-18-base-'))
+    const sysHome = mkdtempSync(join(tmpdir(), 'agy-p2-18-sys-'))
+    dirs.push(baseDir, sysHome)
+
+    let lastSignal: AbortSignal | undefined
+    let enteredStart!: () => void
+    let probeOutcome: { signedIn: boolean; email?: string } = { signedIn: true, email: 'sys-old@example.com' }
+
+    const driver: AgyAuthDriver = {
+      startInteractiveLogin({ signal }) {
+        lastSignal = signal
+        enteredStart()
+        return new Promise<AgyInteractiveLoginSession>((_resolve, reject) => {
+          if (signal?.aborted) {
+            reject(new Error('登录已取消'))
+            return
+          }
+          signal?.addEventListener('abort', () => reject(new Error('登录已取消')), { once: true })
+        })
+      },
+      async probeAccountStatus() {
+        return probeOutcome
+      },
+    }
+
+    const mgr = new AccountsManager({ baseDir, homeDir: sysHome, authDriver: driver })
+
+    // 1. 系统账号登出后清空残留旧邮箱
+    expect(await mgr.refreshSystemReady(true)).toBe(true)
+    expect(mgr.snapshot().accounts[0]?.email).toBe('sys-old@example.com')
+    probeOutcome = { signedIn: false }
+    expect(await mgr.refreshSystemReady(true)).toBe(false)
+    expect(mgr.snapshot().accounts[0]?.ready).toBe(false)
+    expect(mgr.snapshot().accounts[0]?.email).toBeUndefined()
+
+    // 2. 占位启动期 cancelLogin 立即触发 signal.abort
+    let enteredPromise = new Promise<void>((r) => { enteredStart = r })
+    const addPending = mgr.startLogin({ mode: 'add', alias: 'PendingCancel' })
+    const addAssertion = expect(addPending).rejects.toThrow(/取消/)
+    await enteredPromise
+    expect(lastSignal?.aborted).toBe(false)
+    await mgr.cancelLogin()
+    expect(lastSignal?.aborted).toBe(true)
+    await addAssertion
+
+    // 3. startLogin 入口 syncFromDisk：外部实例写入磁盘的新账号可被 relogin 识别，且 remove 同目标时立即 abort
+    const peer = new AccountsManager({
+      baseDir,
+      homeDir: sysHome,
+      authDriver: {
+        startInteractiveLogin: driver.startInteractiveLogin,
+        probeAccountStatus: async () => ({ signedIn: true, email: 'disk@example.com' }),
+      },
+      randomId: () => 'acc_from_disk',
+    })
+    await peer.importRefreshToken({ mode: 'add', alias: 'DiskAcc', refreshToken: '1//0g-disk-rt-12345' })
+    await peer.dispose()
+
+    enteredPromise = new Promise<void>((r) => { enteredStart = r })
+    const reloginPending = mgr.startLogin({ mode: 'relogin', id: 'acc_from_disk' })
+    const reloginAssertion = expect(reloginPending).rejects.toThrow(/取消/)
+    await enteredPromise
+    expect(lastSignal?.aborted).toBe(false)
+    await mgr.remove('acc_from_disk')
+    expect(lastSignal?.aborted).toBe(true)
+    await reloginAssertion
+
+    // 4. 占位启动期 dispose 立即触发 signal.abort
+    enteredPromise = new Promise<void>((r) => { enteredStart = r })
+    const disposePending = mgr.startLogin({ mode: 'add', alias: 'PendingDispose' })
+    const disposeAssertion = expect(disposePending).rejects.toThrow(/取消|卸载/)
+    await enteredPromise
+    expect(lastSignal?.aborted).toBe(false)
+    await mgr.dispose()
+    expect(lastSignal?.aborted).toBe(true)
+    await disposeAssertion
   })
 
   it.skipIf(!REAL_TESTS_ENABLED || REAL_CLI_TOKEN_ACCOUNTS.length === 0)(

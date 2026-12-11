@@ -18,8 +18,8 @@ import {
   coreMessages,
   corePrefixHash,
   developerMessageDigests,
-  emittedToolCallIds,
   hasCompactionCheckpoint,
+  hasMatchingLateToolResults,
   hasMatchingTailOutputWithNewInput,
   incrementalMessages,
   looksLikeInterruptedTurn,
@@ -59,6 +59,8 @@ export interface LiveSession {
   systemDigest?: string
   systemViaMeta: boolean
   cancelled?: boolean
+  /** 上游提前结束已交付工具步骤；保留游标用于校验迟到结果，不再复用该 ACP 会话。 */
+  inFlight?: boolean
   /** 仅内存态：当前 ACP 会话最近一次观测到的 `configOptions`（供复用轮原位切换模型/思考档位）。 */
   configOptions?: readonly SessionConfigOption[]
   /** 仅内存态：上游模型目录短暂收缩或报错后置位，下次复用前强制重发 `session/set_config_option` 防止静默漂移。 */
@@ -154,6 +156,13 @@ export function evaluateRecordContinuity(
   | { ok: true; needsConfigUpdate: boolean; deltaStartIndex?: number }
   | { ok: false; kind: 'reset-fresh' | 'unrecoverable'; reason: string; deltaStartIndex?: number } {
   if (record.inFlight === true) {
+    // 提前收尾的挂起回合也保留 inFlight。若能对齐其已交付游标，迟到回包仍须通过相同的批次校验。
+    const offset = prefixMatches(options.messages, record.sentCount, record.sentHash)
+      ? record.sentCount : resolveDeveloperRetirementOffset(options.messages, record)
+    const fresh = offset === undefined ? [] : options.messages.slice(offset)
+    if (fresh.some((message) => message.role === 'tool') && !hasMatchingLateToolResults(fresh, record.outputHash)) {
+      return { ok: false, kind: 'unrecoverable', reason: '新增工具结果未与上一轮已交付输出中的调用一一匹配' }
+    }
     return { ok: false, kind: 'reset-fresh', reason: '上一轮在途时进程中断或未正常收尾，按新会话继续（历史保留）' }
   }
   if (record.cwd !== cwd) {
@@ -218,36 +227,27 @@ export function evaluateRecordContinuity(
   }
 
   const fresh = options.messages.slice(deltaStartIndex)
+  if (record.cancelled !== true && fresh.some((message) => message.role === 'tool')) {
+    // 已结束的 prompt 无法再通过 MCP 续轮。先严格锚定本次已交付输出，
+    // 不允许不匹配的结果落入下方「疑似异常中断」的宽松恢复分支。
+    if (hasMatchingLateToolResults(fresh, record.outputHash)) {
+      return { ok: false, kind: 'reset-fresh', reason: '已交付工具调用的迟到结果完整匹配，按新会话继续（历史保留）' }
+    }
+    return { ok: false, kind: 'unrecoverable', reason: '新增工具结果未与上一轮已交付输出中的调用一一匹配' }
+  }
   if (record.cancelled !== true && !outputMatches(fresh, record.outputHash)) {
     if (looksLikeInterruptedTurn(fresh, record.outputHash)) {
       return { ok: false, kind: 'reset-fresh', reason: `上一轮疑似异常中断（映射停在 sent=${record.sentCount}），按新会话开始` }
     }
     return { ok: false, kind: 'unrecoverable', reason: '上一轮输出已变化或来自其他会话' }
   }
-  // [antigravity-acp team 2026-12-07 -06:00] 取消态下若历史出现了与本记录输出不符的 assistant 回复
-  // （例如编排器第 1 步由本 Google 账号挂起工具、第 2 步切到 Codex 产出了新 assistant 回复、第 3 步或下一轮
-  // 再切回本账号），原 ACP 会话并未见过中间外部步骤，必须走 `reset-fresh` 完整保留历史，不能盲目复用把中间回复丢掉，
-  // 也不能在半路无新用户消息时落入「没有可发送的增量消息」。无新增 assistant 或仅含本记录刚发出的那段输出时照常原位复用。
-  // 验证：临时回归用例覆盖「跨服务方中间步骤切回触发 reset-fresh」与「同账号切模型原位复用」。
-  if (record.cancelled === true && fresh.some((message) => message.role === 'assistant') && !outputMatches(fresh, record.outputHash)) {
+  // 同账号改模型时，已取消的挂起回合仍可原位送达完整、与已交付输出相符的工具回包；
+  // 不同 provider 生成的新助手轮次则不能沉默跳过，必须重建以保留历史。
+  const skipToolResults = shouldSkipToolResultsForRecord(options.messages, deltaStartIndex, record.cancelled, record.outputHash)
+  if (record.cancelled === true && fresh.some((message) => message.role === 'assistant')
+    && !outputMatches(fresh, record.outputHash) && !hasMatchingLateToolResults(fresh, record.outputHash)) {
     return { ok: false, kind: 'reset-fresh', reason: '取消后历史包含未同步的助手回复，按新会话继续（历史保留）' }
   }
-  // [dsh-antigravity-acp 2026-12-07 -06:00] 迟到的工具结果按增量消息续接，不再判死对话。
-  // 现象：`ask_user_question` 等需要人回答的工具超过 agy 对单次 MCP tools/call 的 3 分钟硬上限
-  // （agy transcript：`MCP tool call to server "dsh-tools_…" timed out after 3m0s`），agy 判该调用失败后
-  // 继续并结束了 prompt；DSH 随后送来真实工具结果时旧回合已 settled，只能走新回合，于是这里报
-  // `AGY_SESSION_UNRECOVERABLE（新增消息包含未匹配的工具结果）`，用户点「重试」也同样失败。
-  // 选择：仅当每条工具结果都对应本记录刚校验过（outputMatches）的那段输出里的工具调用时，才把它们作为
-  // 增量消息发回同一 ACP 会话；来源不明的工具结果仍判 unrecoverable，避免把别处的结果混入会话。
-  // 验证：本次在 fork 内以 evaluateRecordContinuity 单测覆盖「迟到结果续接 / 陌生结果仍拒绝」两种输入。
-  if (record.cancelled !== true && fresh.some((message) => message.role === 'tool')) {
-    const emittedCallIds = emittedToolCallIds(fresh)
-    const allLate = fresh.every((message) => message.role !== 'tool' || emittedCallIds.has(String(message.toolCallId)))
-    if (!allLate) {
-      return { ok: false, kind: 'unrecoverable', reason: '新增消息包含未匹配的工具结果' }
-    }
-  }
-  const skipToolResults = shouldSkipToolResultsForRecord(options.messages, deltaStartIndex, record.cancelled)
   if (incrementalMessages(options.messages, deltaStartIndex, { skipToolResults }).length === 0) {
     return { ok: false, kind: 'unrecoverable', reason: '没有可发送的增量消息' }
   }
@@ -288,6 +288,9 @@ export function evaluateCompactionForkSource(
   if (record.inFlight === true) {
     return { ok: false, reason: '源会话仍在途，跳过压缩分叉' }
   }
+  if (record.cancelled === true) {
+    return { ok: false, reason: '源会话上一轮已取消，跳过压缩分叉' }
+  }
   if (record.cwd !== cwd) {
     return { ok: false, reason: '源会话工作目录已变化' }
   }
@@ -318,12 +321,7 @@ export function evaluateCompactionForkSource(
     return { ok: false, reason: '压缩前缀包含其它 provider 的最新回复' }
   }
   let forkMessageId: string | undefined
-  if (shadowedPrefix.length >= record.sentCount) {
-    const exactPrefix = prefixMatches(shadowedPrefix, record.sentCount, record.sentHash)
-    const matchedOffset = exactPrefix ? record.sentCount : resolveDeveloperRetirementOffset(shadowedPrefix, record)
-    if (matchedOffset === undefined) {
-      return { ok: false, reason: '压缩前缀与源会话历史不连续' }
-    }
+  const verifyExtraMatchesReply = (matchedOffset: number): { ok: true } | { ok: false; reason: string } => {
     const extra = shadowedPrefix.slice(matchedOffset)
     if (extra.length > 0) {
       const onlyMatchingReply = extra.every((m) => m.role === 'assistant')
@@ -332,15 +330,39 @@ export function evaluateCompactionForkSource(
         return { ok: false, reason: '压缩前缀包含源会话未见过的增量消息' }
       }
     }
-  } else if (record.turnMessageIds) {
+    return { ok: true }
+  }
+  const matchedOffset = prefixMatches(shadowedPrefix, record.sentCount, record.sentHash)
+    ? record.sentCount : resolveDeveloperRetirementOffset(shadowedPrefix, record)
+  if (matchedOffset !== undefined) {
+    const extraCheck = verifyExtraMatchesReply(matchedOffset)
+    if (!extraCheck.ok) return extraCheck
+  } else if (shadowedPrefix.length >= record.sentCount) {
+    return { ok: false, reason: '压缩前缀与源会话历史不连续' }
+  } else {
+    // 尾部连续 assistant 块可能属于同一次输出，也可能是相邻步骤。只查带精确前缀的锚点，
+    // 不使用旧版仅按输出哈希保存的 ID（重复回复可能命中最新轮而非截断轮）。
+    let trailingBlocks: ContentBlock[] = []
     for (let i = shadowedPrefix.length - 1; i >= 0; i -= 1) {
-      const candidate = shadowedPrefix[i]
-      if (!candidate || candidate.role === 'system') continue
-      if (candidate.role === 'assistant') {
-        const key = compactionTurnKey(corePrefixHash(shadowedPrefix.slice(0, i)), outputHash(candidate.content))
-        forkMessageId = record.turnMessageIds[key]
+      const candidate = shadowedPrefix[i]!
+      if (candidate.role === 'system') continue
+      if (candidate.role !== 'assistant') break
+      trailingBlocks = [...candidate.content, ...trailingBlocks]
+      const key = compactionTurnKey(corePrefixHash(shadowedPrefix.slice(0, i)), outputHash(trailingBlocks))
+      forkMessageId = record.turnMessageIds?.[key]
+      if (forkMessageId !== undefined) break
+    }
+    if (trailingBlocks.length === 0) {
+      return { ok: false, reason: '压缩截断前缀缺少可锚定的助手回复，回退冷重放' }
+    }
+    if (forkMessageId === undefined) {
+      if (hasCompactionCheckpoint(shadowedPrefix)) {
+        return { ok: false, reason: '压缩前缀包含既有压缩检查点且未命中源会话锚点，跳过分叉' }
       }
-      break
+      const knownCount = Object.keys(record.turnMessageIds ?? {}).length
+      if (knownCount > 0 && knownCount < MAX_TURN_MESSAGE_IDS) {
+        return { ok: false, reason: '压缩截断前缀未命中源会话历史回合锚点，跳过分叉' }
+      }
     }
   }
   const warmContextTokens = warmContextTokensFromRecord(record)
@@ -427,6 +449,11 @@ export class SessionCoordinator {
     this.#compactionPendingReset.add(sourceKey)
   }
 
+  /** 允许下一次对该键的请求走干净 `reset-fresh`（例如 `openNew()` 或 `buildFullPrompt()` 瞬态失败后保留重试令牌）。 */
+  markAllowFreshRetry(key: string): void {
+    this.#recoverableFreshResets.add(key)
+  }
+
   /**
    * 决定本轮聊天对指定 `key` 应走哪条路径。
    */
@@ -441,6 +468,8 @@ export class SessionCoordinator {
     lastAssistantForeign?: boolean
     resumeEnabled: boolean
     hasValidBridgeScope: (key: string) => boolean
+    /** 检查父会话是否处于在途回合或取消宽限期，防止 seeded `session/fork` 与活跃父会话竞态。 */
+    isParentBusy?: (parentKey: string) => boolean
     currentAccountId?: string
     currentAccountRevision?: number
     log?: { info(msg: string): void }
@@ -454,6 +483,7 @@ export class SessionCoordinator {
       lastAssistantForeign = false,
       resumeEnabled,
       hasValidBridgeScope,
+      isParentBusy,
       currentAccountId,
       currentAccountRevision,
       log,
@@ -524,6 +554,7 @@ export class SessionCoordinator {
     // 3. 有历史：尝试从磁盘映射恢复（分叉会话无自身映射时优先尝试 `session/fork` 父会话）
     const tryForkFromParent = async (): Promise<SessionDecision | undefined> => {
       if (!isSeededSession || !parentKey || parentKey === key) return undefined
+      if (isParentBusy?.(parentKey)) return undefined
       const parentLive = this.#live.get(parentKey)
       if (
         parentLive
@@ -554,6 +585,9 @@ export class SessionCoordinator {
         const forkDecision = await tryForkFromParent()
         if (forkDecision) return forkDecision
         return { kind: 'reset-fresh', reason: '分叉会话首次接入 ACP，按新会话开始（历史保留）' }
+      }
+      if (lastAssistantForeign) {
+        return { kind: 'reset-fresh', reason: '从其它 provider 切回且未启用恢复，按新会话继续（历史保留）' }
       }
       this.#store?.delete(key)
       return { kind: 'unrecoverable', reason: 'resumeSessions 未开启' }
@@ -659,8 +693,10 @@ export class SessionCoordinator {
     systemDigest?: string
     accountId?: string
     accountRevision?: number
+    agent?: string
   }): LiveSession {
     this.#recoverableFreshResets.delete(input.key)
+    this.#compactionPendingReset.delete(input.key)
     const resolvedAccountId = input.entry.accountId ?? input.accountId
     const resolvedRoute = input.route ?? input.entry.route
     const resolvedRouteBase = input.routeBase ?? input.entry.routeBase
@@ -684,7 +720,7 @@ export class SessionCoordinator {
       routeVersion: input.entry.routeVersion,
       ...(resolvedAccountId === undefined ? {} : { accountId: resolvedAccountId }),
       ...(input.accountRevision === undefined ? {} : { accountRevision: input.accountRevision }),
-      ...(input.entry.agent === undefined ? {} : { agent: input.entry.agent }),
+      ...((input.agent ?? input.entry.agent) === undefined ? {} : { agent: input.agent ?? input.entry.agent }),
       ...(input.systemDigest === undefined ? {} : { systemDigest: input.systemDigest }),
       systemViaMeta: true,
       ...(input.configOptions ? { configOptions: input.configOptions } : {}),
@@ -713,6 +749,7 @@ export class SessionCoordinator {
     agent?: string
   }): LiveSession {
     this.#recoverableFreshResets.delete(input.key)
+    this.#compactionPendingReset.delete(input.key)
     const resolvedAccountId = input.parentEntry.accountId ?? input.accountId
     const live: LiveSession = {
       key: input.key,
@@ -797,7 +834,13 @@ export class SessionCoordinator {
    * 又保留「该会话确实存在过且是在途中断」的证据，下一轮可安全 `reset-fresh` 而不是误报无映射。
    */
   async markInFlightBeforePrompt(live: LiveSession): Promise<void> {
-    if (!this.#store) return
+    // 新 prompt 此刻才开始；不得提前清理本步稍后可能发生的取消。
+    delete live.cancelled
+    await this.markInFlight(live)
+  }
+
+  async markInFlight(live: LiveSession): Promise<void> {
+    if (this.#live.get(live.key) !== live || !this.#store) return
     this.#store.set(live.key, {
       sessionId: live.sessionId,
       cwd: live.cwd,
@@ -834,11 +877,13 @@ export class SessionCoordinator {
     outcome: TurnDeliveryOutcome,
     advanceOptions?: { allowFreshRetry?: boolean; acpMessageId?: string },
   ): void {
+    if (this.#live.get(live.key) !== live) return
     if (outcome === 'failed') {
-      this.drop(live.key, true, { allowFreshRetry: advanceOptions?.allowFreshRetry })
+      // 保留磁盘中已由 markInFlightBeforePrompt 写入的 inFlight: true（不 deletePersisted），
+      // 既防止毒丸会话被复用，又确保跨进程重启后仍可通过 inFlight: true 触发 reset-fresh 自愈。
+      this.drop(live.key, false, { allowFreshRetry: advanceOptions?.allowFreshRetry })
       return
     }
-    if (this.#live.get(live.key) !== live) return
     live.sentCount = options.messages.length
     live.sentHash = prefixHash(options.messages)
     live.coreSentCount = coreMessages(options.messages).length
@@ -851,24 +896,14 @@ export class SessionCoordinator {
       live.turnMessageIds = recordTurnMessageId(live.turnMessageIds, key, advanceOptions.acpMessageId)
     }
     live.systemDigest = systemMessagesDigest(options.messages)
-    if (outcome === 'cancelled') {
-      live.cancelled = true
-    } else {
-      // 一旦新步骤已成功交付输出（包括以 `tool-calls` 挂起等待下一步，`promptSettled === false`），
-      // 游标与 `outputHash` 已对齐到最新步骤，必须立即清除上一轮遗留的 `cancelled` 标记。
-      delete live.cancelled
-      if (promptSettled) {
-        delete live.consecutiveErrors
-        this.#recoverableFreshResets.delete(live.key)
-      }
+    if (outcome === 'cancelled') live.cancelled = true
+    if (promptSettled && outcome === 'delivered') {
+      delete live.consecutiveErrors
+      this.#recoverableFreshResets.delete(live.key)
     }
-    // [dsh-bundle-antigravity-acp 2026-12-09 -06:00] 工具调用步结束时立即持久化，而非等 prompt 最终收尾。
-    // 现象：DSH 在 `finish(reason=tool-calls)` 后已把 tool-call 写入会话，此时维护重启；旧逻辑只在
-    // promptSettled=true 时落盘，新进程面对已交付工具历史却找不到映射，只能报 AGY_SESSION_UNRECOVERABLE。
-    // 证据：真实维护重启前后的 DSH 工具步骤与恢复失败事件，以及临时回归先在旧代码复现
-    // 映射缺失。选择：advance 已接收完整 emitted 输出时清除 inFlight 并立即落盘；未收到输出的失败仍走
-    // 上面的 failed 清理。验证：临时回归覆盖重启后 resume、伪造工具结果拒绝及不删除原映射。
-    this.persist(live)
+    // 工具步骤交付后保存最新游标，但原 prompt 仍在途；重启后可验证迟到的回包，不能续用旧 MCP 连接。
+    if (promptSettled) this.persist(live)
+    else void this.markInFlight(live)
   }
 
   markCancelled(sessionId: string, promptSettled: boolean): void {
@@ -879,7 +914,7 @@ export class SessionCoordinator {
   }
 
   persist(live: LiveSession): void {
-    if (!this.#store) return
+    if (this.#live.get(live.key) !== live || live.inFlight === true || !this.#store) return
     const entry = this.snapshotEntry(live)
     if (!entry) return
     this.#store.set(live.key, entry)

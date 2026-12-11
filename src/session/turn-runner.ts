@@ -123,7 +123,6 @@ export class PromptTurn {
   #promptTimer: RequestTimerControl | undefined
   #abortCleanup: (() => void) | undefined
   #terminated = false
-  #hasOutput = false
   #hasEmittedChunks = false
   #retryableUpstreamFailure = false
   #stepHasOutput = false
@@ -149,10 +148,10 @@ export class PromptTurn {
   #stepPermissionActivity = false
   #betweenStepRefusals = 0
   #betweenStepRefusedTools = new Set<string>()
+  #betweenStepPermissionActivity = false
   #recoveryReplyOnly = false
   #recoveryDispatchRefused = false
   #hasDeliveredImage = false
-  #nativeRefusals = 0
   #stepToolCallSeen = false
   readonly #stepToolCallIds = new Set<string>()
   readonly #priorStepToolCallIds = new Set<string>()
@@ -224,7 +223,7 @@ export class PromptTurn {
     if (!this.#recoveryDispatchRefused) this.#promptTimer?.touch()
     // [antigravity-acp 2026-12-10 -06:00] 96ac323 marked all permission activity, not only denials.
     // A valid allow can precede a retryable-looking error; keep automatic retries off in that case (activity-guard probe).
-    this.#stepPermissionActivity = true
+    this.#recordPermissionActivity()
     const rejection = request.options.find((option) => option.kind === 'reject_once')
       ?? request.options.find((option) => option.kind === 'reject_always')
     const handoff = parsePermissionHandoff(request, {
@@ -302,9 +301,9 @@ export class PromptTurn {
   }
 
   startPrompt(prompt: PromptContent, signal?: AbortSignal): void {
-    this.#promptStarted = true
     if (signal) this.#attachAbort(signal)
     if (this.#terminated) return
+    this.#promptStarted = true
     const response = this.#link.prompt(
       { sessionId: this.sessionId, prompt },
       {
@@ -331,6 +330,7 @@ export class PromptTurn {
     this.#stepHasOutput = false
     this.#hasEmittedChunks = false
     this.#retryableUpstreamFailure = false
+    this.#lastMessageId = undefined
     // [antigravity-acp team 2026-12-09 -06:00] 新的一步从干净的缓冲态开始（同 `#pendingNoticeText` 注释）。
     this.#pendingNoticeText = []
     this.#bufferingPotentialNotice = true
@@ -338,7 +338,8 @@ export class PromptTurn {
     this.#betweenStepRefusals = 0
     this.#stepRefusedTools = this.#betweenStepRefusedTools
     this.#betweenStepRefusedTools = new Set<string>()
-    this.#stepPermissionActivity = this.#stepRefusals > 0
+    this.#stepPermissionActivity = this.#betweenStepPermissionActivity
+    this.#betweenStepPermissionActivity = false
     this.#abortCleanup?.()
     this.#abortCleanup = undefined
     if (signal) this.#attachAbort(signal)
@@ -448,15 +449,19 @@ export class PromptTurn {
     void this.#link.cancel(this.sessionId).catch(() => undefined)
   }
 
+  #recordPermissionActivity(): void {
+    if (this.#roundEnded) this.#betweenStepPermissionActivity = true
+    else this.#stepPermissionActivity = true
+  }
+
   #recordNativeRefusal(kind: 'permission' | 'request', detail: string, toolName?: string): void {
-    this.#nativeRefusals += 1
     const count = this.#roundEnded ? ++this.#betweenStepRefusals : ++this.#stepRefusals
-    this.#stepPermissionActivity = true
+    this.#recordPermissionActivity()
     if (toolName) {
       const bucket = this.#roundEnded ? this.#betweenStepRefusedTools : this.#stepRefusedTools
       if (bucket.size < 4) bucket.add(toolName)
     }
-    this.#callbacks.onNativeRefusal?.({ kind, detail, count: this.#nativeRefusals })
+    this.#callbacks.onNativeRefusal?.({ kind, detail, count })
   }
 
   #reportPermissionDiagnostic(request: RequestPermissionRequest): void {
@@ -590,7 +595,7 @@ export class PromptTurn {
     this.dispose()
     this.#deferred = []
     this.#terminated = true
-    if (!this.#promptSettled) void this.#link.cancel(this.sessionId).catch(() => undefined)
+    if (this.#promptStarted && !this.#promptSettled) void this.#link.cancel(this.sessionId).catch(() => undefined)
     this.#callbacks.onTerminate(failure.message, {
       ...(clean ? { clean: true } : {}),
       ...(this.#aborted ? { aborted: true } : {}),
@@ -672,10 +677,7 @@ export class PromptTurn {
     }
     if (blockType === 'text') {
       this.#stepTextParts.push(text)
-      if (text.trim().length > 0) {
-        this.#hasOutput = true
-        this.#stepHasOutput = true
-      }
+      if (text.trim().length > 0) this.#stepHasOutput = true
       if (this.#bufferingPotentialNotice) {
         this.#pendingNoticeText.push({ messageId, text })
         if (mayStillBecomeUpstreamErrorNotice(this.#stepTextParts.join(''), this.#stepToolCallSeen)) return
@@ -721,7 +723,6 @@ export class PromptTurn {
   }
 
   #emitToolCallBlock(call: BridgeParkedCall): void {
-    this.#hasOutput = true
     this.#stepHasOutput = true
     this.#stepToolCallSeen = true
     this.#flushPendingNoticeText()
