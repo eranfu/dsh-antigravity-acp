@@ -637,7 +637,13 @@ export class AntigravityAcpAdapter extends LlmAdapter {
 
   #resolveRoundAccount(options: GenerateOptions): RoundAccount {
     const requested = readRequestedAccount(options)
-    if (!requested) return { account: this.#options.resolveAccount?.() ?? { id: 'primary' } }
+    if (!requested) {
+      const account = this.#options.resolveAccount?.() ?? { id: 'primary' }
+      // [dsh-bundle-antigravity-acp 2026-12-10 -06:00] 挂起工具的端到端回归发现：未指定 revision
+      // 的同账号被当成已切换（挂起侧保存 0，请求侧曾为 undefined），于是错误重开并再次派发工具。
+      // 在账号解析入口与点名账号统一缺省值；非零修订号保持原样，热更新及普通续轮共用同一身份。
+      return { account: account.revision === undefined ? { ...account, revision: 0 } : account }
+    }
     const account = resolveRequestedAccount(requested)
     assertRequestedAccountReady(account)
     return { account, explicit: account }
@@ -649,19 +655,21 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     if (this.#disposed) throw new LlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
 
     const existing = this.#registry.getByKey(lockKey)
-    if (existing && !existing.turn.terminated && !existing.turn.promptSettled) {
-      const tail = trailingToolResults(options.messages, existing.continuation)
-      const sameAccount = existing.account?.id === round.account.id
-        && existing.account?.dir === round.account.dir
-        && existing.account?.revision === round.account.revision
-      if (sameAccount && matchesParkedCalls(existing.turn, tail, this.#bridge) && existing.continuation.accepts(options, tail.length)) {
-        // 必须在 rotateContinuation 刷新 #knownIds 前提取步间新增的宿主消息，避免被静默吞掉（Issue #10）。
-        const midTurnHostMessages = existing.continuation.collectMidTurnHostMessages(options, tail.length)
-        rotateContinuation(existing, options)
-        yield* this.#runContinuation(lockKey, existing, options, tail, midTurnHostMessages)
-        return
+    if (existing) {
+      if (!existing.turn.terminated && !existing.turn.promptSettled) {
+        const tail = trailingToolResults(options.messages, existing.continuation)
+        const sameAccount = existing.account?.id === round.account.id
+          && existing.account?.dir === round.account.dir
+          && existing.account?.revision === round.account.revision
+        if (sameAccount && matchesParkedCalls(existing.turn, tail, this.#bridge) && existing.continuation.accepts(options, tail.length)) {
+          // 必须在 rotateContinuation 刷新 #knownIds 前提取步间新增的宿主消息，避免被静默吞掉（Issue #10）。
+          const midTurnHostMessages = existing.continuation.collectMidTurnHostMessages(options, tail.length)
+          rotateContinuation(existing, options)
+          yield* this.#runContinuation(lockKey, existing, options, tail, midTurnHostMessages)
+          return
+        }
+        existing.turn.abort('输入已偏离当前工具续轮，放弃旧回合')
       }
-      existing.turn.abort('输入已偏离当前工具续轮，放弃旧回合')
       this.#registry.cleanupActive(lockKey, existing)
     }
 
@@ -714,7 +722,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     if (forceFresh && chatKey !== undefined) {
       this.#coordinator.drop(chatKey, true)
     } else if (chatKey !== undefined) {
-      const decision = await this.#coordinator.decide({
+      let decision = await this.#coordinator.decide({
         key: chatKey,
         options,
         hasPriorHistory: priorProviderHistory,
@@ -732,6 +740,19 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           `无法接上原 ACP 会话（${decision.reason}）。请新开一个会话后再试。`,
           AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE,
         )
+      }
+      // [dsh-bundle-antigravity-acp 2026-12-10 -06:00] #31 和缓存客户端回归：两次完整 prompt 之间工具变化时，
+      // 无独立 GET SSE 的客户端收不到带外目录更新。只在通过历史/账号校验的空闲会话发生目录漂移时重新登记；
+      // 由原生 resume 携带本轮 MCP 配置（不支持则按既有新建路径处理）。挂起回包不走此路径，不新增工具路由。
+      if (decision.kind === 'reuse' && tools.length > 0 && !this.#bridge.matchesToolCatalog(bridgeOwner, tools)) {
+        const previous = decision.live
+        const entry = this.#coordinator.snapshotEntry(previous)
+        this.#bridge.invalidateScope(bridgeOwner, '本轮可用工具已变化，重新登记 MCP 目录')
+        this.#coordinator.drop(chatKey, false)
+        await this.#lifecycle.closeSessionQuietly(previous.link, previous.sessionId)
+        decision = entry && previous.link.supportsResumeSession()
+          ? { kind: 'resume', entry, needsConfigUpdate: decision.needsConfigUpdate, deltaStartIndex: decision.deltaStartIndex }
+          : { kind: 'reset-fresh', reason: '工具目录已变化且旧会话不能重新登记' }
       }
       if (decision.kind === 'reuse') {
         live = decision.live
@@ -802,6 +823,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         }
         if (live) {
           if (tools.length > 0) this.#bridge.activateRound(tools, bridgeOwner)
+          else if (!this.#bridge.matchesToolCatalog(bridgeOwner, tools)) this.#bridge.beginRound([], bridgeOwner)
           else this.#bridge.resetPending('已切换 ACP 回合', bridgeOwner)
         }
       } else if (decision.kind === 'resume') {
@@ -969,7 +991,26 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         this.#registry.resolvePendingCancel(settledTurn)
         if (response) {
           const own = this.#coordinator.findBySessionId(settledTurn.sessionId)
-          if (own?.cancelled) this.#coordinator.persist(own)
+          if (own?.cancelled) {
+            this.#coordinator.persist(own)
+          } else if (settledTurn.roundEnded && !settledTurn.terminated) {
+            // 工具挂起等待 DSH 回喂期间上游 ACP prompt 已提前结束（例如 agy 180s MCP CallTool 超时，Issue #19）：
+            // 旧 ACP 会话已与 DSH 历史分叉，立即回收注册表与桥挂起项、仅移除内存句柄（保留磁盘 inFlight 标记
+            // 并允许同进程 reset-fresh 重建），避免泄漏 #turnsBySession / isLinkBusy 或把后续续跑判死。
+            const parkedActive = this.#registry.getBySession(settledTurn.sessionId)
+            if (parkedActive?.turn === settledTurn) {
+              this.#registry.cleanupActive(lockKey, parkedActive)
+              this.#bridge.resetPending('工具等待期间上游 ACP 回合已提前结束，将新建会话续跑', bridgeOwner)
+            }
+            if (chatKey !== undefined && own && own === live && this.#coordinator.getLive(chatKey) === own) {
+              // [dsh-bundle-antigravity-acp 2026-12-10 -06:00] #19 的提前结束回归读回 inFlight 缺失：
+              // 团队版已将挂起步骤持久化为可续接。仅在原会话确实提前结束时重新标记，防止重启后接回已分叉的会话。
+              // 使用既有顺序写队列，保留已交付的游标；此次的磁盘标记与后续新会话由 #19 集成用例核验。
+              void this.#coordinator.markInFlightBeforePrompt(own)
+              this.#coordinator.drop(chatKey, false, { allowFreshRetry: true })
+            }
+            void this.#lifecycle.closeSessionQuietly(link, settledTurn.sessionId)
+          }
         } else if (settledTurn.terminated && (link.closed || !this.isLinkBusy(link))) {
           void this.#recycleLinkQuietly(link)
         }

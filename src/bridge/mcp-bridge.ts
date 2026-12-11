@@ -170,6 +170,7 @@ export class McpToolBridge {
 
   get url(): string | undefined { return this.#address }
   get listening(): boolean { return this.#bound }
+  get requestTimeout(): number | undefined { return this.#http?.requestTimeout }
   get otelConfig(): OtelBridgeConfig | undefined {
     return this.#otelEndpoint ? { endpoint: this.#otelEndpoint, token: this.#otelToken } : undefined
   }
@@ -213,6 +214,11 @@ export class McpToolBridge {
 
   hasScope(owner: string): boolean {
     return this.#scopes.get(owner)?.valid === true
+  }
+
+  matchesToolCatalog(owner: string, tools: readonly ToolSchema[]): boolean {
+    const scope = this.#scopes.get(owner)
+    return scope?.valid ? scope.toolsFingerprint === fingerprintTools(tools) : tools.length === 0
   }
 
   /** 为新 ACP 会话准备隔离作用域：轮换该 owner 的 token 与代次，绝不影响其他并发对话。 */
@@ -349,6 +355,8 @@ export class McpToolBridge {
           if (!res.writableEnded) res.end()
         })
       })
+      // 禁用 Node 默认 5 分钟 requestTimeout，避免长耗时工具或人工审批挂起期间误断 loopback MCP 连接（Issue #19）。
+      http.requestTimeout = 0
       http.on('error', () => undefined)
       try {
         await new Promise<void>((resolve, reject) => {

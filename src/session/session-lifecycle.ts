@@ -559,7 +559,10 @@ export class SessionLifecycleService {
     bridgeOwner: string,
     signal?: AbortSignal,
   ): Promise<AcpMcpServer[]> {
-    if (tools.length === 0) return []
+    if (tools.length === 0) {
+      if (!this.#options.bridge.matchesToolCatalog(bridgeOwner, tools)) this.#options.bridge.beginRound([], bridgeOwner)
+      return []
+    }
     this.#options.bridge.beginRound(tools, bridgeOwner)
     if (!this.#options.bridge.listening) await this.#options.bridge.start()
     throwIfAborted(signal)

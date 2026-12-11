@@ -181,6 +181,7 @@ export class PromptTurn {
 
   get promptSettled(): boolean { return this.#promptSettled }
   get promptStarted(): boolean { return this.#promptStarted }
+  get roundEnded(): boolean { return this.#roundEnded }
   get terminated(): boolean { return this.#terminated }
   get hasEmittedChunks(): boolean { return this.#hasEmittedChunks }
   get retryableUpstreamFailure(): boolean { return this.#retryableUpstreamFailure }
