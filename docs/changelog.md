@@ -4,6 +4,10 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.17-team.1 · 2026-12-10
+
+- 合并上游交互登录修复：隔离登录进程不再自动拉起浏览器，宿主不再另开一次。保留团队版跨热更新的账号修订号和统一账号设置入口。
+
 ## 1.3.16-team.1 · 2026-12-10
 
 - 合并上游 1.3.16，保留团队对上游通告与正文的区分；在分块进入缓冲前捕获 ACP 消息 ID，供精确压缩分叉使用。
@@ -31,6 +35,13 @@
 - **退役（上游已等效实现）**：跨重载唯一工具调用 id（上游 1.3.15 #17 实例前缀）；自定义 bridge agent 启动（上游 1.3.14 托管 `dsh-bridge`）；两个固定 MCP 入口（上游 1.3.14 直出工具目录，当前回合工具始终可见）。
 - **保留**：1.3.14-team.1 自身的重启会话恢复与编排器路由兼容，及其余团队修复；并入上游 `im`/`webhook` 直接请求来源。
 - **验证**：`npm run typecheck`、`npm run build`、离线套件（不含需真实账号的用例）全绿；22 个临时行为探针覆盖全部 22 条团队提交并在合并树上通过。
+
+## 1.3.17 · 2026-12-10（修复 #18 Windows 交互登录重复弹浏览器、`&` 截断及隔离环境冷启动损坏浏览器配置）
+
+- **修复：抑制 `agy acp --login` 在隔离环境中自动拉起浏览器，并移除宿主侧 `openExternalUrl`（#18）**（[src/accounts/agy-auth-driver.ts](../src/accounts/agy-auth-driver.ts)、[src/index.ts](../src/index.ts)）：
+  - 在 `startInteractiveLogin` 启动 `agy acp --login` 子进程时注入 `SSH_CONNECTION=1`（对应 `agy` `oauthMethod.StartInteractive` 原生无头判断，兼容 `agy 1.5.21–1.5.28`），彻底抑制 `agy` 在覆写 `HOME`/`USERPROFILE` 与临时 `TEMP`/`TMP` 的半隔离环境中调用 `rundll32`/`xdg-open`/`open` 冷启动默认浏览器；
+  - 移除 [src/index.ts](../src/index.ts) 中的宿主侧 `openExternalUrl`（原 Windows 下 `cmd /c start "" <url>` 会因未转义 `&` 截断 OAuth 参数报错，且经 DSH Windows Job Object 带 5 秒超时强杀冷启浏览器导致配置异常退出与 Cookie/登录态丢失），改为完全由设置页现成外链「打开 Google 授权页面」与「复制授权链接」触发（Electron `shell.openExternal` 或远程用户本地浏览器），同步改善远程 Web 部署体验。
+- **台账与验证**：登记 [docs/claims.md](../docs/claims.md) #60（反汇编 + `agy 1.5.28` 伪造 `xdg-open` shim 实机对照探针）；[tests/auth-and-accounts.test.ts](../tests/auth-and-accounts.test.ts) 新增 `SSH_CONNECTION=1` 注入单测；`npm run typecheck`、`npm run build` 与 `npm run test:fast`（14 套件 158/158，含 `tests/auth-and-accounts.test.ts` 与 `tests/client-bundle.test.ts` 真机用例）全绿通过。
 
 ## 1.3.16 · 2026-12-10（适配 `agy 1.5.28` 逐轮精确分叉与 `agy login --status` 快速账号探测）
 
