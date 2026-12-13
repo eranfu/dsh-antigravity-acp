@@ -47,9 +47,10 @@ dsh plugin --profile <profile> add dsh-bundle-antigravity-acp@rc
 npm ci
 npm run typecheck   # 宿主 + 客户端双 tsconfig 类型检查
 npm run build       # 构建 dist/ 与 dist/client.js（rolldown）
-npm test            # 离线单元测试与回归套件（vitest）
-npm run check       # 顺序执行 typecheck → build → test
+npm run check       # 顺序执行 typecheck → build
 ```
+
+回归在被 Git 忽略的临时目录中按改动编写、运行并清理，见[开发与验证](docs/development.md#构建与验证)。
 
 ## 许可
 

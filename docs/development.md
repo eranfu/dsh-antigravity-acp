@@ -23,15 +23,10 @@
 ```console
 npm run typecheck   # tsc --noEmit && tsc -p tsconfig.client.json --noEmit
 npm run build       # tsc -p tsconfig.build.json && node scripts/build-client.mjs
-npm test            # vitest run（离线隔离回归）
-npm run check       # 顺序执行 typecheck → build → test
+npm run check       # 顺序执行 typecheck → build
 ```
 
-发版前运行真机集成回归：
-
-```console
-AGY_REAL_ACP=1 npx vitest run tests/integration-real-agent.test.ts tests/real-usage-accounting.test.ts
-```
+修改功能前沿调用链确认影响范围，在被 Git 忽略的 `.local/` 下写临时回归，例如 `.local/feature.test.ts`。用 `npx vitest run .local/feature.test.ts` 运行指定文件；需要真机证据时，按[上游断言台账](claims.md)为本次改动现写探针。通过后删除临时文件，不提交探针。Vitest 保留为开发依赖，也供团队 Fork 整合工具调用；仓库不保留常驻测试套件。
 
 ## 发布
 

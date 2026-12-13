@@ -84,15 +84,9 @@
 1. **#40 Windows / macOS 隔离验证**：`--gemini-dir` + `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 目前仅在 Linux 实测，Windows 与 macOS 未验证。
 2. **#21 Windows 完整性**：只在 Windows 上出错，且表现为“会话永久挂起”。
 
-## 怎么跑
+## 怎么验证
 
-```bash
-AGY_REAL_ACP=1 npx vitest run tests/integration-real-agent.test.ts   # 全部真机断言
-AGY_REAL_ACP=1 npx vitest run tests/real-usage-accounting.test.ts    # 单步/多步用量与水位对账真机断言
-```
-
-用例与断言的对应关系写在用例名里（上表“验证方式”列）；新增断言时同时补用例，
-否则它只能停在 ⚪。
+上表保留历次验证证据，其中测试路径指当时的 Git 历史，不是当前的运行入口。新增或修改断言时，针对受影响路径在 `.local/` 下编写并运行临时探针（见[构建与验证](development.md#构建与验证)）；没有对应证据只能标 ⚪。
 
 ## 无法在当前环境验证的
 

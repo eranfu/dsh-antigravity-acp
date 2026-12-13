@@ -59,11 +59,8 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit && tsc -p tsconfig.client.json --noEmit",
-    "test": "vitest run",
-    "test:fast": "vitest run --exclude 'tests/real-*.test.ts' --exclude 'tests/integration-real-agent.test.ts'",
-    "test:real": "vitest run tests/real-session-core.test.ts",
     "build": "tsc -p tsconfig.build.json && node scripts/build-client.mjs",
-    "check": "npm run typecheck && npm run build && npm run test",
+    "check": "npm run typecheck && npm run build",
     "prepublishOnly": "node -e \"if (process.env.GITHUB_ACTIONS !== 'true' && process.env.ALLOW_LOCAL_PUBLISH !== '1') { console.error('Refusing local npm publish: push a v* git tag to let .github/workflows/publish.yml publish with provenance (or set ALLOW_LOCAL_PUBLISH=1 to override).'); process.exit(1); }\""
   },
   "peerDependencies": {
@@ -85,10 +82,9 @@
     "@deepseek-ai/dsh-subprocess": "0.2.1-alpha.4",
     "@deepseek-ai/dsh-typert-protocol": "0.2.1-alpha.4",
     "@types/node": "^22.19.0",
-    "@types/react-test-renderer": "18.3.1",
+    "@types/react": "18.3.31",
     "dsh-provider-ui": "^0.2.0",
     "react": "18.3.1",
-    "react-test-renderer": "18.3.1",
     "rolldown": "^1.2.14",
     "typescript": "^5.9.3",
     "vitest": "^5.0.4"

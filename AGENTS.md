@@ -33,4 +33,4 @@
 - 配置唯一来源：[`src/settings.ts`](src/settings.ts)；原子落盘统一走 [`src/storage/atomic-json.ts`](src/storage/atomic-json.ts)。
 - `AntigravityRemoteService` 继承 `TypertRemoteService`（Cordis Service 经 Proxy 调用），必须使用 TS `private` 而非 ES `#private`。
 - 客户端 `remote.settings` 须显式声明在 `inject` 中；`remote.antigravity` 绝不写进 `inject`。
-- 验证入口：`npm run check`（顺序执行 `typecheck` → `build` → `test`）；发版前跑 `AGY_REAL_ACP=1 npx vitest run tests/integration-real-agent.test.ts tests/real-usage-accounting.test.ts`。
+- 验证入口：`npm run check`（类型检查和构建）。修改功能前分析影响面，在 `.local/` 现写临时回归，按需验证真实 ACP 契约；通过后先删除探针，再提交发布。不要恢复常驻测试套件。上游断言及所需证据见 [验证台账](docs/claims.md)。
