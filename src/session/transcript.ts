@@ -351,10 +351,39 @@ function isSubstantiveTaskInput(message: RequestMessage): boolean {
   return kind === undefined || !CONTINUATION_TASK_KINDS.has(kind)
 }
 
+// [dsh-bundle-antigravity-acp 2026-12-14 -06:00] 现象：中途压缩后切到 Antigravity 冷重放且触发
+// 150KB FULL_PROMPT_BYTE_BUDGET 裁剪时，位于消息开头的压缩摘要（`compact-checkpoint`）与最新注入的
+// `agent-instructions`（含 AGENTS.md 与团队规则）在第 3 阶段早于中间 assistant/tool 步骤被丢弃，
+// 导致执行器丢失当前任务上下文与团队规则。
+// 证据与触发条件：压缩把前序用户输入合并为 `compact-checkpoint` 后，`isUserTaskInput` 对其返回 `false`，
+// `latestUserRequest` 为 `undefined` 且 `latestIndex` 回退到末尾附近，第 3 阶段从 index=0 起仅跳过
+// `system` 与 `isSubstantiveTaskInput`，于是最先删掉开头的压缩摘要与最新 `agent-instructions`。
+// 选择：保持 `isUserTaskInput` 语义不变（避免破坏 `latestUserRequest`/`currentRequestBlock`/续轮判定），
+// 仅在 `fitMessagesToBudget` 中：
+// 1) 与旧 `runtime-context` 快照同理，先省略已被更新的同类 `agent-instructions` 取代的旧指令块（排除
+//    `skill-invocation`，避免技能块误取代 `agent-instructions`）；
+// 2) 第 3 阶段优先省略中间步骤时，额外保护压缩摘要与最新一条 `agent-instructions`；
+// 3) 若受保护消息本身仍超预算，第 4 阶段仍按最旧优先兜底裁剪以守住 150KB 硬上限。
+// 验证：临时回归探针覆盖中途压缩冷重放 + 150KB 预算、旧指令/旧快照省略、`skill-invocation` 不误取代、
+// 后续用户追问与超硬上限兜底边界，并跑通 `npm run check`（Windows/macOS 共用纯 TS/Node 路径）。
+function isCompactionSummary(message: RequestMessage): boolean {
+  if (message.role !== 'user') return false
+  const kind = messageSourceKind(message)
+  return kind === 'compact-checkpoint' || kind === 'compaction/summary'
+}
+
+function isAgentInstructions(message: RequestMessage): boolean {
+  if (message.role !== 'user') return false
+  const source = (message as { readonly source?: { readonly kind?: unknown; readonly form?: unknown } }).source
+  if (!source) return false
+  if (source.kind === 'agent-instructions') return true
+  return source.form === 'instructions' && source.kind !== 'skill-invocation'
+}
+
 /**
  * 在字节预算内挑选要重放的消息：
- * 1. 优先省略已被后续完整快照替换的运行环境，再按需缩短当前请求之前及本轮较早批次的工具结果；
- * 2. 仍超出则优先省略当前请求之前的中间步骤，保留实质任务与反馈输入；
+ * 1. 优先省略已被后续同类块替换的旧运行环境快照与旧 `agent-instructions`，再按需缩短当前请求之前及本轮较早批次的工具结果；
+ * 2. 仍超出则优先省略当前请求之前的中间步骤，保留实质任务、压缩摘要与最新 `agent-instructions`；
  * 3. 仍超出再从最旧回退省略当前请求之前的非 system 消息，并插入一条省略说明。
  * 系统消息、最新任务及其后的 assistant 消息和最后一条 assistant 之后的整批工具结果（含穿插的宿主通知）
  * 即使超预算也保留；短对话原样返回。
@@ -405,8 +434,14 @@ export function fitMessagesToBudget(
 
   const newestSnapshot = messages.findLastIndex(isRuntimeSnapshot)
   for (let i = 0; i < Math.min(newestSnapshot, lastAssistant) && overBudget(); i += 1) {
-    const message = messages[i]
+    const message = working[i]
     if (message && isRuntimeSnapshot(message)) drop(i)
+  }
+
+  const newestInstructions = messages.findLastIndex(isAgentInstructions)
+  for (let i = 0; i < Math.min(newestInstructions, lastAssistant) && overBudget(); i += 1) {
+    const message = working[i]
+    if (message && isAgentInstructions(message)) drop(i)
   }
 
   const elide = (index: number): void => {
@@ -427,7 +462,13 @@ export function fitMessagesToBudget(
 
   for (let index = 0; index < latestIndex && overBudget(); index += 1) {
     const message = working[index]
-    if (!message || message.role === 'system' || isSubstantiveTaskInput(message)) continue
+    if (
+      !message
+      || message.role === 'system'
+      || isSubstantiveTaskInput(message)
+      || isCompactionSummary(message)
+      || index === newestInstructions
+    ) continue
     drop(index)
   }
 

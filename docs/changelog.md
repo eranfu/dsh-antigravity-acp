@@ -4,6 +4,12 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.20-team.5 · 2026-12-14
+
+- **修复：中途压缩后冷重放触发 150 KB 预算裁剪时不再优先丢弃压缩摘要与最新 `agent-instructions`**（[src/session/transcript.ts](../src/session/transcript.ts)）：
+  - 原因：中途压缩将前序用户输入合并为 `compact-checkpoint` 摘要后，`latestUserRequest` 为 `undefined` 且裁剪锚点回退到末尾附近；`fitMessagesToBudget` 第 3 阶段此前从 `index = 0` 起仅跳过 `system` 与 `isSubstantiveTaskInput`，导致开头的压缩摘要与最新 `agent-instructions`（含 `AGENTS.md` 与团队规则）早于中间 `assistant`/`tool` 步骤被丢弃。
+  - 现在优先省略已被更新同类块取代的旧 `agent-instructions`（排除 `skill-invocation`，避免技能块误取代），并在第 3 阶段保护压缩摘要与最新 `agent-instructions`、优先省略中间步骤；若受保护消息本身超 150 KB，仍由第 4 阶段按最旧优先回退裁剪以守住硬上限。
+
 ## 1.3.20-team.4 · 2026-12-14
 
 - **修复：三方 5 小时滚动限额横幅（`⚠ 5-hour third-party usage limit reached ...`）不再按普通文本正常结束回合**（[src/session/turn-runner.ts](../src/session/turn-runner.ts)）：
