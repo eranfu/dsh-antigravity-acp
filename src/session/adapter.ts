@@ -63,6 +63,7 @@ import {
   buildMidTurnHostContent,
   buildToolResultContent,
   currentRequestHasToolActivity,
+  currentRequestHasUnsettledToolActivity,
   hasPriorConversation,
 
   currentRequestBlock,
@@ -1420,8 +1421,11 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     for await (const chunk of drainTurn(turn)) {
       if (chunk.type === 'finish' && chunk.reason.kind === 'error' && turn.retryableUpstreamFailure
         && !turn.hasEmittedChunks && turn.promptSettled && !this.#disposed && !options.signal?.aborted) {
+        const unsettledTools = currentRequestHasUnsettledToolActivity(options.messages)
+          || turn.stepHadToolActivity
+          || this.#bridge.hasPendingForOwner(turn.bridgeOwner)
         if (live) this.#coordinator.advance(live, options, [], true, 'cancelled', { allowFreshRetry: true })
-        yield* this.#runTransientRetryOnSession({ turn, live, options, reused, afterTools, account })
+        yield* this.#runTransientRetryOnSession({ turn, live, options, reused, afterTools, unsettledTools, account })
         return
       }
       if (chunk.type === 'block-end') {
@@ -1458,9 +1462,11 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     options: GenerateOptions
     reused: boolean
     afterTools: boolean
+    unsettledTools?: boolean
     account?: AdapterAccountRef
   }): AsyncGenerator<StreamChunk> {
     const { turn, live, options, afterTools, account } = input
+    let replyOnly = input.unsettledTools === true || this.#bridge.hasPendingForOwner(turn.bridgeOwner)
     const link = turn.link
     const lockKey = reusableSessionKey(options) ?? `retry:${turn.sessionId}`
     let terminal: Extract<StreamChunk, { type: 'finish' }> | undefined
@@ -1471,19 +1477,17 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         return
       }
       if (this.#disposed || link.closed) break
+      replyOnly ||= this.#bridge.hasPendingForOwner(turn.bridgeOwner)
       const settings = this.#options.readSettings()
       const active = this.#createActiveTurn({ lockKey, chatKey: reusableSessionKey(options), bridgeOwner: turn.bridgeOwner,
         link, sessionId: turn.sessionId, live, options, settings, account,
-        // [antigravity-acp team 2026-12-09 -06:00] 工具回包后的自动续接禁止派发宿主工具（按 80c79f9 恢复）。
-        // 现象：瞬态错误后的续接步骤若再发起工具调用，DSH 会按新的 MCP callId 再执行一次副作用，而业务身份
-        // 无法证明这是同一操作。证据：探针 `turn-recovery-fence` 在 80c79f9 无 tool-call 块、finish 为 error，
-        // 在 fcb2ef9 快照与 BASE 却把续接步骤的工具调用当成正常 tool-call 交给 DSH——1.3.14-team.1 快照式整合
-        // 保留了 PromptTurn 的 recoveryReplyOnly 形参，却没在这唯一的重试入口把它打开。
-        // 选择：只在「本回合已有工具活动」（afterTools）时开启，纯文本步的续接仍可正常使用工具。
-        // 验证：`turn-recovery-fence` 探针在整合候选通过。
-        recoveryReplyOnly: afterTools,
+        // [antigravity-acp team 2026-12-14 -06:00] 仅在存在尚未结算的工具调用、挂起桥请求或本步已有工具/权限活动时
+        // 开启 `recoveryReplyOnly`（`AGY_RECOVERY_DISPATCH_REFUSED`）。前序步骤所有工具调用都已由 DSH 执行并回填
+        // `role: 'tool'` 结果、且失败步自身零输出零工具活动时，下一步发起的新工具调用属于正常后继操作而非未知重放，
+        // 放行进入常规 DSH 审批与执行链，避免无故中断多步任务。验证：临时 `.local` 四场景回归探针。
+        recoveryReplyOnly: replyOnly,
         reused: true, configChanged: false, reusePrefixBaseline: true })
-      const content = buildTransientRetryPrompt(afterTools)
+      const content = buildTransientRetryPrompt(afterTools, replyOnly)
       const retryEmitted: ContentBlock[] = []
       let retryAgain = false
       let sawFinish = false
@@ -1500,6 +1504,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
               && !active.turn.hasEmittedChunks && active.turn.promptSettled && delay !== 8_000
             if (retryable) {
               retryAgain = true
+              replyOnly ||= active.turn.stepHadToolActivity || this.#bridge.hasPendingForOwner(turn.bridgeOwner)
               if (live) this.#coordinator.advance(live, options, retryEmitted, true, 'cancelled')
               active.checkpointDirty = false
               break

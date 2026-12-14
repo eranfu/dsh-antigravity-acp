@@ -186,6 +186,12 @@ export class PromptTurn {
   get retryableUpstreamFailure(): boolean { return this.#retryableUpstreamFailure }
   get lastMessageId(): string | undefined { return this.#lastMessageId }
   get parkedCalls(): readonly BridgeParkedCall[] { return this.#parked }
+  get stepHadToolActivity(): boolean {
+    return this.#stepToolCallSeen
+      || this.#stepPermissionActivity
+      || this.#stepToolCallIds.size > 0
+      || this.#bridge.hasPendingForOwner(this.bridgeOwner)
+  }
   get awaitingToolResults(): boolean {
     return !this.#terminated && this.#roundEnded && this.#parked.some((call) => this.#bridge.hasPending(call.callId))
   }

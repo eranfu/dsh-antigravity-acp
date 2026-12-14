@@ -304,6 +304,11 @@ export class McpToolBridge {
     return this.#callOwners.has(callId)
   }
 
+  hasPendingForOwner(owner: string): boolean {
+    const scope = this.#scopes.get(owner)
+    return scope !== undefined && scope.pending.size > 0
+  }
+
   async deliverResults(results: readonly BridgeToolResult[]): Promise<void> {
     if (this.#closed) throw new Error(`${AGY_BRIDGE_ERROR.CLOSED}: MCP 桥已关闭，无法回喂工具结果`)
     // 先同步全量校验再一次性摘除，保证批内原子性，避免半批已投递半批抛错。

@@ -4,6 +4,12 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.20-team.3 · 2026-12-14
+
+- **修复：已结算工具步骤后的瞬态自动续接不再误拦新工具调用（`AGY_RECOVERY_DISPATCH_REFUSED`）**（[src/bridge/mcp-bridge.ts](../src/bridge/mcp-bridge.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：
+  - 原因：此前 `#runTransientRetryOnSession` 以 `currentRequestHasToolActivity`（本轮出现过任何工具记录）直接开启 `recoveryReplyOnly`，导致多步任务只要第 1 步用过工具且结果已回填，后续任意步骤遇到零输出上游瞬态重试时发起下一步新工具都会被 `AGY_RECOVERY_DISPATCH_REFUSED` 中断。
+  - 现在按最近一条用户任务输入之后的完整 `tool-call.id <-> tool.toolCallId` 闭环、MCP 桥作用域挂起队列（`hasPendingForOwner`）以及失败步自身是否出现过工具/权限活动（`stepHadToolActivity`）联合判定：仅在确实存在结果未知的未决工具活动时启用 `recoveryReplyOnly` 拦截重放；所有前序工具均已回填结算且失败步零输出零工具活动时，允许续接步骤正常发起新的宿主工具调用。
+
 ## 团队分支维护 · 2026-12-13
 
 - 清理常驻功能测试和旧运行入口；`npm run check` 保留类型检查和构建。行为回归按[开发与验证](development.md#构建与验证)现写现删。下文涉及旧套件的路径与命令仅为当时验证记录，可在[清理前的源码快照](https://github.com/eranfu/dsh-antigravity-acp/tree/dec1c6004c29a5485361cda45448026f9084fdc4)及更早历史中查询，不是当前入口。

@@ -164,6 +164,46 @@ export function currentRequestHasToolActivity(messages: readonly RequestMessage[
   return false
 }
 
+/**
+ * [antigravity-acp team 2026-12-14 -06:00] 仅当当前用户任务请求内存在尚未回填 `role: 'tool'` 结果的
+ * `tool-call` 时，才说明存在结果未知的在途工具操作。
+ *
+ * 现象：多步对话第 1..N-1 步工具均已回填结算，第 N 步首次请求遇到上游瞬态错误（零输出、零工具活动）进入自动续接后，
+ * 模型按 `buildTransientRetryPrompt` 正常发起第 N 步的新工具调用，却因 `recoveryReplyOnly: afterTools` 一刀切拦截为
+ * `AGY_RECOVERY_DISPATCH_REFUSED`，无故中断用户多步任务。
+ * 证据：真实多步排查回合在第 5 步瞬态重试时报错 `AGY_RECOVERY_DISPATCH_REFUSED`，而前 4 步 `tool` 结果均已落盘回填。
+ * 为什么需要/选择：安全不变量是「禁止重放结果未知的副作用」，不是「只要本轮以前用过工具就禁止后续步骤再用工具」。
+ * 按最近一条用户任务输入之后的完整 `tool-call.id <-> tool.toolCallId` 闭环判定是否仍有未结算调用，配合桥 `pending`
+ * 与本步工具/权限活动共同决定 `recoveryReplyOnly`。验证：临时 `.local` 四场景回归探针覆盖已结算放行与未结算拦截。
+ */
+export function currentRequestHasUnsettledToolActivity(messages: readonly RequestMessage[]): boolean {
+  let start = 0
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (isUserTaskInput(messages[i]!)) {
+      start = i + 1
+      break
+    }
+  }
+  const settledIds = new Set<string>()
+  for (let i = start; i < messages.length; i++) {
+    const message = messages[i]!
+    if (message.role === 'tool') {
+      if (typeof message.toolCallId !== 'string' || message.toolCallId.trim() === '') return true
+      settledIds.add(message.toolCallId)
+    }
+  }
+  for (let i = start; i < messages.length; i++) {
+    const message = messages[i]!
+    if (message.role !== 'assistant') continue
+    for (const block of message.content) {
+      if (block.type === 'tool-call') {
+        if (typeof block.id !== 'string' || block.id.trim() === '' || !settledIds.has(block.id)) return true
+      }
+    }
+  }
+  return false
+}
+
 export function currentRequestBlock(messages: readonly RequestMessage[]): ContentBlock | undefined {
   const latest = latestUserRequest(messages)
   if (!latest) return undefined
@@ -444,10 +484,12 @@ export async function buildDeltaPrompt(
   return content
 }
 
-export function buildTransientRetryPrompt(afterTools = false): ContentBlock[] {
-  const notice = afterTools
-    ? '这是工具回包后的自动续接。只按现有证据继续当前请求，已回填的工具结果不得重复执行；如需新的工具操作，沿用 DSH 原有审批与执行链，不要声称未经回传的操作已经执行。'
-    : '上一次上游请求发生了可重试的瞬态错误，未产生有效回复。请仅重试当前请求，不要重复已经执行的工具操作。'
+export function buildTransientRetryPrompt(afterTools = false, unsettledTools = false): ContentBlock[] {
+  const notice = unsettledTools
+    ? '这是存在未决工具调用时的自动续接。先前工具调用的结果尚未确认，严禁发起或重放任何工具操作；请仅基于已确认的上下文给出文本说明。'
+    : afterTools
+      ? '这是工具回包后的自动续接。只按现有证据继续当前请求，已回填的工具结果不得重复执行；如需新的工具操作，沿用 DSH 原有审批与执行链，不要声称未经回传的操作已经执行。'
+      : '上一次上游请求发生了可重试的瞬态错误，未产生有效回复。请仅重试当前请求，不要重复已经执行的工具操作。'
   return [textBlock(`<dsh-transient-retry>\n${notice}\n</dsh-transient-retry>`)]
 }
 
