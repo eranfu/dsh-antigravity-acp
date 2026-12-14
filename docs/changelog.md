@@ -4,6 +4,12 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.20-team.4 · 2026-12-14
+
+- **修复：三方 5 小时滚动限额横幅（`⚠ 5-hour third-party usage limit reached ...`）不再按普通文本正常结束回合**（[src/session/turn-runner.ts](../src/session/turn-runner.ts)）：
+  - 原因：`describeUpstreamErrorNotice` 此前仅匹配 `⚠ 5-hour usage limit reached`，未覆盖带 `third-party` 修饰词的同类横幅，导致上游返回三方 5 小时限额横幅时被当成普通回答文本以 `stop` 结束，上层多账号调度无法识别并自动换线。
+  - 现在同步匹配 `5-hour (?:third-party )?usage limit reached`，并保留既有 `toolCallSeen` 与单行/普通正文边界。
+
 ## 1.3.20-team.3 · 2026-12-14
 
 - **修复：已结算工具步骤后的瞬态自动续接不再误拦新工具调用（`AGY_RECOVERY_DISPATCH_REFUSED`）**（[src/bridge/mcp-bridge.ts](../src/bridge/mcp-bridge.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：
