@@ -22,6 +22,7 @@ import {
   hasMatchingLateToolResults,
   hasMatchingTailOutputWithNewInput,
   incrementalMessages,
+  isUserTaskInput,
   looksLikeInterruptedTurn,
   outputHash,
   outputMatches,
@@ -236,6 +237,27 @@ export function evaluateRecordContinuity(
     return { ok: false, kind: 'unrecoverable', reason: '新增工具结果未与上一轮已交付输出中的调用一一匹配' }
   }
   if (record.cancelled !== true && !outputMatches(fresh, record.outputHash)) {
+    // [antigravity-acp 2026-12-14 -06:00] Symptom: when Antigravity returns a terminal quota
+    // notice (`⚠ 5-hour third-party usage limit reached...`), ACP finishes its prompt and persists
+    // `sentCount` + `outputHash` before the outer account router (`codex-accounts`) holds back that
+    // banner and terminates the step as `QUOTA` (writing zero assistant blocks to DSH history).
+    // On the next user turn, `fresh` contains the new task input with no assistant/tool block;
+    // failing `outputMatches` and `looksLikeInterruptedTurn` stranded the session permanently on
+    // `AGY_SESSION_UNRECOVERABLE（上一轮输出已变化或来自其他会话）`. Evidence: `sessions.json`
+    // (`sentCount: 371` at 10:26:17.960Z) + `turn/end` 1107 (`QUOTA` at 10:26:33.145Z) -> 1117
+    // (`AGY_SESSION_UNRECOVERABLE`). Choice: require a real `isUserTaskInput` in `fresh` before any
+    // non-matching output recovery; allow `reset-fresh` both when `fresh` has no assistant/tool
+    // output (held-back/pre-output refusal) and when `looksLikeInterruptedTurn` holds (interrupted
+    // output or cross-provider turn followed by a new user request), while keeping foreign/altered
+    // trailing assistant blocks or host-context-only deltas without a user request `unrecoverable`.
+    const hasTaskInput = fresh.some((message) => isUserTaskInput(message))
+    if (!hasTaskInput) {
+      return { ok: false, kind: 'unrecoverable', reason: '上一轮输出已变化或来自其他会话' }
+    }
+    const hasAssistantOrTool = fresh.some((message) => message.role === 'assistant' || message.role === 'tool')
+    if (!hasAssistantOrTool) {
+      return { ok: false, kind: 'reset-fresh', reason: '上一轮输出未写入会话历史，按新会话继续（历史保留）' }
+    }
     if (looksLikeInterruptedTurn(fresh, record.outputHash)) {
       return { ok: false, kind: 'reset-fresh', reason: `上一轮疑似异常中断（映射停在 sent=${record.sentCount}），按新会话开始` }
     }
