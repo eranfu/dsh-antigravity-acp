@@ -360,6 +360,122 @@ export function hasMatchingLateToolResults(fresh: readonly RequestMessage[], exp
   return callIds.size > 0 && remaining.size === 0 && outputHash(blocks) === expected
 }
 
+/**
+ * 校验一段消息切片内的 `role === 'tool'` 结果是否均与同一用户回合内紧邻前序 `assistant` 步骤
+ * 发出的唯一非空 `tool-call` 一一配对（无孤立 `tool`、无未知或重复 `toolCallId`、无未结算调用即跨步进入下一段 `assistant`）。
+ */
+function hasPairedToolStepsInSegment(
+  segment: readonly RequestMessage[],
+  options: { readonly requireAllSettled: boolean },
+): boolean {
+  const pendingCallIds = new Set<string>()
+  let stepCallIds = new Set<string>()
+  let acceptingAssistantCalls = false
+
+  for (const message of segment) {
+    if (isUserTaskInput(message)) {
+      pendingCallIds.clear()
+      stepCallIds = new Set<string>()
+      acceptingAssistantCalls = false
+      continue
+    }
+    if (message.role === 'assistant') {
+      if (!acceptingAssistantCalls) {
+        if (pendingCallIds.size > 0) return false
+        stepCallIds = new Set<string>()
+        acceptingAssistantCalls = true
+      }
+      for (const block of message.content) {
+        if (block.type !== 'tool-call') continue
+        if (typeof block.id !== 'string' || block.id.trim() === '' || stepCallIds.has(block.id)) {
+          return false
+        }
+        stepCallIds.add(block.id)
+        pendingCallIds.add(block.id)
+      }
+      continue
+    }
+    acceptingAssistantCalls = false
+    if (message.role === 'tool') {
+      const callId = typeof message.toolCallId === 'string' ? message.toolCallId : ''
+      if (callId.trim() === '' || !pendingCallIds.delete(callId)) {
+        return false
+      }
+    }
+  }
+
+  return !options.requireAllSettled || pendingCallIds.size === 0
+}
+
+const EMPTY_OUTPUT_HASH = outputHash([])
+
+/**
+ * [dsh-bundle-antigravity-acp 2026-12-14 -06:00] 识别 `record` 游标之后合法配对的跨回合 / 跨线路工具步骤。
+ *
+ * 现象：Orchestrator 会话上一轮在 Antigravity 正常收尾落盘（`inFlight=false, cancelled=false`），
+ * 下一轮用户输入后编排器先切到另一线路执行多步 `assistant(tool-call) + tool(result)`，再切回 Antigravity 时，
+ * `evaluateRecordContinuity` 对整个 `fresh` 一刀切要求 `hasMatchingLateToolResults`，因 `isUserTaskInput`
+ * 之后存在跨线路工具步骤而直接抛 `AGY_SESSION_UNRECOVERABLE（新增工具结果未与上一轮已交付输出中的调用一一匹配）`；
+ * 同理 `registerNew` 首步在途限额/瞬态失败（`inFlight=true, outputHash=outputHash([])`）后同回合切线执行工具再切回也会撞同一门禁。
+ * 证据：多线路编排回合事件链（上一轮 Antigravity 正常收尾 -> 新一轮用户请求 -> 另一线路多步工具调用与回填 -> 切回 Antigravity 报错）
+ * 及 `evaluateRecordContinuity` 常规分支与 `inFlight === true` 分支的 `hasMatchingLateToolResults` 门禁对照。
+ * 为什么需要与方案选择：已结束或未建成的 ACP prompt 不能通过增量 `buildDeltaPrompt` 接收跨线路助手工具回合，必须走 `reset-fresh`
+ * 冷重放保留完整历史；同时绝不能放宽对孤立或失配 `tool` 结果的拒绝边界。此处按首个 `isUserTaskInput` 切分 `fresh`：
+ * 1) 含新任务输入时，输入前的 `record` 自身片段若含 `tool` 必须逐条命中该片段紧邻前序 `assistant` 调用（仅允许用户新回合终止尾步未跑完的剩余调用），
+ *    输入起的后续片段必须在各自用户回合内严格满足 `assistant(tool-call) <-> tool(result)` 一一闭合且当前活跃回合零悬空调用；
+ * 2) 无新任务输入时：若 `inFlight` 记录尚未产出任何助手输出（`allowMissingExpectedOutput` 且 `expectedOutputHash` 为空或 `EMPTY_OUTPUT_HASH`），
+ *    要求 `fresh` 整体严格满足 `assistant(tool-call) <-> tool(result)` 一一闭合；否则首步必须先完整命中
+ *    `hasMatchingLateToolResults(..., expectedOutputHash)` 锚定 `record` 自身已交付输出，其后跨线路步骤同样必须全部一一配对闭合。
+ *    任何孤立、跨用户边界迟到、未知/重复 ID 或悬空未结算的 `tool` 仍返回 `false`。
+ * 验证：临时 `.local` 回归探针覆盖跨线路工具切回、`inFlight` 同回合/跨回合切线恢复、额度拦截切线、同回合编排切回及 16 类孤立/失配 `unrecoverable` 边界，并运行 `npm run check`。
+ */
+export function hasPairedCrossTurnToolSteps(
+  fresh: readonly RequestMessage[],
+  expectedOutputHash: string | undefined,
+  options?: { readonly allowMissingExpectedOutput?: boolean },
+): boolean {
+  const firstTaskInputIndex = fresh.findIndex((message) => isUserTaskInput(message))
+  if (firstTaskInputIndex < 0) {
+    if (
+      options?.allowMissingExpectedOutput === true
+      && (expectedOutputHash === undefined || expectedOutputHash === EMPTY_OUTPUT_HASH)
+    ) {
+      return hasPairedToolStepsInSegment(fresh, { requireAllSettled: true })
+    }
+    if (expectedOutputHash === undefined) return false
+    let resultsSeen = false
+    let nextAssistantIndex = -1
+    for (let index = 0; index < fresh.length; index += 1) {
+      const message = fresh[index]!
+      if (message.role === 'tool') {
+        resultsSeen = true
+        continue
+      }
+      if (message.role === 'assistant' && resultsSeen) {
+        nextAssistantIndex = index
+        break
+      }
+    }
+    if (nextAssistantIndex <= 0) return false
+    if (!hasMatchingLateToolResults(fresh.slice(0, nextAssistantIndex), expectedOutputHash)) {
+      return false
+    }
+    return hasPairedToolStepsInSegment(fresh.slice(nextAssistantIndex), { requireAllSettled: true })
+  }
+
+  if (expectedOutputHash === undefined && options?.allowMissingExpectedOutput !== true) {
+    return false
+  }
+  const beforeTaskInput = fresh.slice(0, firstTaskInputIndex)
+  if (
+    beforeTaskInput.some((message) => message.role === 'tool')
+    && !hasPairedToolStepsInSegment(beforeTaskInput, { requireAllSettled: false })
+  ) {
+    return false
+  }
+  return hasPairedToolStepsInSegment(fresh.slice(firstTaskInputIndex), { requireAllSettled: true })
+}
+
 export function looksLikeInterruptedTurn(fresh: readonly RequestMessage[], expected: string | undefined): boolean {
   if (expected === undefined) return false
   return fresh.some((message) => message.role === 'assistant')

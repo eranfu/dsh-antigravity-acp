@@ -21,6 +21,7 @@ import {
   hasCompactionCheckpoint,
   hasMatchingLateToolResults,
   hasMatchingTailOutputWithNewInput,
+  hasPairedCrossTurnToolSteps,
   incrementalMessages,
   isUserTaskInput,
   looksLikeInterruptedTurn,
@@ -157,11 +158,15 @@ export function evaluateRecordContinuity(
   | { ok: true; needsConfigUpdate: boolean; deltaStartIndex?: number }
   | { ok: false; kind: 'reset-fresh' | 'unrecoverable'; reason: string; deltaStartIndex?: number } {
   if (record.inFlight === true) {
-    // 提前收尾的挂起回合也保留 inFlight。若能对齐其已交付游标，迟到回包仍须通过相同的批次校验。
+    // 提前收尾的挂起回合也保留 inFlight。若能对齐其已交付游标，本回合迟到回包或后续跨线路已配对工具步骤均须先通过结构校验。
     const offset = prefixMatches(options.messages, record.sentCount, record.sentHash)
       ? record.sentCount : resolveDeveloperRetirementOffset(options.messages, record)
     const fresh = offset === undefined ? [] : options.messages.slice(offset)
-    if (fresh.some((message) => message.role === 'tool') && !hasMatchingLateToolResults(fresh, record.outputHash)) {
+    if (
+      fresh.some((message) => message.role === 'tool')
+      && !hasMatchingLateToolResults(fresh, record.outputHash)
+      && !hasPairedCrossTurnToolSteps(fresh, record.outputHash, { allowMissingExpectedOutput: true })
+    ) {
       return { ok: false, kind: 'unrecoverable', reason: '新增工具结果未与上一轮已交付输出中的调用一一匹配' }
     }
     return { ok: false, kind: 'reset-fresh', reason: '上一轮在途时进程中断或未正常收尾，按新会话继续（历史保留）' }
@@ -229,10 +234,21 @@ export function evaluateRecordContinuity(
 
   const fresh = options.messages.slice(deltaStartIndex)
   if (record.cancelled !== true && fresh.some((message) => message.role === 'tool')) {
-    // 已结束的 prompt 无法再通过 MCP 续轮。先严格锚定本次已交付输出，
-    // 不允许不匹配的结果落入下方「疑似异常中断」的宽松恢复分支。
+    // [dsh-bundle-antigravity-acp 2026-12-14 -06:00] 现象：上一轮在 Antigravity 正常收尾落盘后，
+    // 下一轮编排器先切到其它模型执行 `assistant(tool-call) + tool(result)` 步骤再切回 Antigravity 时，
+    // 旧门禁对含 `tool` 的 `fresh` 一律要求 `hasMatchingLateToolResults`，直接误抛
+    // `AGY_SESSION_UNRECOVERABLE（新增工具结果未与上一轮已交付输出中的调用一一匹配）`。
+    // 证据：多线路编排回合事件链与 `evaluateRecordContinuity` 分支可达性核对（含 `tool` 的跨线路增量在到达下方
+    // `hasTaskInput + looksLikeInterruptedTurn -> reset-fresh` 前即被提前拦截）。
+    // 选择：已结束的 ACP prompt 无法通过 MCP 接收跨线路工具历史，须走 `reset-fresh` 冷重放保留历史；
+    // 在保留本回合 `hasMatchingLateToolResults` 校验的同时，对合法闭合的后续工具步骤（`hasPairedCrossTurnToolSteps`）
+    // 返回 `reset-fresh`，而对 `record` 自身回合内或无对应紧邻 `assistant` 调用的孤立/失配/重复/悬空 `tool` 结果保持 `unrecoverable`。
+    // 验证：临时 `.local` 回归探针（含 `AntigravityAcpAdapter.stream` 端到端跨线路切回重放与 16 类失配拒绝用例）及 `npm run check` 通过。
     if (hasMatchingLateToolResults(fresh, record.outputHash)) {
       return { ok: false, kind: 'reset-fresh', reason: '已交付工具调用的迟到结果完整匹配，按新会话继续（历史保留）' }
+    }
+    if (hasPairedCrossTurnToolSteps(fresh, record.outputHash)) {
+      return { ok: false, kind: 'reset-fresh', reason: '历史包含已配对的后续工具步骤，按新会话继续（历史保留）' }
     }
     return { ok: false, kind: 'unrecoverable', reason: '新增工具结果未与上一轮已交付输出中的调用一一匹配' }
   }

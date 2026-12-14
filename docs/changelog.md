@@ -4,6 +4,12 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.20-team.6 · 2026-12-14
+
+- **修复：跨线路工具步骤后切回 Antigravity 不再误报 `AGY_SESSION_UNRECOVERABLE（新增工具结果未与上一轮已交付输出中的调用一一匹配）`**（[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/session-reuse.ts](../src/session/session-reuse.ts)）：
+  - 原因：`evaluateRecordContinuity` 在常规未取消分支与 `inFlight === true` 分支对任何包含 `role === 'tool'` 的增量切片一刀切要求满足 `hasMatchingLateToolResults`，当编排器或换线机制在新一轮用户任务输入后（或同回合交接/首步未产出输出即换线后）先由其它模型执行了合法闭合的 `assistant(tool-call) + tool(result)` 步骤、再切回 Antigravity 时，在到达 `reset-fresh` 恢复分支前就被提前拦截为不可恢复错误。
+  - 现在新增 `hasPairedCrossTurnToolSteps` 校验 `record` 游标之后合法闭合的后续跨回合/跨线路工具步骤并返回 `reset-fresh` 保留完整历史重建底层 ACP 会话；同时继续严格将 `record` 自身回合内或任何无紧邻前序 `assistant` 调用匹配的孤立、失配、跨用户边界迟到、重复或悬空未结算 `tool` 结果判为 `unrecoverable`。
+
 ## 1.3.20-team.5 · 2026-12-14
 
 - **修复：中途压缩后冷重放触发 150 KB 预算裁剪时不再优先丢弃压缩摘要与最新 `agent-instructions`**（[src/session/transcript.ts](../src/session/transcript.ts)）：
