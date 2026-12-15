@@ -4,6 +4,12 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.20-team.9 · 2026-12-15
+
+- **修复：同回合中途冷重放不再误发停工提示，且刚完成中途压缩（仅余 `compact-checkpoint`+宿主上下文）及带进行中步骤时统一由 `currentRequestBlock` 输出 `<dsh-current-request>` 续做提示**（[src/session/transcript.ts](../src/session/transcript.ts)）：
+  - 原因：(1) `buildFullPrompt` 在最新任务输入之后已有本轮 `assistant`/`tool` 步骤的同回合中途冷重放中，仍注入 `HISTORY_NOTICE_TEXT`（「不要因为历史里还有未完成的步骤就继续它。」），与末尾 `MID_TURN_CURRENT_REQUEST_NOTICE_TEXT` 直接冲突，导致长回合中途裁剪或切线冷重放后模型引用该外层指令主动停工反问用户是否继续；(2) 回合中途触发自动上下文压缩（`compact-checkpoint` 折叠了本轮原始用户请求）后，刚压缩完仅余 `compact-checkpoint`+宿主上下文（尚无新 `tool` 回包）时仍丢失末尾 `<dsh-current-request>` 续做提示块，且 `currentRequestBlock(messages)` 本身在压缩续接下返回 `undefined`。
+  - 现在保持 `isUserTaskInput` 语义及 `1.3.20-team.7` 的防重放提示与安全负例边界不变：新增 `isMidTurnColdReplay` 与 `MID_TURN_HISTORY_NOTICE_TEXT`，仅在新一轮冷重放保留原 `HISTORY_NOTICE_TEXT`；同回合中途冷重放头部改用与 `MID_TURN_CURRENT_REQUEST_NOTICE_TEXT` 一致的 `MID_TURN_HISTORY_NOTICE_TEXT`；中途压缩无后续 `isUserTaskInput` 的两种续做子场景（刚压缩完仅余 `compact-checkpoint`+宿主上下文、以及摘要后已有配对闭合 `tool` 步骤）统一由 `currentRequestBlock` 输出 `<dsh-current-request>` 续做提示块（引导基于 `<compacted-summary>` 与本轮已有工具结果继续完成任务、不重复已成功或结果未知操作且不反问用户），压缩后已结束纯文本答复、未决工具调用与纯宿主事件列表仍返回 `undefined`。
+
 ## 1.3.20-team.8 · 2026-12-15
 
 - **修复：周/三方额度耗尽单行横幅（`⚠ Third-party quota reached. ... Resets in ...`）统一按上游错误通告拦截并保留完整重置倒计时**（[src/session/turn-runner.ts](../src/session/turn-runner.ts)）：

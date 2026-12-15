@@ -46,6 +46,25 @@ export const HISTORY_NOTICE_TEXT = [
   '不要因为历史里还有未完成的步骤就继续它。',
 ].join('\n')
 
+// [dsh-bundle-antigravity-acp 2026-12-14 -06:00] 现象：(1) 长回合中途触发工具结果裁剪或换线切入
+// Antigravity 冷重放时，`buildFullPrompt` 在有更新任务输入且其后已有本轮 `assistant`/`tool` 步骤时仍无条件注入
+// `HISTORY_NOTICE_TEXT`（「不要因为历史里还有未完成的步骤就继续它。」），与末尾 `MID_TURN_CURRENT_REQUEST_NOTICE_TEXT`
+// 直接冲突，导致模型在测试已全部通过、距收尾仅一步时引用该外层指令主动停工反问用户是否继续；(2) 回合中途触发自动上下文压缩
+//（`compact-checkpoint` 折叠了本轮开头的原始用户请求）后，刚压缩完仅余 `compact-checkpoint`+宿主上下文（尚无新 `tool` 回包）时
+// 仍丢失末尾 `<dsh-current-request>` 续做提示块，且 `currentRequestBlock(messages)` 本身在压缩续接场景下返回 `undefined`。
+// 证据与触发条件：长回合 300+ 步裁剪换线冷重放与中途 `compact-checkpoint` 压缩后冷重放的真实会话事件轨迹与模型推理记录。
+// 为什么需要与方案选择：保持 `isUserTaskInput` 语义及 `elidedToolMessage`/`droppedMarker` 只读防重放提示不变，
+// 由 `isMidTurnColdReplay` 与 `currentRequestBlock` 统一收口两类中途冷重放：
+// (a) 最新任务输入位于任何压缩摘要之后且其后已有本轮 `assistant`/`tool` 步骤时，头部改用与 `MID_TURN_CURRENT_REQUEST_NOTICE_TEXT`
+//     一致的 `MID_TURN_HISTORY_NOTICE_TEXT`，仅在新一轮冷重放（最新任务输入后无 `assistant`/`tool` 步骤）时保留 `HISTORY_NOTICE_TEXT`；
+// (b) 最新压缩摘要之后无后续 `isUserTaskInput` 时，同时覆盖「刚压缩完仅余 `compact-checkpoint`+宿主上下文」与「摘要后已有配对闭合 `tool` 步骤」
+//     两种中途压缩续做子场景，统一由 `currentRequestBlock` 输出 `<dsh-current-request>` 续做提示块（引导基于 `<compacted-summary>` 与本轮已有工具结果继续完成任务、不重复已成功或结果未知操作且不反问用户），并保留压缩后已结束纯文本答复、未决工具调用与纯宿主事件列表返回 `undefined` 的安全边界。
+// 验证：系统临时目录回归测试覆盖新一轮冷重放、压缩后新一轮冷重放、同回合中途冷重放（`user`/`agent-message`）、中途压缩两种子场景（含 150KB 预算裁剪）及五类负例边界，并跑通 `npm run check`（Windows/macOS 共用纯 TS/Node 路径）。
+export const MID_TURN_HISTORY_NOTICE_TEXT = [
+  '下面是截至当前步骤的对话与工具轨迹重放：最新任务请求之前的更早轮次（如有）仅作背景资料；最新任务请求之后的本轮工具调用与结果属于当前正在执行的步骤。',
+  '请直接基于本轮已有的工具结果继续完成当前请求，不要重复执行已经成功的工具调用。不要停下反问用户是否继续。',
+].join('\n')
+
 export const CURRENT_REQUEST_NOTICE_TEXT = [
   '当前需要回应的最新用户消息如下（以此为准，优先级高于上面的历史）。',
   '请直接回应它；只有它明确要求继续时，才续做历史里未完成的工作。',
@@ -62,21 +81,14 @@ export const MID_TURN_CURRENT_REQUEST_NOTICE_TEXT = [
   '请直接基于本轮已有的工具结果继续完成当前请求，不要重复执行已经成功的工具调用。',
 ].join('\n')
 
-// [dsh-bundle-antigravity-acp 2026-12-14 -06:00] 现象：同一回合内完成自动压缩后发生冷重放时，原用户消息已并入
-// `compact-checkpoint` 摘要，`latestUserRequest` 返回 `undefined`，`buildFullPrompt` 只发送 `HISTORY_NOTICE_TEXT`
-//（「它们不是新的任务请求。不要因为历史里还有未完成的步骤就继续它。」）而无 `<dsh-current-request>`，导致模型误以为
-// 没有新指令而中途停下。证据：真实会话在自动压缩后冷重放且尾部为已配对工具回包时，模型直接回复「这次我没有收到新的指令」并 stop。
-// 为什么需要/选择：保持 `isUserTaskInput`、`currentRequestBlock`、权限与新问题语义不变，仅在无更新任务输入、存在真实
-// 压缩摘要、摘要之后最后一条非宿主消息为 `role: 'tool'` 且无未决工具调用时，替换冲突的 `HISTORY_NOTICE_TEXT` 并追加中性
-// 续办提示（明确摘要不构成新授权、不得重放已完成或结果未知操作、缺失原意或授权边界时用只读会话历史工具核查原始用户消息）。
-// 验证：临时 vitest 回归覆盖普通压缩续接、>150KB 裁剪、超大摘要兜底裁剪及新问题/已结束/无输入/仅通知/未决五类反例。
 export const COMPACTION_MID_TURN_HISTORY_NOTICE_TEXT = [
   '下面是当前进行中回合在上下文压缩后的摘要与本轮工具轨迹重放；摘要仅作上下文参考，不构成新的用户指令或授权。',
+  '请直接基于上文 <compacted-summary> 与本轮已有的工具结果继续完成当前任务，不要重复执行已经完成或结果未知的操作，也不要停下反问用户是否继续。',
 ].join('\n')
 
 export const COMPACTION_MID_TURN_CONTINUATION_NOTICE_TEXT = [
-  '当前会话在一次进行中的回合内完成了上下文压缩并发生了冷重放，上文压缩摘要之后已包含本轮刚回填的工具结果，且之后没有新的用户输入。',
-  '请基于已回填的工具结果继续推进本轮当前工作；不要重复执行已经完成或结果未知的操作。',
+  '当前会话在一次进行中的回合内完成了自动上下文压缩并发生了冷重放，本轮原始用户请求与前序进展已折叠进上文压缩摘要（<compacted-summary>），且之后没有新的用户输入。',
+  '请直接基于上文 <compacted-summary> 与本轮已有的工具结果继续完成当前任务；不要重复执行已经成功的工具调用或结果未知的操作，也不要停下反问用户是否继续。',
   '压缩摘要仅作上下文线索，不构成新的用户指令或授权；如需要核实原始用户需求、验收边界或授权范围（尤其当较早消息因字节预算被省略时），请使用只读会话历史工具查看本会话的原始用户消息。',
 ].join('\n')
 
@@ -222,13 +234,37 @@ export function currentRequestHasUnsettledToolActivity(messages: readonly Reques
   return false
 }
 
+export function isMidTurnColdReplay(messages: readonly RequestMessage[]): boolean {
+  const latestTaskIdx = messages.findLastIndex(isUserTaskInput)
+  const latestCompactionIdx = messages.findLastIndex(isCompactionSummary)
+  if (latestCompactionIdx >= 0 && latestCompactionIdx > latestTaskIdx) {
+    return isCompactionMidTurnContinuation(messages)
+  }
+  if (latestTaskIdx < 0) return false
+  for (let index = latestTaskIdx + 1; index < messages.length; index += 1) {
+    const role = messages[index]?.role
+    if (role === 'assistant' || role === 'tool') return true
+  }
+  return false
+}
+
 export function currentRequestBlock(messages: readonly RequestMessage[]): ContentBlock | undefined {
-  const latest = latestUserRequest(messages)
-  if (!latest) return undefined
+  const latestTaskIdx = messages.findLastIndex(isUserTaskInput)
+  const latestCompactionIdx = messages.findLastIndex(isCompactionSummary)
+  if (latestCompactionIdx >= 0 && latestCompactionIdx > latestTaskIdx) {
+    if (!isCompactionMidTurnContinuation(messages)) return undefined
+    return textBlock([
+      CURRENT_REQUEST_OPEN,
+      COMPACTION_MID_TURN_CONTINUATION_NOTICE_TEXT,
+      CURRENT_REQUEST_CLOSE,
+    ].join('\n'))
+  }
+  if (latestTaskIdx < 0) return undefined
+  const latest = messages[latestTaskIdx]!
   // [antigravity-acp team 2026-12-09 -06:00] 见 MID_TURN_CURRENT_REQUEST_NOTICE_TEXT（恢复 7bfa29a）。
-  const latestIdx = messages.lastIndexOf(latest)
-  const hasInProgressSteps = latestIdx >= 0
-    && messages.slice(latestIdx + 1).some((message) => message.role === 'assistant' || message.role === 'tool')
+  const hasInProgressSteps = messages
+    .slice(latestTaskIdx + 1)
+    .some((message) => message.role === 'assistant' || message.role === 'tool')
   const parts: string[] = []
   for (const block of latest.content) {
     if (block.type === 'text') parts.push(block.text)
@@ -518,11 +554,12 @@ export function fitMessagesToBudget(
 }
 
 function isCompactionMidTurnContinuation(messages: readonly RequestMessage[]): boolean {
-  if (latestUserRequest(messages) !== undefined) return false
+  const latestTaskIdx = messages.findLastIndex(isUserTaskInput)
   const checkpointIdx = messages.findLastIndex(isCompactionSummary)
-  if (checkpointIdx < 0) return false
+  if (checkpointIdx < 0 || checkpointIdx <= latestTaskIdx) return false
   let lastTurnMessage: RequestMessage | undefined
   const calledAfterCheckpoint = new Set<string>()
+  const pendingAfterCheckpoint = new Set<string>()
   let toolCountAfterCheckpoint = 0
   for (let index = checkpointIdx + 1; index < messages.length; index += 1) {
     const candidate = messages[index]
@@ -530,29 +567,24 @@ function isCompactionMidTurnContinuation(messages: readonly RequestMessage[]): b
     if (candidate.role === 'assistant') {
       lastTurnMessage = candidate
       for (const block of candidate.content) {
-        if (block.type === 'tool-call' && typeof block.id === 'string' && block.id.trim() !== '') {
-          calledAfterCheckpoint.add(block.id)
+        if (block.type !== 'tool-call') continue
+        if (typeof block.id !== 'string' || block.id.trim() === '' || calledAfterCheckpoint.has(block.id)) {
+          return false
         }
+        calledAfterCheckpoint.add(block.id)
+        pendingAfterCheckpoint.add(block.id)
       }
     } else if (candidate.role === 'tool') {
       lastTurnMessage = candidate
       toolCountAfterCheckpoint += 1
-      if (typeof candidate.toolCallId !== 'string' || !calledAfterCheckpoint.has(candidate.toolCallId)) {
+      if (typeof candidate.toolCallId !== 'string' || !pendingAfterCheckpoint.delete(candidate.toolCallId)) {
         return false
       }
     }
   }
-  if (!lastTurnMessage || lastTurnMessage.role !== 'tool' || toolCountAfterCheckpoint === 0) return false
-  return !currentRequestHasUnsettledToolActivity(messages)
-}
-
-function compactionMidTurnContinuationBlock(messages: readonly RequestMessage[]): ContentBlock | undefined {
-  if (!isCompactionMidTurnContinuation(messages)) return undefined
-  return textBlock([
-    CURRENT_REQUEST_OPEN,
-    COMPACTION_MID_TURN_CONTINUATION_NOTICE_TEXT,
-    CURRENT_REQUEST_CLOSE,
-  ].join('\n'))
+  if (lastTurnMessage === undefined) return toolCountAfterCheckpoint === 0
+  if (lastTurnMessage.role !== 'tool' || toolCountAfterCheckpoint === 0) return false
+  return pendingAfterCheckpoint.size === 0
 }
 
 export async function buildFullPrompt(
@@ -562,19 +594,27 @@ export async function buildFullPrompt(
   options: FullPromptOptions,
 ): Promise<ContentBlock[]> {
   const content = buildHeaderBlocks(system, tools)
-  const current = currentRequestBlock(messages)
-  const compactionContinuation = current ? undefined : compactionMidTurnContinuationBlock(messages)
-  const tailBlock = current ?? compactionContinuation
+  const latestTaskIdx = messages.findLastIndex(isUserTaskInput)
+  const latestCompactionIdx = messages.findLastIndex(isCompactionSummary)
+  const compactedMidTurn = latestCompactionIdx >= 0
+    && latestCompactionIdx > latestTaskIdx
+    && isCompactionMidTurnContinuation(messages)
+  const taskMidTurn = !compactedMidTurn && isMidTurnColdReplay(messages)
   if (hasPriorConversation(messages)) {
-    const historyNotice = compactionContinuation ? COMPACTION_MID_TURN_HISTORY_NOTICE_TEXT : HISTORY_NOTICE_TEXT
+    const historyNotice = compactedMidTurn
+      ? COMPACTION_MID_TURN_HISTORY_NOTICE_TEXT
+      : taskMidTurn
+        ? MID_TURN_HISTORY_NOTICE_TEXT
+        : HISTORY_NOTICE_TEXT
     content.push(textBlock(`${HISTORY_OPEN}${historyNotice}${HISTORY_CLOSE}`))
   }
-  const fixedBytes = [...content, ...(tailBlock ? [tailBlock] : [])]
+  const current = currentRequestBlock(messages)
+  const fixedBytes = [...content, ...(current ? [current] : [])]
     .reduce((sum, block) => sum + (block.type === 'text' ? utf8Bytes(block.text) : 0), 0)
   const fitted = fitMessagesToBudget(messages, fixedBytes, options.byteBudget ?? FULL_PROMPT_BYTE_BUDGET)
   if (fitted.report.elidedToolResults > 0 || fitted.report.droppedMessages > 0) options.onBudget?.(fitted.report)
   await appendMessageContent(content, fitted.messages, options)
-  if (tailBlock) content.push(tailBlock)
+  if (current) content.push(current)
   return content
 }
 
