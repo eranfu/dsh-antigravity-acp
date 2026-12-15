@@ -145,7 +145,9 @@ export class TurnRegistry {
   async #acquireLocalLock(key: string, signal?: AbortSignal): Promise<() => void> {
     const previous = this.#locks.get(key) ?? Promise.resolve()
     let release!: () => void
-    const current = new Promise<void>((resolve) => { release = resolve })
+    const current = new Promise<void>((resolve) => {
+      release = resolve
+    })
     const tail = previous.then(() => current)
     this.#locks.set(key, tail)
     try {

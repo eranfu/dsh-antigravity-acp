@@ -11,7 +11,10 @@
  */
 import { createHash } from 'node:crypto'
 import type { SessionConfigOption } from '@agentclientprotocol/sdk'
-import type { ContentBlock, GenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, GenerateOptions as LlmGenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
+
+type GenerateOptions = LlmGenerateOptions<string>
+
 import type { AgentLink } from '../protocol/agent-link.js'
 import { findModelSelector } from './model-router.js'
 import {
@@ -34,15 +37,16 @@ import {
   ownedProvidersForOptions,
   prefixHash,
   prefixMatches,
-  resolveAlignedPrefixOffset,
   ROUTE_FINGERPRINT_VERSION,
+  resolveAlignedPrefixOffset,
   routeBaseFingerprint,
   routeFingerprint,
   routeSystemFingerprint,
   shouldSkipToolResultsForRecord,
   systemMessagesDigest,
 } from './session-reuse.js'
-import type { SessionMapEntry, SessionStore } from './session-store.js'
+import type { SessionMapEntry, SessionStatus, SessionStore } from './session-store.js'
+import { sessionStatusOf } from './session-store.js'
 import { lastAssistantFromOtherProvider } from './transcript.js'
 
 export interface LiveSession {
@@ -100,7 +104,13 @@ function warmContextTokensFromRecord(
 export type SessionDecision =
   | { kind: 'reuse'; live: LiveSession; needsConfigUpdate: boolean; deltaStartIndex?: number }
   | { kind: 'resume'; entry: SessionMapEntry; needsConfigUpdate: boolean; deltaStartIndex?: number }
-  | { kind: 'fork'; parentKey: string; parentEntry: EvaluatedRecord; needsConfigUpdate: boolean; deltaStartIndex?: number }
+  | {
+      kind: 'fork'
+      parentKey: string
+      parentEntry: EvaluatedRecord
+      needsConfigUpdate: boolean
+      deltaStartIndex?: number
+    }
   | { kind: 'reset-fresh'; reason: string }
   | { kind: 'unrecoverable'; reason: string }
 
@@ -168,7 +178,8 @@ export function evaluateRecordContinuity(
 ):
   | { ok: true; needsConfigUpdate: boolean; deltaStartIndex?: number }
   | { ok: false; kind: 'reset-fresh' | 'unrecoverable'; reason: string; deltaStartIndex?: number } {
-  if (record.inFlight === true) {
+  const status: SessionStatus = sessionStatusOf(record)
+  if (status === 'in-flight') {
     // 提前收尾的挂起回合也保留 inFlight。若能对齐其已交付游标，本回合迟到回包或后续跨线路已配对工具步骤均须先通过结构校验。
     const offset = resolveAlignedPrefixOffset(options.messages, record)?.offset
     const fresh = offset === undefined ? [] : options.messages.slice(offset)
@@ -181,8 +192,12 @@ export function evaluateRecordContinuity(
     }
     return { ok: false, kind: 'reset-fresh', reason: '上一轮在途时进程中断或未正常收尾，按新会话继续（历史保留）' }
   }
-  if (record.resetPending === true) {
-    return { ok: false, kind: 'reset-fresh', reason: '会话已标记待重建（上一轮重建未完成或远端会话已失效），按新会话继续（历史保留）' }
+  if (status === 'reset-pending') {
+    return {
+      ok: false,
+      kind: 'reset-fresh',
+      reason: '会话已标记待重建（上一轮重建未完成或远端会话已失效），按新会话继续（历史保留）',
+    }
   }
   if (record.cwd !== cwd) {
     return { ok: false, kind: 'reset-fresh', reason: '会话工作目录已变化，按新会话继续（历史保留）' }
@@ -231,8 +246,9 @@ export function evaluateRecordContinuity(
       return { ok: false, kind: 'reset-fresh', reason: '会话已触发上下文压缩，按新会话开始' }
     }
     if (options.messages.length <= record.sentCount) {
-      const exactSamePrefix = options.messages.length === record.sentCount
-        && prefixMatches(options.messages, record.sentCount, record.sentHash)
+      const exactSamePrefix =
+        options.messages.length === record.sentCount &&
+        prefixMatches(options.messages, record.sentCount, record.sentHash)
       if (!exactSamePrefix && hasMatchingTailOutputWithNewInput(options.messages, record.outputHash)) {
         return { ok: false, kind: 'reset-fresh', reason: '历史注入消息已缩减或改写，按新会话继续（历史保留）' }
       }
@@ -284,7 +300,11 @@ export function evaluateRecordContinuity(
       return { ok: false, kind: 'reset-fresh', reason: '上一轮输出未写入会话历史，按新会话继续（历史保留）' }
     }
     if (looksLikeInterruptedTurn(fresh, record.outputHash)) {
-      return { ok: false, kind: 'reset-fresh', reason: `上一轮疑似异常中断（映射停在 sent=${record.sentCount}），按新会话开始` }
+      return {
+        ok: false,
+        kind: 'reset-fresh',
+        reason: `上一轮疑似异常中断（映射停在 sent=${record.sentCount}），按新会话开始`,
+      }
     }
     return { ok: false, kind: 'unrecoverable', reason: '上一轮输出已变化或来自其他会话' }
   }
@@ -343,6 +363,7 @@ function lookupTrailingTurnMessageId(
       const skeletonKey = compactionTurnKey(coreSkeletonPrefixHash(prefix), responseHash)
       forkMessageId = knownIds?.[skeletonKey]
     }
+    if (forkMessageId === undefined) forkMessageId = knownIds?.[responseHash]
     if (forkMessageId !== undefined) break
   }
   return {
@@ -360,9 +381,7 @@ export function evaluateCompactionForkSource(
   options: GenerateOptions,
   cwd: string,
   currentAccountId?: string,
-):
-  | { ok: true; source: CompactionForkSource }
-  | { ok: false; reason: string } {
+): { ok: true; source: CompactionForkSource } | { ok: false; reason: string } {
   if (record.resetPending === true) {
     return { ok: false, reason: '源会话已标记待重建，跳过压缩分叉' }
   }
@@ -394,7 +413,7 @@ export function evaluateCompactionForkSource(
     return { ok: false, reason: '压缩消息不足，直接走冷重放' }
   }
   const trailing = options.messages[options.messages.length - 1]
-  if (!trailing || trailing.role !== 'user') {
+  if (trailing?.role !== 'user') {
     return { ok: false, reason: '压缩请求末尾缺少用户指令消息' }
   }
   const shadowedPrefix = options.messages.slice(0, -1)
@@ -409,8 +428,9 @@ export function evaluateCompactionForkSource(
   if (aligned !== undefined) {
     const extra = shadowedPrefix.slice(aligned.offset)
     if (extra.length > 0) {
-      const onlyMatchingReply = extra.every((m) => m.role === 'assistant')
-        && (record.outputHash === undefined || outputMatches(extra, record.outputHash))
+      const onlyMatchingReply =
+        extra.every((m) => m.role === 'assistant') &&
+        (record.outputHash === undefined || outputMatches(extra, record.outputHash))
       if (!onlyMatchingReply) {
         if (hasMatchingLateToolResults(extra, record.outputHash)) {
           extraUndeliveredMessages = extra.filter((m) => m.role !== 'assistant')
@@ -419,28 +439,35 @@ export function evaluateCompactionForkSource(
         }
       }
     } else if (record.outputHash !== undefined && record.outputHash !== outputHash([])) {
+      // 源会话已经产出过最新一轮/步的 assistant 输出，但本次压缩范围排除了它（将其保留在尾部）。
       truncatedPrefix = true
       forkMessageId = lookupTrailingTurnMessageId(shadowedPrefix, record.turnMessageIds).forkMessageId
     }
   } else if (record.sentMessages !== undefined) {
+    // 内存会话持有完整已发送前缀：精确校验保留近期尾巴时的真前缀（含截断点落在多步工具回合中间 tool/result 的常见场景）
     if (!isVerifiedSentPrefix(shadowedPrefix, record.sentMessages)) {
       return { ok: false, reason: '压缩前缀与源会话历史不连续' }
     }
     truncatedPrefix = true
     forkMessageId = lookupTrailingTurnMessageId(shadowedPrefix, record.turnMessageIds).forkMessageId
-  } else if (shadowedPrefix.length >= record.sentCount) {
-    return { ok: false, reason: '压缩前缀与源会话历史不连续' }
   } else {
+    if (shadowedPrefix.length >= record.sentCount) {
+      return { ok: false, reason: '压缩前缀与源会话历史不连续' }
+    }
+    // 跨进程持久化记录无 sentMessages：沿用尾部连续 assistant 块校验 turnMessageIds 锚点。
     const lookup = lookupTrailingTurnMessageId(shadowedPrefix, record.turnMessageIds)
     if (!lookup.hasTrailingAssistant) {
       return { ok: false, reason: '压缩截断前缀缺少可锚定的助手回复，回退冷重放' }
     }
     forkMessageId = lookup.forkMessageId
     if (forkMessageId === undefined) {
+      // 含 compact-checkpoint 且未命中源会话锚点（如压缩后进程重启丢失内存 #compactionPendingReset）：
+      // 绝不能分叉压缩前的过期源会话。
       if (hasCompactionCheckpoint(shadowedPrefix)) {
         return { ok: false, reason: '压缩前缀包含既有压缩检查点且未命中源会话锚点，跳过分叉' }
       }
-      const knownCount = Object.keys(record.turnMessageIds ?? {}).length
+      // 源会话已记录 turnMessageIds 且未满 LRU 窗口（64）却未命中，说明前缀不属于该源会话。
+      const knownCount = record.turnMessageIds ? Object.keys(record.turnMessageIds).length : 0
       if (knownCount > 0 && knownCount < MAX_TURN_MESSAGE_IDS) {
         return { ok: false, reason: '压缩截断前缀未命中源会话历史回合锚点，跳过分叉' }
       }
@@ -497,10 +524,7 @@ export class SessionCoordinator {
     resumeEnabled: boolean
     currentAccountId?: string
     currentAccountRevision?: number
-  }): Promise<
-    | { ok: true; source: CompactionForkSource }
-    | { ok: false; reason: string }
-  > {
+  }): Promise<{ ok: true; source: CompactionForkSource } | { ok: false; reason: string }> {
     const { sourceKey, options, resumeEnabled, currentAccountId, currentAccountRevision } = input
     if (this.#compactionPendingReset.has(sourceKey)) {
       return { ok: false, reason: '源会话已压缩待下一轮重建，跳过再次分叉' }
@@ -508,11 +532,11 @@ export class SessionCoordinator {
     const live = this.#live.get(sourceKey)
     if (live) {
       if (
-        currentAccountId !== undefined
-        && live.accountId === currentAccountId
-        && currentAccountRevision !== undefined
-        && live.accountRevision !== undefined
-        && live.accountRevision !== currentAccountRevision
+        currentAccountId !== undefined &&
+        live.accountId === currentAccountId &&
+        currentAccountRevision !== undefined &&
+        live.accountRevision !== undefined &&
+        live.accountRevision !== currentAccountRevision
       ) {
         return { ok: false, reason: '当前账号已重新登录' }
       }
@@ -620,11 +644,11 @@ export class SessionCoordinator {
     if (live) {
       // 当前账号重新登录（同 accountId 但 revision 递增）：清掉旧句柄并新建会话以启用新凭据。
       if (
-        currentAccountId !== undefined
-        && live.accountId === currentAccountId
-        && currentAccountRevision !== undefined
-        && live.accountRevision !== undefined
-        && live.accountRevision !== currentAccountRevision
+        currentAccountId !== undefined &&
+        live.accountId === currentAccountId &&
+        currentAccountRevision !== undefined &&
+        live.accountRevision !== undefined &&
+        live.accountRevision !== currentAccountRevision
       ) {
         this.markResetPending(key, { live })
         await this.#store?.flush()
@@ -646,15 +670,12 @@ export class SessionCoordinator {
         const currentSystem = systemMessagesDigest(options.messages)
         if (live.systemDigest !== undefined && live.systemDigest !== currentSystem) {
           live.systemDigest = currentSystem
-          log?.info(
-            'antigravity-acp: 系统提示消息已刷新，本轮仍复用原 ACP 会话；'
-            + '新系统提示从下一个新会话开始生效',
-          )
+          log?.info('antigravity-acp: 系统提示消息已刷新，本轮仍复用原 ACP 会话；' + '新系统提示从下一个新会话开始生效')
         }
         if (check.deltaStartIndex !== undefined) {
           log?.info(
-            `antigravity-acp: 检测到历史 developer 注入消息已退休（offset ${live.sentCount} → ${check.deltaStartIndex}），`
-            + '已按主干原位对齐复用原 ACP 会话（免冷重放）',
+            `antigravity-acp: 检测到历史注入消息已退休（offset ${live.sentCount} → ${check.deltaStartIndex}），` +
+              '已按主干原位对齐复用原 ACP 会话（免冷重放）',
           )
         }
         return {
@@ -685,12 +706,12 @@ export class SessionCoordinator {
       if (isParentBusy?.(parentKey)) return undefined
       const parentLive = this.#live.get(parentKey)
       if (
-        parentLive
-        && currentAccountId !== undefined
-        && parentLive.accountId === currentAccountId
-        && currentAccountRevision !== undefined
-        && parentLive.accountRevision !== undefined
-        && parentLive.accountRevision !== currentAccountRevision
+        parentLive &&
+        currentAccountId !== undefined &&
+        parentLive.accountId === currentAccountId &&
+        currentAccountRevision !== undefined &&
+        parentLive.accountRevision !== undefined &&
+        parentLive.accountRevision !== currentAccountRevision
       ) {
         return undefined
       }
@@ -757,8 +778,8 @@ export class SessionCoordinator {
     }
     if (check.deltaStartIndex !== undefined) {
       log?.info(
-        `antigravity-acp: 检测到历史 developer 注入消息已退休（offset ${entry.sentCount} → ${check.deltaStartIndex}），`
-        + '将按主干原位对齐 session/resume（免冷重放）',
+        `antigravity-acp: 检测到历史注入消息已退休（offset ${entry.sentCount} → ${check.deltaStartIndex}），` +
+          '将按主干原位对齐 session/resume（免冷重放）',
       )
     }
     return {
@@ -842,7 +863,9 @@ export class SessionCoordinator {
       ...(input.entry.coreSentCount === undefined ? {} : { coreSentCount: input.entry.coreSentCount }),
       ...(input.entry.coreSentHash === undefined ? {} : { coreSentHash: input.entry.coreSentHash }),
       ...(input.entry.coreSkeletonHash === undefined ? {} : { coreSkeletonHash: input.entry.coreSkeletonHash }),
-      ...(input.entry.sentDeveloperDigests === undefined ? {} : { sentDeveloperDigests: [...input.entry.sentDeveloperDigests] }),
+      ...(input.entry.sentDeveloperDigests === undefined
+        ? {}
+        : { sentDeveloperDigests: [...input.entry.sentDeveloperDigests] }),
       outputHash: input.entry.outputHash,
       route: resolvedRoute,
       // 旧映射没有 routeBase/routeSystem 时由调用方按当前请求补齐；两处都没有则留空，
@@ -892,8 +915,12 @@ export class SessionCoordinator {
       sentHash: input.parentEntry.sentHash,
       ...(input.parentEntry.coreSentCount === undefined ? {} : { coreSentCount: input.parentEntry.coreSentCount }),
       ...(input.parentEntry.coreSentHash === undefined ? {} : { coreSentHash: input.parentEntry.coreSentHash }),
-      ...(input.parentEntry.coreSkeletonHash === undefined ? {} : { coreSkeletonHash: input.parentEntry.coreSkeletonHash }),
-      ...(input.parentEntry.sentDeveloperDigests === undefined ? {} : { sentDeveloperDigests: [...input.parentEntry.sentDeveloperDigests] }),
+      ...(input.parentEntry.coreSkeletonHash === undefined
+        ? {}
+        : { coreSkeletonHash: input.parentEntry.coreSkeletonHash }),
+      ...(input.parentEntry.sentDeveloperDigests === undefined
+        ? {}
+        : { sentDeveloperDigests: [...input.parentEntry.sentDeveloperDigests] }),
       ...(input.parentEntry.sentMessages === undefined ? {} : { sentMessages: [...input.parentEntry.sentMessages] }),
       ...(input.parentEntry.outputHash === undefined ? {} : { outputHash: input.parentEntry.outputHash }),
       route: input.route,
@@ -917,11 +944,7 @@ export class SessionCoordinator {
   }
 
   /** 原位 `session/set_config_option` 切换模型或思考档位成功后，同步内存句柄的路由指纹与配置快照。 */
-  updateLiveRoute(
-    live: LiveSession,
-    options: GenerateOptions,
-    configOptions?: readonly SessionConfigOption[],
-  ): void {
+  updateLiveRoute(live: LiveSession, options: GenerateOptions, configOptions?: readonly SessionConfigOption[]): void {
     live.route = routeFingerprint(options)
     live.routeBase = routeBaseFingerprint(options)
     live.routeSystem = routeSystemFingerprint(options)

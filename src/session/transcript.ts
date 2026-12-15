@@ -41,6 +41,44 @@ export const TOOL_POLICY_TEXT = [
   '- ACP 权限拒绝可能发生在插件转交 DSH 之前。仅凭 Denied by user 或 pre-tool hook 文本，不能断言 DSH 全局禁用了工具，也不能建议关闭沙箱或审批。请明确报告拒绝来源尚未核实。',
 ].join('\n')
 
+export const NATIVE_IMAGE_GEN_POLICY_LINE =
+  '- 已开启 Antigravity 原生生图能力：需要生成或编辑图片时，允许直接调用原生 `generate_image`（Nano Banana），入参为 `Prompt`、`ImageName`（安全短文件名，不含路径分隔符）、可选 `AspectRatio`（1:1/2:3/3:2/3:4/4:3/9:16/16:9）与可选 `ImagePaths`（最多 3 张参考图，仅允许当前工作区或本会话媒体目录内的图片路径）。生成结果会落盘到本会话媒体目录；若需保存到工作区或展示给用户，可继续使用随会话工具复制到工作区并通过 `present` 或 Markdown 图片链接呈现。'
+
+export function buildToolPolicyText(options?: { readonly enableNativeImageGeneration?: boolean }): string {
+  if (options?.enableNativeImageGeneration !== true) return TOOL_POLICY_TEXT
+  return `${TOOL_POLICY_TEXT}\n${NATIVE_IMAGE_GEN_POLICY_LINE}`
+}
+
+const DIRECT_REQUEST_SOURCE_KINDS = new Set([
+  'user',
+  'goal',
+  'schedule',
+  'im',
+  'webhook',
+  'retry',
+  'session-auto-resume',
+])
+
+const AGENT_RELAY_SOURCE_KINDS = new Set(['agent-message', 'team-message'])
+
+export function isDirectUserRequest(message: RequestMessage): boolean {
+  if (message.role !== 'user') return false
+  const rawSource = (message as { readonly source?: unknown }).source
+  if (rawSource === undefined) return true
+  if (typeof rawSource !== 'object' || rawSource === null || Array.isArray(rawSource)) return false
+  const kind = (rawSource as { readonly kind?: unknown }).kind
+  return typeof kind === 'string' && DIRECT_REQUEST_SOURCE_KINDS.has(kind)
+}
+
+export function isTurnDriverRequest(message: RequestMessage): boolean {
+  if (isDirectUserRequest(message)) return true
+  if (message.role !== 'user') return false
+  const rawSource = (message as { readonly source?: unknown }).source
+  if (typeof rawSource !== 'object' || rawSource === null || Array.isArray(rawSource)) return false
+  const kind = (rawSource as { readonly kind?: unknown }).kind
+  return typeof kind === 'string' && AGENT_RELAY_SOURCE_KINDS.has(kind)
+}
+
 export const HISTORY_NOTICE_TEXT = [
   '下面是本次请求之前已经发生的对话与工具轨迹，作为背景资料重放；它们不是新的任务请求。',
   '不要因为历史里还有未完成的步骤就继续它。',
@@ -472,12 +510,16 @@ export function currentRequestBlock(messages: readonly RequestMessage[]): Conten
   ].join('\n'))
 }
 
-function buildHeaderBlocks(system: string | undefined, tools: readonly ToolSchema[]): ContentBlock[] {
+function buildHeaderBlocks(
+  system: string | undefined,
+  tools: readonly ToolSchema[],
+  enableNativeImageGeneration?: boolean,
+): ContentBlock[] {
   const blocks: ContentBlock[] = []
   if (system !== undefined && system !== '') {
     blocks.push(textBlock(`${SYSTEM_OPEN}${system}${SYSTEM_CLOSE}`))
   }
-  blocks.push(textBlock(`${POLICY_OPEN}${TOOL_POLICY_TEXT}${POLICY_CLOSE}`))
+  blocks.push(textBlock(`${POLICY_OPEN}${buildToolPolicyText({ enableNativeImageGeneration })}${POLICY_CLOSE}`))
   const signatures = renderToolSignatures(tools)
   if (signatures) blocks.push(textBlock(`${SIGNATURES_OPEN}${signatures}${SIGNATURES_CLOSE}`))
   return blocks
@@ -2597,9 +2639,9 @@ export async function buildFullPrompt(
   system: string | undefined,
   messages: readonly RequestMessage[],
   tools: readonly ToolSchema[],
-  options: FullPromptOptions,
+  options: FullPromptOptions & { readonly enableNativeImageGeneration?: boolean },
 ): Promise<ContentBlock[]> {
-  const content = buildHeaderBlocks(system, tools)
+  const content = buildHeaderBlocks(system, tools, options.enableNativeImageGeneration)
   const latestTaskIdx = messages.findLastIndex(isUserTaskInput)
   const latestCompactionIdx = messages.findLastIndex(isCompactionSummary)
   const compactedMidTurn = latestCompactionIdx >= 0

@@ -23,25 +23,34 @@ import {
   describePermissionRequest,
   extractAutoReviewMeta,
   isBridgeMcpToolCallUpdate,
+  matchNativeImageGeneration,
   matchOffloadedMediaRead,
   parsePermissionHandoff,
 } from './permission.js'
-import type { AutoReviewDiagnostic, PermissionDiagnostic } from './permission.js'
+import type { AutoReviewDiagnostic, NativeImageGenerationMatch, PermissionDiagnostic } from './permission.js'
+import {
+  AGY_TURN_ERROR,
+  AGY_TURN_UNEXPECTED,
+  classifyUpstreamErrorNotice,
+  describeUpstreamErrorNotice,
+  isModelNotFoundErrorText,
+  mayStillBecomeUpstreamErrorNotice,
+} from './upstream-errors.js'
+
+export {
+  AGY_TURN_ERROR,
+  AGY_TURN_UNEXPECTED,
+  classifyUpstreamErrorNotice,
+  describeUpstreamErrorNotice,
+  isModelNotFoundErrorText,
+  mayStillBecomeUpstreamErrorNotice,
+}
+
+export type TurnPhase = 'idle' | 'streaming' | 'awaiting-tools' | 'settled' | 'terminated'
 import { inspectToolArguments, safeKeyNames } from './tool-args.js'
 import { TurnUsageAccounting } from './usage-accounting.js'
 import type { TurnUsageAccountingOptions } from './usage-accounting.js'
 
-export const AGY_TURN_ERROR = {
-  NATIVE_ACTIVITY_REFUSED: 'AGY_NATIVE_ACTIVITY_REFUSED',
-  ABORTED: 'AGY_ABORTED',
-  REFUSED: 'AGY_AGENT_REFUSED',
-  NO_PENDING_TOOL_CALL: 'AGY_NO_PENDING_TOOL_CALL',
-  EMPTY_RESPONSE: 'AGY_EMPTY_RESPONSE',
-  UPSTREAM_ERROR_NOTICE: 'AGY_UPSTREAM_ERROR_NOTICE',
-  RECOVERY_DISPATCH_REFUSED: 'AGY_RECOVERY_DISPATCH_REFUSED',
-  /** 与 DSH `@deepseek-ai/dsh-llm` 的 `QUOTA_EXCEEDED_CODE` 对齐（不在默认重试集合中，且立即触发 `agent/error` disarm `/goal`）。 */
-  QUOTA: 'QUOTA',
-} as const
 
 /**
  * [antigravity-acp team 2026-12-09 -06:00] 工具回包后自动续接被禁止派发宿主工具时的统一失败。
@@ -60,7 +69,6 @@ const recoveryDispatchFailure = {
   message: '工具回包后的自动续接无法确认这是新的业务操作，本次调用未派发。请先核对先前结果；若确需新操作，请发起新的明确请求。',
 }
 
-export const AGY_TURN_UNEXPECTED = 'AGY_UNEXPECTED'
 
 type FinishChunk = Extract<StreamChunk, { type: 'finish' }>
 
@@ -84,6 +92,8 @@ export interface PromptTurnOptions {
   recoveryReplyOnly?: boolean
   /** 当前账号允许的 `brain` 根目录（Issue #13 落盘图片只读白名单锁死用）。 */
   allowedBrainRoots?: readonly string[]
+  enableNativeImageGeneration?: boolean
+  workspaceCwd?: string
   usage?: TurnUsageAccountingOptions
   onConfigOptions?(options: readonly SessionConfigOption[]): void
   onUsageUpdate?(size: number | undefined, used: number | undefined): void
@@ -94,6 +104,7 @@ export interface PromptTurnOptions {
   onPermissionDiagnostic?(diagnostic: PermissionDiagnostic): void
   onBridgePermission?(tool: string): void
   onOffloadedMediaPermission?(mediaPath: string): void
+  onNativeImageGenerationPermission?(match: NativeImageGenerationMatch): void
   onArgumentIssues?(info: { tool: string; missing: string[]; unknown: string[]; unknownCount: number }): void
 }
 
@@ -107,6 +118,8 @@ export class PromptTurn {
   readonly #parkSettleMs: number
   readonly #oneShot: boolean
   readonly #allowedBrainRoots: readonly string[]
+  readonly #enableNativeImageGeneration: boolean
+  readonly #workspaceCwd: string | undefined
   readonly #queue: StreamChunk[] = []
   #waiters: Array<() => void> = []
   readonly #parked: BridgeParkedCall[] = []
@@ -154,6 +167,7 @@ export class PromptTurn {
   #recoveryReplyOnly = false
   #recoveryDispatchRefused = false
   #hasDeliveredImage = false
+  #hasGeneratedImage = false
   #stepToolCallSeen = false
   readonly #stepToolCallIds = new Set<string>()
   readonly #priorStepToolCallIds = new Set<string>()
@@ -162,7 +176,7 @@ export class PromptTurn {
   #deferred: Array<{ kind: 'call'; call: BridgeParkedCall } | { kind: 'update'; update: SessionUpdate }> = []
   readonly #callbacks: Pick<
     PromptTurnOptions,
-    'onConfigOptions' | 'onUsageUpdate' | 'onTerminate' | 'onPromptSettled' | 'onNativeRefusal' | 'onNativeAutoApproved' | 'onPermissionDiagnostic' | 'onBridgePermission' | 'onOffloadedMediaPermission' | 'onArgumentIssues'
+    'onConfigOptions' | 'onUsageUpdate' | 'onTerminate' | 'onPromptSettled' | 'onNativeRefusal' | 'onNativeAutoApproved' | 'onPermissionDiagnostic' | 'onBridgePermission' | 'onOffloadedMediaPermission' | 'onNativeImageGenerationPermission' | 'onArgumentIssues'
   >
 
   constructor(sessionId: string, options: PromptTurnOptions) {
@@ -176,10 +190,17 @@ export class PromptTurn {
     this.#oneShot = options.oneShot === true
     this.#recoveryReplyOnly = options.recoveryReplyOnly === true
     this.#allowedBrainRoots = options.allowedBrainRoots ?? []
+    this.#enableNativeImageGeneration = options.enableNativeImageGeneration === true
+    this.#workspaceCwd = options.workspaceCwd
     this.#usage = new TurnUsageAccounting(options.usage)
     this.#callbacks = options
   }
 
+  get phase(): TurnPhase {
+    if (this.#terminated) return 'terminated'
+    if (this.#roundEnded) return this.#promptSettled ? 'settled' : 'awaiting-tools'
+    return this.#promptStarted ? 'streaming' : 'idle'
+  }
   get promptSettled(): boolean { return this.#promptSettled }
   get promptStarted(): boolean { return this.#promptStarted }
   get roundEnded(): boolean { return this.#roundEnded }
@@ -254,10 +275,26 @@ export class PromptTurn {
       this.#callbacks.onBridgePermission?.(handoff.name)
       return { outcome: { outcome: 'selected', optionId: allowance.optionId } }
     }
+    const nativeImageGen = allowance
+      ? matchNativeImageGeneration(request, {
+          sessionId: this.sessionId,
+          enabled: this.#enableNativeImageGeneration,
+          ...(this.#workspaceCwd !== undefined ? { cwd: this.#workspaceCwd } : {}),
+          allowedBrainRoots: this.#allowedBrainRoots,
+        })
+      : undefined
+    if (nativeImageGen && allowance) {
+      if (this.#permissionIds.has(request.toolCall.toolCallId)) return { outcome: { outcome: 'cancelled' } }
+      this.#permissionIds.add(request.toolCall.toolCallId)
+      this.#hasGeneratedImage = true
+      this.#callbacks.onNativeImageGenerationPermission?.(nativeImageGen)
+      return { outcome: { outcome: 'selected', optionId: allowance.optionId } }
+    }
     const offloadedMediaPath = allowance
       ? matchOffloadedMediaRead(request, {
           sessionId: this.sessionId,
           hasDeliveredImage: this.#hasDeliveredImage,
+          hasGeneratedImage: this.#hasGeneratedImage,
           allowedBrainRoots: this.#allowedBrainRoots,
         })
       : undefined
@@ -660,7 +697,6 @@ export class PromptTurn {
           if (
             autoReview
             && !isBridgeMcpToolCallUpdate(update, BRIDGE_MCP_SERVER_NAME)
-            && autoReview.escalated !== true
             && !/(escalat|ask|deny|reject)/i.test(autoReview.decision ?? '')
           ) {
             const toolName = 'name' in update && typeof update.name === 'string'
@@ -783,29 +819,6 @@ export class PromptTurn {
   }
 }
 
-const MODEL_NOT_FOUND_BANNER_PREFIX = 'the requested model was not found, or your project does not have access to it.'
-const MAX_BUFFERED_NOTICE_CHARS = 600
-
-export function mayStillBecomeUpstreamErrorNotice(text: string, toolCallSeen: boolean): boolean {
-  // [antigravity-acp team 2026-12-09 -06:00] 按 80c79f9 恢复整段缓冲的全部判断条件（见 `#pendingNoticeText`）。
-  // 1.3.14-team.1 快照把这里改成「只看首段」，于是执行器横幅带着 CLI 自己的重试尾行到达时首段就被放行，
-  // 正文污染且失去透明重试；现代码只在 ≤600 字符的单行通告前缀上停住。
-  if (toolCallSeen) return false
-  const trimmedStart = text.replace(/^\s+/, '')
-  if (trimmedStart.length === 0) return text.length <= MAX_BUFFERED_NOTICE_CHARS
-  if (text.length > MAX_BUFFERED_NOTICE_CHARS) return false
-  // An executor banner may carry the CLI's own retry trailer on later lines (see
-  // EXECUTOR_TRAILER); keep holding while every later line is still a prefix of it.
-  if (/^⚠\s+agent executor error\s*:/i.test(trimmedStart)) {
-    return trimmedStart.split(/\r?\n/).slice(1).every((line) => line.trim() === '' || mayStillBeExecutorTrailer(line))
-  }
-  if (/\r?\n\s*\S/.test(trimmedStart)) return false
-  if (trimmedStart.startsWith('⚠')) return true
-  const lower = trimmedStart.toLowerCase()
-  return MODEL_NOT_FOUND_BANNER_PREFIX.startsWith(lower)
-    || lower.startsWith(MODEL_NOT_FOUND_BANNER_PREFIX)
-}
-
 export function isRetryableUpstreamErrorNotice(text: string): boolean {
   const notice = text.trim()
   const direct = /^⚠\s+([A-Z][A-Z0-9_]*)\s+\(code\s+(\d{3})\)\s*:\s*([^\r\n]*)$/.exec(notice)
@@ -821,144 +834,6 @@ export function isRetryableUpstreamErrorNotice(text: string): boolean {
   if (code === '503') return normalized === 'UNAVAILABLE' || normalized === 'SERVICEUNAVAILABLE'
   if (code === '504') return normalized === 'DEADLINEEXCEEDED' || normalized === 'GATEWAYTIMEOUT'
   return false
-}
-
-const EXECUTOR_TRAILER = /^Output retries exhausted after \d+ attempts?\.?$/i
-const EXECUTOR_TRAILER_PREFIX = 'output retries exhausted after '
-
-/**
- * [antigravity-acp team 2026-12-09 -06:00] 只接受 CLI 自己那条精确的重试尾行作为执行器横幅的后续。
- *
- * 现象：Carbon 一步以 reasoning + 仅 `⚠ agent executor error: generating and executing: A response attempt
- * was discarded due to an unspecified provider stop reason` 与第二行 `Output retries exhausted after 4
- * attempts` 结束，DSH 把该步记成已完成。证据：session sb-580ede98 seq 1628（text 块正是该横幅，finish 为
- * `stop`，turn/end 为 `completed`）。单行执行器正则拒了尾行，缓冲逻辑于是把整段当正文放行——1.3.14-team.1
- * 快照整合把这段判断连同缓冲一起丢了。选择：只在这条精确尾行（或它仍是前缀）出现时继续扣住；任何别的第二行
- * 都还是真实回复。验证：探针 `turn-executor-trailer`（单块与切片两例）在 80c79f9 通过、BASE 与快照失败。
- * 登记为 claims #50；仅离线回归。
- */
-function mayStillBeExecutorTrailer(line: string): boolean {
-  const lower = line.trim().toLowerCase()
-  if (EXECUTOR_TRAILER_PREFIX.startsWith(lower)) return true
-  if (!lower.startsWith(EXECUTOR_TRAILER_PREFIX)) return false
-  const rest = /^\d+(.*)$/.exec(lower.slice(EXECUTOR_TRAILER_PREFIX.length))?.[1]
-  return rest !== undefined && (' attempts.'.startsWith(rest) || ' attempt.'.startsWith(rest))
-}
-
-export function isModelNotFoundErrorText(text: string): boolean {
-  return /unknown model key\s+\S+\s*:\s*model not found|Unknown model ID\b/i.test(text)
-}
-
-function clipNoticeDetail(raw: string): string {
-  const trimmed = raw.trim()
-  return trimmed.length > 200 ? `${trimmed.slice(0, 200)}…` : trimmed
-}
-
-/**
- * 识别 `agy acp` 的 `sendStepUpdatesForGen` 以 `\n⚠ %s\n` 正文 + `stopReason: "end_turn"`
- * 透出的上游错误通告，返回结构化 `LlmFailure`：
- * - 额度/积分耗尽类通告统一归类到 DSH 标准 `QUOTA` 码（不触发默认重试，且立刻经 `agent/error` disarm `/goal`）；
- * - 验证、封禁/账单、模型不可用、执行器报错、高流量过载及标准 `STATUS (code NNN):` 通告归类到 `AGY_UPSTREAM_ERROR_NOTICE`。
- */
-export function classifyUpstreamErrorNotice(text: string, toolCallSeen: boolean): LlmFailure | undefined {
-  if (toolCallSeen) return undefined
-  const trimmed = text.trim()
-  if (/^\s*⚠\s*Verification Required\s*$/i.test(text)) {
-    return {
-      code: AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE,
-      message: '上游返回了「⚠ Verification Required」，当前 Google 账号需要完成验证后才能继续对话；请在设置页点击刷新额度获取验证链接，或直接在浏览器完成账号验证后重试',
-    }
-  }
-  // [antigravity-acp team 2026-12-14 -06:00] 现象：上游返回单行周/5小时三方或个人额度耗尽横幅
-  // `⚠ Third-party quota reached. ... Resets in 160h37m52s.`（可带首尾换行）时，上游 1.3.21 的
-  // `fiveHourMatch`/`quotaExplicitMatch`/`genericQuotaMatch` 仍漏判 `Weekly third-party usage limit reached...`，
-  // 且外层消费者 `@local/dsh-codex-accounts`（`antigravity-account-provider.js:561-564`）依赖
-  // `code === 'AGY_UPSTREAM_ERROR_NOTICE'` + 完整原始横幅（含 `Resets in ...`）执行 `normalizeQuotaNotice`、
-  // 锁定耗尽额度池并触发多线路自动故障切换后自行转为 `QUOTA`。选择：对命中 `quotaNoticeRe` 的单行额度/用量上限横幅
-  // 保持返回 `AGY_UPSTREAM_ERROR_NOTICE` 并完整透传 `trimmed`；其余积分耗尽（`you have exhausted your quota` /
-  // `out of ai credits` 等）继续走上游 1.3.21 的 `QUOTA` 分支。验证：临时探针 `p2-turn-notices-and-retry` 通过。
-  const quotaNoticeRe = /^⚠\s*(?:Individual quota reached\b|(?:(?:\d+[- ](?:hour|day|week)s?|weekly|daily|monthly)\s+)?(?:third[- ]party\s+)?(?:usage limit reached|quota (?:reached|exceeded|exhausted|limit reached))\b)[^\r\n]*$/i
-  if (!/[\r\n]/.test(trimmed) && quotaNoticeRe.test(trimmed)) {
-    return {
-      code: AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE,
-      message: `上游返回了「${trimmed}」，当前模型已触及额度上限；请稍后重试或切换其它模型`,
-    }
-  }
-  const quotaExplicitMatch = /^\s*⚠\s*((?:individual\s+quota\s+reached|(?:model\s+)?(?:quota|usage)\s+limit\s+reached|you\s+have\s+exhausted\s+your\s+quota|out\s+of\s+ai\s+credits|organization\s+prepaid\s+ai\s+credits\b)[^\n]*?)\s*$/i.exec(text)
-  if (quotaExplicitMatch !== null) {
-    const detail = clipNoticeDetail(quotaExplicitMatch[1] ?? '')
-    return {
-      code: AGY_TURN_ERROR.QUOTA,
-      message: `上游返回了额度耗尽通告（${detail}），当前账号或模型可用额度已耗尽；请等待重置、切换其它模型或升级套餐后再继续`,
-    }
-  }
-  if (/^\s*⚠?\s*The requested model was not found,\s*or your project does not have access to it\.?\s*$/i.test(text)) {
-    return {
-      code: AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE,
-      message: '上游返回了模型不可用错误（The requested model was not found, or your project does not have access to it）：当前账号或项目无法访问所选模型，请刷新模型目录或切换其它模型',
-    }
-  }
-  const billingOrSuspendedMatch = /^\s*⚠\s+([^\n]*(?:account\s+(?:has been\s+)?(?:suspended|disabled)|billing|terms of service|appeal)[^\n]*)$/im.exec(text)
-  if (billingOrSuspendedMatch !== null) {
-    const detail = clipNoticeDetail(billingOrSuspendedMatch[1] ?? '')
-    return {
-      code: AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE,
-      message: `上游返回了账号/账单拦截通告（HTTP 403）：${detail}。请按上游提示核实账号状态或账单设置后重试`,
-    }
-  }
-  const executorMatch = /^\s*⚠\s+agent executor error\s*:\s*([^\n]+?)\s*(?:\r?\n\s*([^\n]+?)\s*)?$/i.exec(text)
-  if (executorMatch !== null && (executorMatch[2] === undefined || EXECUTOR_TRAILER.test(executorMatch[2]))) {
-    const rawDetail = executorMatch[1] ?? ''
-    const detail = clipNoticeDetail(rawDetail)
-    if (isModelNotFoundErrorText(rawDetail)) {
-      return {
-        code: AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE,
-        message: `上游执行器报错（${detail}）：常驻 ACP 进程的模型目录缓存短暂缺失当前模型，本步未产生有效回复；请稍后重试或新开会话`,
-      }
-    }
-    return {
-      code: AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE,
-      message: `上游执行器报错并结束了本轮，正文只有这条通告：${detail}`
-        + ' 上游失败被 agent 当成正文返回，本轮没有任何产出；请稍后重试',
-    }
-  }
-  const statusMatch = /^\s*⚠\s+([A-Z][A-Z0-9_]*)\s+\(code\s+(\d{3})\)\s*:\s*([^\n]*?)\s*$/.exec(text)
-  if (statusMatch !== null) {
-    const status = statusMatch[1] ?? ''
-    const code = statusMatch[2] ?? ''
-    const rawDetail = statusMatch[3] ?? ''
-    const detail = clipNoticeDetail(rawDetail)
-    const isQuotaStatus = status === 'RESOURCE_EXHAUSTED'
-      && /\b(?:quota|usage\s+limit|ai\s+credits?|resets?\s+in)\b/i.test(rawDetail)
-    return {
-      code: isQuotaStatus ? AGY_TURN_ERROR.QUOTA : AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE,
-      message: `上游以 ${status} (HTTP ${code}) 结束了本轮，正文只有这条通告：${detail}`
-        + ' 上游失败被 agent 当成正文返回，本轮没有任何产出；先检查本轮注入的指令或稍后重试',
-    }
-  }
-  // 泛化单行 `⚠ ...` 额度/积分耗尽兜底（防上游调整文案再次漏判导致 /goal 死循环空转）
-  const genericQuotaMatch = /^\s*⚠\s+([^\n]*(?:\b(?:quota|ai\s+credits?)\b[^\n]*(?:reached|exhausted|exceeded|empty|depleted|resets?\s+in)|\b(?:reached|exhausted|exceeded)\b[^\n]*\b(?:quota|usage\s+limit|ai\s+credits?)\b)[^\n]*?)\s*$/i.exec(text)
-  if (genericQuotaMatch !== null) {
-    const detail = clipNoticeDetail(genericQuotaMatch[1] ?? '')
-    return {
-      code: AGY_TURN_ERROR.QUOTA,
-      message: `上游返回了额度耗尽通告（${detail}），当前账号或模型可用额度已耗尽；请等待重置、切换其它模型或升级套餐后再继续`,
-    }
-  }
-  // 单行 `⚠ ...` 高流量/服务过载通告
-  const overloadMatch = /^\s*⚠\s+([^\n]*(?:experiencing\s+high\s+traffic|temporarily\s+unavailable|servers?\s+(?:are\s+)?overloaded)[^\n]*?)\s*$/i.exec(text)
-  if (overloadMatch !== null) {
-    const detail = clipNoticeDetail(overloadMatch[1] ?? '')
-    return {
-      code: AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE,
-      message: `上游返回了服务繁忙/过载通告（${detail}），本轮未产生有效回复；请稍后重试`,
-    }
-  }
-  return undefined
-}
-
-export function describeUpstreamErrorNotice(text: string, toolCallSeen: boolean): string | undefined {
-  return classifyUpstreamErrorNotice(text, toolCallSeen)?.message
 }
 
 function readErrorCode(error: unknown): string {

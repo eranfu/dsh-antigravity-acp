@@ -27,7 +27,7 @@ import type { AgentLink, AgentLinkHandlers } from '../protocol/agent-link.js'
 import { McpToolBridge } from '../bridge/mcp-bridge.js'
 import type { BridgeToolResult, OtelBridgeConfig, OtelUsageSample } from '../bridge/mcp-bridge.js'
 import { PROVIDER_ID } from '../shared/rpc-contract.js'
-import { registerHostLlmError, throwIfAborted, withAbort } from '../runtime/abort.js'
+import { createAgyLlmError, registerHostLlmError, throwIfAborted, withAbort } from '../runtime/abort.js'
 import type { CatalogStore } from './catalog-store.js'
 import type { ResolvedAccount } from '../accounts/types.js'
 import { AGY_ROUTING_ERROR, applySessionSelection, selectionNeedsUpdate } from './model-router.js'
@@ -94,7 +94,7 @@ export interface AntigravityAdapterOptions {
   getLink: (handlers: AgentLinkHandlers, signal?: AbortSignal, account?: ResolvedAccount) => Promise<AgentLink>
   recycleLink: (link: AgentLink) => Promise<void>
   /** 优雅退位指定污染链路（不中断同进程其它在途并发对话），下一次 `getLink` 冷启新进程。 */
-  retireLink?: (link: AgentLink) => Promise<boolean | void>
+  retireLink?: (link: AgentLink) => Promise<boolean | undefined>
   /** 同一 `(account, model)` 触发进程退位自愈的最小冷却间隔（毫秒，默认 60s，防真下线模型死循环重启）。 */
   modelRecoveryCooldownMs?: number
   resolveAccount?: () => AdapterAccountRef
@@ -131,6 +131,7 @@ export interface AntigravityAdapterOptions {
     idleRecycleMs?: number
     promptTimeoutMs?: number
     bridgeParkSettleMs?: number
+    enableNativeImageGeneration?: boolean
   }
   readImage?: ImageReader
   canReadImages?: () => boolean
@@ -148,7 +149,7 @@ interface InflightDiscovery {
   waiters: number
 }
 
-export class AntigravityAcpAdapter extends LlmAdapter {
+export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable {
   readonly #bridge: McpToolBridge
   readonly #catalog: CatalogStore
   readonly #coordinator: SessionCoordinator
@@ -357,7 +358,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     // 既有离线套件保持通过；macOS 在线多代热更新未实机观测。
     const plan = this.#planRetiredHandoff(key, active, options, accountId, accountDir, revision)
     if (!plan.allow) {
-      throw new LlmError('无法验证热更新前挂起回合的账号或工具结果。', AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
+      throw createAgyLlmError('无法验证热更新前挂起回合的账号或工具结果。', AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
     }
     this.#options.log?.info(
       `antigravity-acp: 热更新排空期间输入已偏离挂起回合（${plan.reason}），安全终止旧回合并移交新实例接管`,
@@ -503,7 +504,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
 
   /** 显式拉取 ACP 模型目录（不发任何聊天 prompt）。 */
   async discoverModels(signal?: AbortSignal): Promise<readonly LlmModelInfo[]> {
-    if (this.#disposed) throw new LlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
+    if (this.#disposed) throw createAgyLlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
     throwIfAborted(signal)
     const account = this.#options.resolveAccount?.()
     const accountKey = `${account?.id ?? ''}:${account?.revision ?? 0}`
@@ -538,14 +539,14 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     accountKey: string,
     signal: AbortSignal,
   ): Promise<readonly LlmModelInfo[]> {
-    if (this.#disposed) throw new LlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
+    if (this.#disposed) throw createAgyLlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
     this.#clearIdleTimer()
     const link = await this.#options.getLink(this.#handlers, signal)
     this.#observeLink(link)
     this.#registry.retainLinkStream(link)
     try {
       throwIfAborted(signal)
-      if (this.#disposed) throw new LlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
+      if (this.#disposed) throw createAgyLlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
       const session = await link.newSession({
         cwd: this.#cwd,
         mcpServers: [],
@@ -610,12 +611,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
 
   async *#continueWithResults(active: ActiveConversation, options: GenerateOptions, images: ImageContentOptions): AsyncGenerator<StreamChunk> {
     const key = reusableSessionKey(options)
-    if (!key) throw new LlmError('热更新挂起会话缺少 DSH 会话键', 'AGY_UNEXPECTED')
+    if (!key) throw createAgyLlmError('热更新挂起会话缺少 DSH 会话键', 'AGY_UNEXPECTED')
     const tail = active.continuation.extractTrailingToolBatch(options.messages).toolResults
     // 退休实例返回的是惰性流；取得会话锁后才消费。等待期间已结算的批次不得再次派发。
     if (this.#registry.getByKey(key) !== active || active.turn.terminated || active.turn.promptSettled
       || !matchesParkedCalls(active.turn, tail, this.#bridge) || !active.continuation.accepts(options, tail.length)) {
-      throw new LlmError('热更新前挂起回合已变化，未重复派发工具结果。', AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
+      throw createAgyLlmError('热更新前挂起回合已变化，未重复派发工具结果。', AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
     }
     const midTurnHostMessages = active.continuation.collectMidTurnHostMessages(options, tail.length)
     rotateContinuation(active, options)
@@ -701,6 +702,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     }
   }
 
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.dispose()
+  }
+
   async dispose(): Promise<void> {
     if (this.#disposed) return
     this.#disposed = true
@@ -735,7 +740,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   /* ── 核心回合编排 ────────────────────────────────────────────────── */
 
   async *#streamSerialized(lockKey: string, options: GenerateOptions, round: RoundAccount): AsyncGenerator<StreamChunk> {
-    if (this.#disposed) throw new LlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
+    if (this.#disposed) throw createAgyLlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
 
     const existing = this.#registry.getByKey(lockKey)
     if (existing) {
@@ -754,7 +759,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         if (existing.turn.awaitingToolResults) {
           const plan = this.#planRetiredHandoff(lockKey, existing, options, round.account.id, round.account.dir, round.account.revision)
           if (!plan.allow) {
-            throw new LlmError('无法验证挂起回合的账号或工具结果。', AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
+            throw createAgyLlmError('无法验证挂起回合的账号或工具结果。', AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
           }
           if (plan.resetFresh) options = this.#applyRetiredReset(options, plan.reason)
         }
@@ -839,10 +844,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         log: this.#options.log,
       })
       if (decision.kind === 'unrecoverable') {
-        throw new LlmError(
-          `无法接上原 ACP 会话（${decision.reason}）。请新开一个会话后再试。`,
-          AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE,
-        )
+        throw createAgyLlmError(`无法接上原 ACP 会话（${decision.reason}）。请新开一个会话后再试。`, AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
       }
       // [dsh-bundle-antigravity-acp 2026-12-10 -06:00] #31 和缓存客户端回归：两次完整 prompt 之间工具变化时，
       // 无独立 GET SSE 的客户端收不到带外目录更新。只在通过历史/账号校验的空闲会话发生目录漂移时重新登记；
@@ -1366,7 +1368,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       if (live) await withAbort(this.#coordinator.markInFlightBeforePrompt(live), options.signal)
       if (this.#disposed) {
         turn.failUnload('Antigravity ACP adapter 已卸载')
-        throw new LlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
+        throw createAgyLlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
       }
 
       this.#options.log?.info(
@@ -1482,7 +1484,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           live.inFlight = true
           void this.#coordinator.markInFlight(live)
         }
-        throw new LlmError('旧 ACP 工具回合已结束，未派发本次回包，请重试以验证并接续。', AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
+        throw createAgyLlmError('旧 ACP 工具回合已结束，未派发本次回包，请重试以验证并接续。', AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
       }
       turn.resume(options.signal)
       await turn.deliverToolResults(results)

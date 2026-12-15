@@ -10,7 +10,10 @@
  *   或误触发长会话全量冷重放（进而撞上上游 429）。
  */
 import { createHash } from 'node:crypto'
-import type { ContentBlock, GenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, GenerateOptions as LlmGenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
+import { isTurnDriverRequest } from './transcript.js'
+
+type GenerateOptions = LlmGenerateOptions<string>
 
 export const ROUTE_FINGERPRINT_VERSION = 3
 
@@ -25,6 +28,22 @@ export function messageId(message: RequestMessage): string {
 export function messageSourceKind(message: RequestMessage): string | undefined {
   const source = (message as { readonly source?: { readonly kind?: unknown } }).source
   return source && typeof source.kind === 'string' ? source.kind : undefined
+}
+
+export function messageSourceForm(message: RequestMessage): string | undefined {
+  const source = (message as { readonly source?: { readonly form?: unknown } }).source
+  return typeof source?.form === 'string' && source.form.trim() !== '' ? source.form.trim() : undefined
+}
+
+const RETIRABLE_USER_CONTEXT_FORMS = new Set(['notice', 'snapshot'])
+
+export function isRetirableInjectedMessage(message: RequestMessage): boolean {
+  if (message.role === 'developer') return true
+  if (message.role !== 'user') return false
+  if (isTurnDriverRequest(message)) return false
+  if (messageSourceKind(message) === 'compact-checkpoint') return false
+  const form = messageSourceForm(message)
+  return form !== undefined && RETIRABLE_USER_CONTEXT_FORMS.has(form)
 }
 
 /**
@@ -222,6 +241,12 @@ export function routeSystemFingerprint(
 }
 
 /** 仅用于诊断日志：汇总 `messages` 中所有 `role === 'system'` 消息的内容摘要。 */
+export function toolsDigest(tools: GenerateOptions['tools'] | undefined): string {
+  return createHash('sha256')
+    .update(stableJson([...(tools ?? [])].sort((a, b) => a.name.localeCompare(b.name))))
+    .digest('hex')
+}
+
 export function systemMessagesDigest(messages: readonly RequestMessage[]): string {
   return createHash('sha256').update(stableJson(
     messages.filter((message) => message.role === 'system').map((message) => message.content),
@@ -394,7 +419,7 @@ export function prefixMatches(messages: readonly RequestMessage[], sentCount: nu
 
 /** 提取排除 `role === 'developer'` 后的对话主干消息（`system / user / assistant / tool`）。 */
 export function coreMessages(messages: readonly RequestMessage[]): RequestMessage[] {
-  return messages.filter((message) => message.role !== 'developer')
+  return messages.filter((message) => !isRetirableInjectedMessage(message))
 }
 
 /** 计算对话主干（排除 `role === 'developer'`）的前缀哈希。 */
@@ -422,7 +447,7 @@ export function developerDigest(message: RequestMessage): string {
 export function developerMessageDigests(messages: readonly RequestMessage[]): string[] {
   const digests: string[] = []
   for (const message of messages) {
-    if (message.role === 'developer') digests.push(developerDigest(message))
+    if (isRetirableInjectedMessage(message)) digests.push(developerDigest(message))
   }
   return digests
 }
@@ -444,7 +469,7 @@ function resolveCoreOffset(
   const coreIndices: number[] = []
   for (let index = 0; index < messages.length; index += 1) {
     const message = messages[index]!
-    if (message.role !== 'developer') {
+    if (!isRetirableInjectedMessage(message)) {
       currentCore.push(message)
       coreIndices.push(index)
     }
@@ -459,7 +484,7 @@ function resolveCoreOffset(
   // 校验历史主干区间 [0 .. lastCoreIdx] 内的 developer 消息必须是原已发序列的严格有序子序列
   for (let index = 0; index <= lastCoreIdx; index += 1) {
     const message = messages[index]!
-    if (message.role !== 'developer') continue
+    if (!isRetirableInjectedMessage(message)) continue
     const digest = developerDigest(message)
     const found = known.indexOf(digest, knownCursor)
     if (found < 0) return undefined
@@ -470,7 +495,7 @@ function resolveCoreOffset(
   let deltaStartIndex = lastCoreIdx + 1
   while (deltaStartIndex < messages.length) {
     const message = messages[deltaStartIndex]!
-    if (message.role !== 'developer') break
+    if (!isRetirableInjectedMessage(message)) break
     const digest = developerDigest(message)
     const found = known.indexOf(digest, knownCursor)
     if (found < 0) break
@@ -538,13 +563,13 @@ export function resolveAlignedPrefixOffset(
         msgIdx += 1
         continue
       }
-      if (sentMsg.role === 'developer') {
+      if (isRetirableInjectedMessage(sentMsg)) {
         sentIdx += 1
         continue
       }
       return undefined
     }
-    while (sentIdx < record.sentMessages.length && record.sentMessages[sentIdx]!.role === 'developer') {
+    while (sentIdx < record.sentMessages.length && isRetirableInjectedMessage(record.sentMessages[sentIdx]!)) {
       sentIdx += 1
     }
     if (sentIdx < record.sentMessages.length) return undefined
@@ -594,7 +619,7 @@ export function isVerifiedSentPrefix(
       sentIdx += 1
       continue
     }
-    if (sentMsg.role === 'developer') {
+    if (isRetirableInjectedMessage(sentMsg)) {
       sentIdx += 1
       continue
     }

@@ -4,104 +4,112 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
-## 1.3.23-team.1 · 2026-12-15
+## 2.2.1 · 2026-12-15（适配 dsh-provider-ui@1.1.2）
 
-- **真实合并上游 `1.3.21`–`1.3.23`（DSH `0.2.x` 兼容线最高版）**：合入上游 `agy 1.5.30` CLI 设置隔离（`--cli_dir_name dsh-bridge`）、`resetPending: true` 跨重启防死锁占位（#23）、512K 上下文窗口封顶（#22）、`showComposerQuota` 热更新开关（PR #24）及 `classifyUpstreamErrorNotice` 补充额度/过载分类（#21）；同时保留团队全量改动（含 `1.3.20-team.16` 及之前冷重放 `spillStore` 与 PTC 系统消息软上限、无常驻测试、移除 `usesTools` 双稳定 MCP 入口、与 `@local/dsh-codex-accounts` 协同的 `AGY_UPSTREAM_ERROR_NOTICE` 额度横幅透传，以及 `inFlight` 伪造工具结果校验优先于 `resetPending`）。
+- 将构建期依赖 `dsh-provider-ui` 从 `^1.1.1` 升级到 `^1.1.2`。
+- 适配新版 `ComposerQuotaPill` 的 `miniBars` 内联迷你进度条（[src/client/quota-view.tsx](../src/client/quota-view.tsx)）：将当前模型组各额度桶（百分比桶、次数桶与禁用桶）映射为药丸内嵌进度条，并在 `unavailable` 态下隐藏进度条。
+- 同步客户端源码注释、开发文档与测试版本引用，补充多桶 `miniBars` 渲染及 `dist/client.js` 打包冒烟断言。
+- 验证：`npm run check` 全绿（22 个测试文件，281 passed / 4 skipped）。
 
-## 1.3.20-team.15 · 2026-12-15
+## 2.2.0 · 2026-12-15（原生 Nano Banana 生图开关、瞬态注入退役复用修复与 PreToolUse 超时加固）
 
-- **修复：冷重放原落盘路径剥离含 `offset/limit` 斜杠的检索尾句，并修正 `cold-replay-history.txt` 1-based 行号目录首尾偏移**（[src/session/transcript.ts](../src/session/transcript.ts)）：
-  - 原因：(1) `@deepseek-ai/dsh-spill-policy` 与搜索工具生成的落盘通知形如 `(... Full ... result stored at: <locator>. Use read with offset/limit, or grep this path to search within it.)`，尾句 `offset/limit` 中的 `/` 落在 `. Use read with ` 之后，导致 `1.3.20-team.14` 从最后一个路径分隔符向后寻找 `. ` 时跳过分隔点，把 `. Use read with offset/limit...` 误拼入 `origSpill.locator`（Windows 与 macOS 共现）；(2) `buildColdReplaySpillDocument` 计算首节 1-based 起始行 `cursor` 时少计了目录后分隔空行的 `+1` 偏移，导致 `#M<idx>` `Lx-Ly` 整体早移 1 行（首行落在前置空行、末行少覆盖正文最后 1 行）。
-  - 现在：(1) 按 Windows 盘符/UNC 反斜杠、`LocalSpillStore` `/session-<12hex>/` 安全编码目录与通用 POSIX `. Use (?:read|grep)` / 散文斜杠特征精确剥离 `. <retrievalHint>`，并兼容含点号、空格与平衡括号的用户目录（如 `J. R. Doe (Work)`）；(2) 以 `directoryEndLine = H + 2 + entries.length`、`cursor = directoryEndLine + 2` 精确对齐 1-based 节范围与省略目录区间提示，保证 `DSH read(offset=Lx, limit=Ly-Lx+1)` 完整覆盖节头至正文最后一行。
+- **新功能：支持按需启用 `agy` 内置 Nano Banana（`generate_image`）生图能力**（closes #25，[src/settings.ts](../src/settings.ts)、[src/runtime/custom-agent.ts](../src/runtime/custom-agent.ts)、[src/session/media-path-guard.ts](../src/session/media-path-guard.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[src/client/settings/AdvancedTab.tsx](../src/client/settings/AdvancedTab.tsx)、[docs/claims.md](claims.md) #67）：
+  - 新增配置项 `enableNativeImageGeneration`（默认 `false`，支持热更新并在设置页「高级」Tab 暴露开关），变更时通过 `retireIfRuntimeConfigChanged` 优雅退位旧托管 ACP 进程，零中断切换。
+  - 开启后在托管 CustomAgent `dsh-bridge` 中显式暴露 `generate_image` 并在 `<dsh-tool-policy>` 中同步告知入参规范；三层 fail-closed 门禁始终生效：`hooks.json` 为 `read_file|view_file|generate_image` 挂载 `PreToolUse` (`force_ask`)，`matchNativeImageGeneration` 严格校验开关、`!oneShot`、`Prompt`、`ImageName` 安全文件名、7 种 `AspectRatio` 白名单及 `ImagePaths`（≤3 张、`realpath` containment 仅限当前工作区或本会话 `brain/<sessionId>/` 内图片）；同回合批准生图后仅解锁当前会话根目录生成图片的只读查看。
+- **修复：容忍历史 `user` 瞬态 `notice`/`snapshot` 注入退役免触发冷重放**（fixes #26，[src/session/session-reuse.ts](../src/session/session-reuse.ts)、[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)）：
+  - 新增 `isRetirableInjectedMessage()`，在跨进程主干对齐、内存逐条对齐、压缩真前缀校验与步间工具续轮中，除 `role: 'developer'` 外一并放行 `!isTurnDriverRequest()`、非 `compact-checkpoint` 且 `source.form ∈ {'notice', 'snapshot'}` 的历史 `user` 注入消息（如 `dsh-world` 自动联想与闹钟状态快照）经空 `system/message` 原地退役，避免误判前缀变化触发 `reset-fresh` 与 150 KB 冷重放截断。
+  - 刻意保持 `form: 'recall'`（如停用/切换世界时撤回的记忆块）、`instructions`、`relay`、无 `form` 及真实用户/定时/IM/Webhook/子智能体消息锁在主干中，并继续严格拒绝改写旧内容与历史中间插项。
+- **加固与兼容（`agy 1.5.31`）**：
+  - 针对 `agy 1.5.25+`（`1.5.31` 二进制确认）将用户/工作区 `PreToolUse` hook 异常与超时改为 fail-open 的语义，把托管 `hooks.json` 的 `force-ask.mjs` / `deny-native.mjs` 超时上限由 `5s` 放宽至 `15s`（`MANAGED_PRE_TOOL_HOOK_TIMEOUT_SEC = 15`，[src/runtime/custom-agent.ts](../src/runtime/custom-agent.ts)），在极端高负载/冷启动抖动下避免误放行。
+  - 核验 `agy 1.5.30 → 1.5.31` 全量反编译变更，确认现有协议与隔离策略完全兼容。
+- **验证**：`npm run check` 全绿（`biome check` 114 文件 0 错、`tsc` 双配置 0 错、`dist/client.js` 构建通过、`vitest` 22/22 套件 280 passed / 4 skipped），并完成本机 `agy 1.5.31` 端到端真机回归验证（#26 瞬态通知退役后主干原位复用 + #25 `generate_image` 经 `PreToolUse` 与路径守卫放行并成功生图落盘）。
 
-## 1.3.20-team.14 · 2026-12-15
+## 2.1.4 · 2026-12-15（升级 dsh-provider-ui@1.1.1）
 
-- **功能与加固：冷重放接入 `ctx.spillStore` 会话私有落盘与防重放行号目录、纯文本 `user`/`developer` 去外层 JSON 转义，以及解除 `transcript.ts` 顶层宿主 peer 强运行时耦合**（[src/index.ts](../src/index.ts)、[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[src/runtime/abort.ts](../src/runtime/abort.ts)）：
-  - 原因：(1) 冷重放 150 KB 预算裁剪此前一刀切覆盖文本，既抹除了宿主 `@deepseek-ai/dsh-spill-policy` 与搜索工具已生成的 `stored at: <path>` 原落盘路径，又使未达 ~50 KB 阈值的中等工具输出与被裁历史请求无处按需回查，且通用省略文案缺少逐项工具名、参数摘要、结算终态与精确行号定位；(2) 纯文本 `user` / `developer` 消息仍包裹外层 `JSON.stringify` 产生约 8–15 KB 双重转义膨胀；(3) `src/session/transcript.ts` 与传递依赖 `src/runtime/abort.ts` 顶层静态值导入宿主 peer `@deepseek-ai/dsh-llm`（仅用于构造 `LlmError`），导致外部独立 Node 直接 `import` 实装 `dist/session/transcript.js` 必报 `ERR_MODULE_NOT_FOUND`；此外 `src/session/message-source.ts` 已无任何运行时引用。
-  - 现在：(1) `src/index.ts` 弱依赖注入 `spillStore`，通过 `(sessionId, sha256)` 幂等缓存（`releaseConversation` 与卸载时清理）向 `adapter.ts` 提供写入 `0700` 会话私有 `cold-replay-history.txt` 的 `spillText`（不放宽 `agy` 原生 `read_file` hook，不暴露原始 `.jsonl`）；(2) `src/session/transcript.ts` 无损保留既有 `stored at: <path>` 原落盘路径，将未预落盘的被裁消息与中等工具输出统一写入 `cold-replay-history.txt`（顶置不可信历史与磁盘漂移警告，转义 `</dsh-*>` 与 `</system-reminder>`，记录 1-based `#M<idx>` `Lx-Ly`），省略标记渲染包含实质请求摘要、行号及 `toolName + 参数摘要 + settled_ok/settled_error + [SETTLED — DO NOT REPLAY] + <locator> Lx-Ly` 的紧凑台账供 DSH `read(offset, limit)` 单次精确读取，`spillStore` 缺席或抛错平滑降级，全程仅操作投影副本零原地变异 `options.messages`（确保 N+1 轮 `SessionCoordinator` `sentHash` 100% 命中 `reuse`/`resume`），严格守住总长 `<= 150000B` 与未结算调用保护；(3) 无闭合 `<dsh-*>` 信封标签的纯文本 `user` / `developer` 消息去除外层 JSON 转义（严守 `claims.md` #39 主会话 `system` 不迁入 `_meta`），删除无引用的 `src/session/message-source.ts`；(4) `transcript.ts` 与 `abort.ts` 解除对 `@deepseek-ai/dsh-llm` 的顶层硬运行时耦合（宿主内由 `adapter.ts` 同步注册真实 `LlmError`，独立 Node 下平滑回退同名 `code` 错误实例）。
+- 将构建期依赖 `dsh-provider-ui` 从 `1.1.0` 升级到 `1.1.1`；新版的 `ModelList` 不再渲染模型 ID 小字行（`.dp2-model-row-id`）及对应样式。
+- 同步源码注释、测试与开发文档中的版本引用，并在客户端回归中确认模型列表不再显示模型 ID 行。
+- 验证：`npm run check` 全绿（22 个测试文件，276 passed / 4 skipped）。
 
-## 1.3.20-team.13 · 2026-12-15
+## 2.1.3 · 2026-12-15（精简设置页说明文字）
 
-- **修复：150 KB 预算裁剪按 `runtime-context` 快照分区优先级保护 `# 团队规则` 与 `team-continuation-anchor`、先省略本轮陈旧已结算步骤再节选最新快照，并严格保护未结算并行 `tool-call`**（[src/session/transcript.ts](../src/session/transcript.ts)）：
-  - 原因：(1) 实机同回合压缩叠加 150 KB 冷重放时，最新 `runtime-context` 快照（约 132–148 KB）前约 19.4 KB 为交互与浏览器说明、中段约 106.3 KB 为 `team-bootstrap-team-guidance`（`# 团队规则`）、其后为 `team-continuation-anchor`、末尾约 6.6 KB 为跨会话通信与看板说明；旧版第 3 阶段漏掉 `newestSnapshot` 会将其整条丢弃，而对快照直接做 60%/40% 盲字符头尾切片时，一旦遇到单条/并行大体积末步工具输出挤压或第 5/6 阶段缩至 `<= 33 KB`，夹在中后段的 `# 团队规则` 标题与 `team-continuation-anchor` 会被整段切空或截断 JSON，误触发 `AGENTS.md` 注入缺失哨兵；(2) 先将最新快照砍到软上限再省略本轮陈旧步骤，会在 200+ 步长回合中无谓保留最早期的过期步骤而牺牲规则正文，且本轮含未结算并行 `tool-call` 的 `assistant` 若未校验全部调用闭环即省略会拆散工具配对。
-  - 现在：(1) 在阶段 3（`< latestIndex`）与阶段 4（`>= latestIndex`）统一保护 `newestSnapshot`，并新增分区感知的 `excerptRuntimeSnapshotToMaxBytes`（优先读取原始消息 `source.sections`，无结构化分区时按顶层 `# ` 标题与续办锚点前缀回退解析，全程基于原始未裁剪快照重算不嵌套标记）：优先保留紧凑环境头与 `team-continuation-anchor`，先折叠或节选次要交互/浏览器/通信说明，再从 `# 团队规则` 标题起保头保尾节选并附被略 `##` 章节索引，确保在 48 KB、12 KB 及极端紧预算（含热增量 `buildDeltaPrompt`）下 `# 团队规则` 与 `team-continuation-anchor` 始终共同保留；(2) 本轮区间先剥离较早步骤 `reasoning`/超大参数并对超大末批 `tool` 回包做软上限节选，再先省略距 `finalAssistantIndex` 4 步以外的陈旧已结算步骤对、随后软上限节选 `newestSnapshot`（一并保住紧邻当前步的近期 4 步），且全程通过 `collectSettledAssistantTools` 保护未结算并行 `tool-call` 与 `assistant + tool` 原子配对。
+- 移除 Antigravity 设置页的灰色辅助说明：页面与高级配置说明、模型列表提示、RT 导入说明、额度组模型列表说明及「套餐额度」小字；账号邮箱改为普通文本展示，保留状态提示、警告、额度百分比与重置时间。
+- 验证：`npm run check` 全绿（22 个测试文件，276 passed / 4 skipped），客户端回归补充了说明文字已移除的断言。
 
-## 1.3.20-team.12 · 2026-12-15
+## 2.1.2 · 2026-12-15（修复 remote.$mount 丢失 Cordis 上下文）
 
-- **修复：最新 ~138 KB `runtime-context` 软上限优先节选、历史/末步超大 `tool-call` 参数压缩、热会话增量续轮（`buildDeltaPrompt`）150 KB 预算保护、超长/多条排队 `<dsh-current-request>` 与压缩后步内交接续做闭环**（[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/session-reuse.ts](../src/session/session-reuse.ts)、[src/session/message-source.ts](../src/session/message-source.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：
-  - 原因：(1) 当最新 `runtime-context` 快照自身高达 ~138 KB、叠加 `agent-instructions`（~25 KB）与固定头即超过 150 KB 时，若先丢弃本轮早期步骤、压扁末步工具输出与压缩摘要再缩减 `runtime-context`，会在本轮长回合冷重放中清空全部前序步骤并将末步输出与摘要压至极小地板；同时仅含 `[reasoning, tool-call]` 且携带数十至上百 KB 参数的 `assistant` 消息无法通过纯文本截断瘦身；(2) 热会话复用路径（`buildDeltaPrompt`）与免重放压缩增量（`buildCompactionDeltaPrompt`）未受 150 KB 预算约束，单次增量同时刷新 ~138 KB `runtime-context`、`agent-instructions` 与用户消息（~184 KB）时仍撞上 `agy acp` ~178 KB `USER_INPUT` 尾部截断，切掉末尾用户指令并导致模型回复「只有之前对话/上下文，没有新的指令」；(3) 用户单条粘贴 >100 KB 日志会使 `<dsh-current-request>` 单独占满 `fixedBytes`，上一条 `assistant` 之后连续排队多条补充任务输入时仅提取最后一条，压缩后经历一步已闭合 `assistant` 并由 `ptc-mode` / `orchestrator-handoff` / `developer` 续推下一步时 `isCompactionMidTurnContinuation` 返回 `false`，以及 `tool-registry` 与 `form: 'context'` 未纳入被动宿主上下文排除集。
-  - 现在：(1) 在保留 `1.3.20-team.11` 全前缀去重、`baseline: false` 子目录增量指令保护与原子配对省略的基础上，先将超大最新 `runtime-context` 头尾节选至软上限（`>= 48 KB`），再剥离较早步骤 `assistant` 的内部 `reasoning` 并对超长 `tool-call.arguments` 生成合法 JSON 摘要预览，从而保住本轮近期步骤、末步工具输出与压缩摘要，并精确计入卸载图片占位文本字节；(2) `buildDeltaPrompt`（先静默去重同批旧快照/旧基线指令/旧时间块）与 `buildCompactionDeltaPrompt` 统一纳入 150 KB 预算保护；(3) `currentRequestBlock` 合并最后一条 `assistant` 之后的全部排队任务输入并对 >16 KB 正文做 UTF-8 码点安全头尾节选，放行压缩后由 `ptc-mode` / `orchestrator-handoff` / `developer` 驱动的中途续接（严格保留空闲完成态、未决调用与孤立工具回包返回 `undefined` 的负例边界）；(4) 将 `tool-registry` 与 `form: 'context'` 并入被动上下文排除集。
+- 客户端 `mountAntigravityRemote` 改回 `ctx.remote.$mount(...)` 直接方法调用，保留 Cordis shadow context，修复网关 `mountContribution` 访问 `this.ctx.typert` 时触发 `cannot get property "typert" without inject` 导致 remote 挂载失败与账号列表不显示。
+- 新增 [tests/client-remote-mount.test.ts](../tests/client-remote-mount.test.ts) 真实 Cordis traceable 代理回归测试。
 
-## 1.3.20-team.11 · 2026-12-15
+## 2.1.1 · 2026-12-15（修复设置页 remote.antigravity 注入错误）
 
-- **修复：单轮多步冷重放冲破 150 KB 预算撞上 `agy acp` 尾部静默截断、阶段 1 快照/指令去重区间受限及末批多条大体积工具输出兜底**（[src/session/transcript.ts](../src/session/transcript.ts)）：
-  - 原因：(1) 固定头与团队规则运行环境快照（`runtime-context` `snapshot`）及 `agent-instructions` 已占约 135–145 KB 时，单轮执行百步以上切线冷重放中，`fitMessagesToBudget` 此前仅把 `(latestIndex, finalAssistantIndex)` 内的 `tool` 结果缩写为短占位而从不省略本轮早期已结算步骤，导致总体积达 250–350 KB 冲破 150 KB 预算并撞上 `agy acp` 约 178 KB 尾部静默截断（切掉末尾最新步骤与 `<dsh-current-request>`），且因 `overBudget()` 恒为真导致历史兜底循环误将受保护的压缩摘要、实质用户任务、运行环境快照与最新指令删空后仍超限；(2) 阶段 1 去重旧快照与旧 `agent-instructions` 受 `lastAssistant` 上界限制，且未区分 `baseline: false` 的子目录增量指令与根基线指令，同时承载团队规则的最新 `runtime-context` `snapshot` 未纳入阶段 3 受保护锚点；(3) 末批并发多条大体积工具输出（如 4×45 KB）或超大单条载荷缺乏分层头尾截断兜底。
-  - 现在：(1) 阶段 1 去重覆盖最新快照与受保护基线指令之前的全区间，并保留 `baseline: false` 子目录增量不误替根基线；(2) 阶段 3 同时保护 `system`、压缩摘要、实质任务、最新 `runtime-context` 快照与受保护 `agent-instructions`，对 `< turnStartIndex` 采用 `assistant + tool` 原子配对省略，并在牺牲任何受保护锚点之前，于 `(turnStartIndex, finalAssistantIndex)` 按从旧到新整组省略已完整闭环的步骤组（前序非受保护宿主增量 + `assistant` + 对应 `tool` + 步间增量，绝不拆散未结算 `tool-call` 或留下孤立 `tool`），插入本轮早期步骤省略标记并尽量保留靠近 `finalAssistantIndex` 的最近步骤；(3) 阶段 4 按分层比例对末批超大 `tool` 输出、超大历史请求与超大上下文锚点做完整 Unicode 码点头尾截断并附原始/截断字节提示，确保常规请求总 UTF-8 字节严格 `<= 150_000` 并完整保住末尾 `<dsh-current-request>`。
+- `readRemoteFace` 仅使用 `ctx.get('remote.antigravity')` 查找服务，不再访问未声明的 `ctx.remote.antigravity` 属性，避免 Cordis 抛出 `cannot get property "remote.antigravity" without inject`。
 
-## 1.3.20-team.10 · 2026-12-15
+## 2.1.0 · 2026-12-15（全量架构重构、契约审查修复与适配 `dsh-provider-ui@1.1.0`）
 
-- **修复：DSH 阶段 1 工具结果原地裁剪免冷重放、150 KB 预算下压缩摘要保头保尾节选、异步唤醒事件与远程协作 `<dsh-current-request>` 闭环**（[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/session-reuse.ts](../src/session/session-reuse.ts)、[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/session-store.ts](../src/session/session-store.ts)、[src/session/message-source.ts](../src/session/message-source.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：
-  - 原因：(1) DSH 阶段 1 `dsh-compaction-tool-result-pruner` 原地替换历史长工具结果中段（`[... tool result middle pruned ...]`）及 `image/offload` 会误杀在途/存活 ACP 会话并频繁退回 150 KB 冷重放，且多账号路由（`antigravityRoute`）下阶段 2 压缩误判 `lastAssistantFromOtherProvider` 无法走免重放 `session/fork`；(2) 高上下文开销环境下超剩余预算的 `compact-checkpoint` 会被 `fitMessagesToBudget` 第 4 阶段整条删为 0 字节，导致模型丢失原始目标；(3) 上一轮已结束后由 `subagent-settled`、`tool-jobs`、`plugin:*` 等异步事件唤醒新回合时，冷重放要么返回 `undefined`（历史已压缩）、要么误指向上一轮已答完的旧提问，且 `remote-hub-local-accept`、`remote-hub-collaboration`、`human`、`session-auto-resume` 未纳入任务输入。
-  - 现在：(1) 吸收 DSH 阶段 1 工具结果中段裁剪与图片卸载原位对齐（内存 `sentMessages` 头尾前后缀校验 + 跨进程 `coreSkeletonHash`）及挂起态免重放 `session/fork`（含 `antigravityRoute` 归属识别）；(2) 在 150 KB 预算第 4 阶段整条丢弃前先对纯文本压缩摘要/实质请求做 60% 头部 + 40% 尾部的 Unicode 码点安全节选；(3) 识别闭合 `assistant` 回合后的可行动异步唤醒事件生成专属 `<dsh-current-request>`，在中途压缩续接块中附带尾部交接/角色锚点，同时保留 `1.3.20-team.9` 对已结束纯文本答复、未决工具调用与纯被动宿主上下文返回 `undefined` 的全部负例边界；(4) 将四类协作/自动恢复任务来源纳入 `isUserTaskInput` 并在额度拦截恢复分支放行异步唤醒回合。
+- **架构重构与工具链现代化**（`c2e4cf5` 及后续收口）：
+  - 全仓解耦重组：`src/core/` 收口为唯一权威错误码注册表（`errors.ts` + `toLlmError`）、取消原语（`abort.ts`）与守卫（`guards.ts`）；`src/storage/` 收口原子写入（`atomic-fs.ts`）与目录读写锁（`dir-lock.ts`）；`src/session/`、`src/bridge/`、`src/runtime/`、`src/accounts/` 按职责拆分为薄外观 + 领域编排模块；`CatalogStore` 重构为单一 Per-Model 状态 Map（保持 `catalog.json` v3 兼容）。
+  - 新增 Typert 流式事件通道 `watchEvents`（`mode: 'stream'`），实现账号/登录/额度变更实时广播，并在插件卸载/HMR 时通过实例级 `AbortController` 立即终止所有活跃流避免客户端假活。
+  - 引入 Biome 2.6 + Rolldown 1.2 + GitHub Actions CI（[`.github/workflows/ci.yml`](../.github/workflows/ci.yml)），客户端打包改用 Rolldown 原生 `banner`/`footer` + `entryFileNames: 'client.js'` 输出精确对齐的 `dist/client.js.map`。
+  - CLI 安装器（[src/runtime/agy-cli-install.ts](../src/runtime/agy-cli-install.ts)）升级为边下载边算 SHA-512 边解压落盘的流式低内存管线，并以「60s 无进展空闲超时 + 15 分钟总上限」双看门狗替代硬整包超时，确保 320+ MiB 官方安装包在慢网/代理下稳定下载且挂死即熔断。
+- **Web Client 全面升级并适配 `dsh-provider-ui@1.1.0`**（[package.json](../package.json)、[src/client/index.tsx](../src/client/index.tsx)、[src/client/quota-view.tsx](../src/client/quota-view.tsx)、[src/client/i18n.ts](../src/client/i18n.ts)、[src/client/settings/](../src/client/settings/)）：
+  - 对齐 `dsh-provider-ui@1.1.0` 严格槽位契约：`BoundSettingsPage` 采用联合类型 `DshSettingsPageProps`，`ClientCordisContext` 直接继承 `DshClientContext` 并补齐 `theme` + `uiResponsive` 注入声明；`AdvancedTab` 越界提示接入 `SettingsRow.noteTone="warn"`。
+  - 修复 `ModelDirectoryStoreLike` 回归为真实 DSH `SnapshotStore` 的 `getSnapshot().current`；将 14 处已移除的 v0 `.dpui-*` 类名迁移至 `.dp2-field-label` / `.dp2-field-description`；接入全量 `UiProvider.messages` 中英文覆写；修复 `ComposerQuotaPill` 全禁用态锁死弹窗与 `DirtyBar` 无效草稿锁死「放弃修改」按钮的问题。
+- **DSH 宿主与上游 `agy 1.5.30` 真实契约对齐**：
+  - `LlmAdapter.stream()` 出口经 `toLlmError` 包装逃逸错误防止机器码被抹平为 `UNKNOWN`；`resolveModel`/`prepareCall`/`CatalogStore` 透传 `AbortSignal`；`CatalogStore.#ensureCacheLoaded()` 过滤空 `name` 与残缺 `thoughtLevel.options` 避免触发 DSH `INVALID_CATALOG` / `INVALID_MODEL_REASONING`。
+  - `retry.ts` 同步匹配浏览器侧真实 `ClientRemoteService` 冲突报错（`already mounted` / `conflicts with an existing Remote namespace`）；`transcript.ts` / `session-reuse.ts` 兼容 `retry`、`session-auto-resume` 及纯子智能体会话 `agent-message`/`team-message`。
+  - 按 `agy 1.5.30` 真实结构体修正 `extractAutoReviewMeta`（`{ decision, mode, trigger?: { type, detail? } }`）、收紧 MCP 直出工具名正则禁止 `.`（对齐 `shared.ValidateToolName`）、恢复 `session/set_config_option` 必填 `configOptions` 确认校验、修正 `onRequestPermission` 异常错误码为 `-32603`、补全 `SSH_CLIENT`/`SSH_TTY`/`ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_*` 环境变量墓碑、对齐相对 `--gemini-dir` 按 `$HOME` 解析与 `--cli_dir_name` 联动、修正 `agy login --status` 邮箱尾点正则。
+- **验证**：`npm run check` 全绿零警告（`biome check` 113 文件 0 错 0 警、`tsc` 双配置 0 错、`dist/client.js` 构建与 sourcemap 校验通过、`vitest` 21/21 套件 275 passed）。
 
-## 1.3.20-team.9 · 2026-12-15
+## 2.0.2 · 2026-12-13（修复 DSH 原地裁剪与步间阶段 2 压缩误触发 150 KB 冷重放截断）
 
-- **修复：同回合中途冷重放不再误发停工提示，且刚完成中途压缩（仅余 `compact-checkpoint`+宿主上下文）及带进行中步骤时统一由 `currentRequestBlock` 输出 `<dsh-current-request>` 续做提示**（[src/session/transcript.ts](../src/session/transcript.ts)）：
-  - 原因：(1) `buildFullPrompt` 在最新任务输入之后已有本轮 `assistant`/`tool` 步骤的同回合中途冷重放中，仍注入 `HISTORY_NOTICE_TEXT`（「不要因为历史里还有未完成的步骤就继续它。」），与末尾 `MID_TURN_CURRENT_REQUEST_NOTICE_TEXT` 直接冲突，导致长回合中途裁剪或切线冷重放后模型引用该外层指令主动停工反问用户是否继续；(2) 回合中途触发自动上下文压缩（`compact-checkpoint` 折叠了本轮原始用户请求）后，刚压缩完仅余 `compact-checkpoint`+宿主上下文（尚无新 `tool` 回包）时仍丢失末尾 `<dsh-current-request>` 续做提示块，且 `currentRequestBlock(messages)` 本身在压缩续接下返回 `undefined`。
-  - 现在保持 `isUserTaskInput` 语义及 `1.3.20-team.7` 的防重放提示与安全负例边界不变：新增 `isMidTurnColdReplay` 与 `MID_TURN_HISTORY_NOTICE_TEXT`，仅在新一轮冷重放保留原 `HISTORY_NOTICE_TEXT`；同回合中途冷重放头部改用与 `MID_TURN_CURRENT_REQUEST_NOTICE_TEXT` 一致的 `MID_TURN_HISTORY_NOTICE_TEXT`；中途压缩无后续 `isUserTaskInput` 的两种续做子场景（刚压缩完仅余 `compact-checkpoint`+宿主上下文、以及摘要后已有配对闭合 `tool` 步骤）统一由 `currentRequestBlock` 输出 `<dsh-current-request>` 续做提示块（引导基于 `<compacted-summary>` 与本轮已有工具结果继续完成任务、不重复已成功或结果未知操作且不反问用户），压缩后已结束纯文本答复、未决工具调用与纯宿主事件列表仍返回 `undefined`。
+- **修复：全链路精确识别 DSH 工具结果中段裁剪（`dsh-compaction-tool-result-pruner`）与图片卸载（`image/offload`），不再误杀在途或复用中的 ACP 会话**（[src/session/session-reuse.ts](../src/session/session-reuse.ts)、[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/session-store.ts](../src/session/session-store.ts)）：
+  - DSH 压力压缩阶段 1 会在工具步间或跨轮原地将长 `tool/result` 中段替换为 `[... tool result middle pruned ...]`（以及 `image/offload` 单调添加 `offloaded: true`）；此前 `ContinuationState`、`evaluateRecordContinuity` 与 `evaluateCompactionForkSource` 做严格全文哈希对比，导致任何一次阶段 1 裁剪都会强杀持有完整上下文的 ACP 会话并退回 150 KB 冷重放硬截断，进而反复阻断正常的阶段 2 LLM 摘要压缩。
+  - 新增 `historyMessageMatches`（校验同 `id / toolCallId / isError`、非文本块一致、头尾严格匹配原文本前后缀，兼容原文本含标记字面量）、内存 `LiveSession.sentMessages` 逐条对齐与持久化 `SessionMapEntry.coreSkeletonHash`（仅在确认存在真实裁剪或图片卸载痕迹时生效，普通内容篡改仍严格拒绝，向后兼容既有 `sessions.json`）。
+  - 保持原 ACP 会话与 KV Cache 连续后，下一步 `agy` 上报真实远端 `usage`（仍超阈值），DSH 即可顺利进入阶段 2 LLM 摘要压缩。
+- **修复：打通步间阶段 2 LLM 压缩与工具截断点的免冷重放 `session/fork`**（[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[docs/claims.md](../docs/claims.md) #66）：
+  - 经 `agy 1.5.30` 反汇编与真机实测确认，源 ACP 会话挂起等待 MCP 工具回包（`checkpointDirty === false`）时支持只读 `session/fork` 完整继承当前回合已完成步骤且不破坏原挂起回合；`adapter.ts` 现仅在源回合正在流式输出时跳过分叉。
+  - 新增 `isVerifiedSentPrefix` 精确验证保留近期尾巴时的真前缀，解决多步工具回合压缩截断点落在 `tool/result` 上被误拒回退冷重放的问题，并在 `buildCompactionDeltaPrompt` 中补充 `[tool-result:<id>]` 截断锚点及步间 `context-overflow` 未交付工具结果透传。
+- **验证**：新增 [tests/session-core.test.ts](../tests/session-core.test.ts) 与 [tests/real-session-core.test.ts](../tests/real-session-core.test.ts) 回归用例；`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 229/229）、`CI=true npm run check` 与真实 `agy 1.5.30` 步间裁剪 + 挂起态分叉实机测试全部通过。
 
-## 1.3.20-team.8 · 2026-12-15
+## 2.0.1 · 2026-12-13（修正兼容性声明：`engines.node` 与 DSH 对齐、补全 `agy` 版本要求与豁免流程）
 
-- **修复：周/三方额度耗尽单行横幅（`⚠ Third-party quota reached. ... Resets in ...`）统一按上游错误通告拦截并保留完整重置倒计时**（[src/session/turn-runner.ts](../src/session/turn-runner.ts)）：
-  - 原因：`describeUpstreamErrorNotice` 此前仅匹配 `5-hour (?:third-party )?usage limit reached` 且截断了尾部 `Resets in ...`，导致上游返回周三方限额横幅（含首尾换行）时被当成普通回答文本以 `stop` 结束，触发上层自动目标连续空转中断，且即使拦截也丢失倒计时。
-  - 现在统一匹配单行 `Individual quota reached`、带滚动窗口/三方前缀的 `usage limit reached` 与 `quota reached/exceeded/exhausted/limit reached` 横幅，丢弃伪正文并输出 `AGY_UPSTREAM_ERROR_NOTICE`（完整透传去首尾空白后的原始单行横幅含 `Resets in ...`）；多行正文引用与已见工具调用仍原样放行。
+- **修正：`engines.node` 改为 `^24.22.3 || >=26.13.1`，与 DSH `0.3.0-rc.1` 自身的 Node 要求完全一致**（[package.json](../package.json)）：
+  - 原写法 `>=24.22.3` 把 Node `25.x` 等奇数版也算作支持，而 DSH 自身在 `^24.22.3 || >=26.13.1` 之外根本不会启动，声明与事实不符；现改为逐字对齐宿主。
+  - [tests/manifest-compat.test.ts](../tests/manifest-compat.test.ts) 为该范围补回归断言（接受 `24.22.3`/`24.99.9`/`26.13.1`/`27.0.0`，拒绝 `24.22.2`/`25.x`/`26.13.0`/`22.x`），并给测试内的区间求值器补上 `^a.b.c` 支持。
+- **修正：README 兼容性说明重写为独立章节**（[README.md](../README.md)）：
+  - 原来只是一句「`2.x` 起要求 DSH …、Node …，并对齐 React 19 与 `dsh-provider-ui@0.3.0`」的顺带说明，缺 `agy` CLI 版本这一最关键维度，还把构建期依赖 `dsh-provider-ui` 写成用户需要对齐的运行时要求（它其实已被打包进 `dist/client.js`，客户端只从宿主取 `react` 与 `react/jsx-runtime`）。
+  - 现改为兼容表（DSH / Node / `agy` / React 与 `dsh-provider-ui`）+ 按版本分层的 `agy` 能力依赖 + 「不再支持」+「不满足要求时会发生什么」四段：给出 DSH 拒绝安装时的 `incompatible-version` 表现、`allow-version` 精确版本豁免与 `revoke-version` 收回命令。
+  - 同时修掉降级命令漏写 `--profile <profile>` 的问题（`dsh plugin` 的第一个参数必须是 `--profile <name>`，原命令照抄无法执行）。
+- **修正：`agy` 版本下限不再写成 `1.5.30`**（[README.md](../README.md)、[docs/claims.md](../docs/claims.md) #65）：
+  - 复核本仓库 2026-12-07 实机抓取的 `agy 1.5.25` CLI 契约快照（`live/help-acp.txt`，与同批 `agy-contract-reference.json` 的 `agy_version: 1.5.25` 一致），其 `agy acp --help` 第 10 行已列出 `--cli_dir_name`；据此**插件无条件下发该参数并不要求 `1.5.30`**，`1.5.30` 的差异只在 `agy acp` 开始遵循 `settings.json` 的 `permissions`（见 #64）。
+  - README 现表述为「实测基线 `1.5.30`，硬性下限 `1.5.25`」，并分层列出 `agy usage --json`（`1.5.22+`）、`session/fork`（`1.5.23+`）、`permissions` 隔离（`1.5.30+`）各自缺失时的影响；台账新增 #65 记录该实测证据。
+- **精简**：[docs/reference.md](../docs/reference.md) 不再重复罗列版本要求，改为链接 README 的「兼容性」章节，避免两处口径漂移。
+- **验证**：`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 228/228）全绿通过。
 
-## 1.3.20-team.7 · 2026-12-15
+## 2.0.0 · 2026-12-13（**破坏性**：升级至 DSH `>=0.3.0-rc.1`、React 19 与 `dsh-provider-ui@0.3.0`，不再兼容 DSH `0.2.x`）
 
-- **修复：同一回合自动压缩后冷重放不再只发送「不要继续历史」提示而误停，并替换字节预算省略工具结果的危险重调提示**（[src/session/transcript.ts](../src/session/transcript.ts)）：
-  - 原因：同一回合内自动压缩把前序用户输入并入 `compact-checkpoint` 后，`latestUserRequest` 返回 `undefined`，`buildFullPrompt` 在无更新任务输入时只发出 `HISTORY_NOTICE_TEXT`（「它们不是新的任务请求。不要因为历史里还有未完成的步骤就继续它。」）而没有续办提示，模型可能误以为没有收到新指令而主动停止；此外，`elidedToolMessage` 的「如仍需要，请重新调用工具获取」在省略较早工具结果时会诱导重放已完成或带副作用的操作。
-  - 现在保持 `isUserTaskInput`、`currentRequestBlock`、权限与新问题语义不变：仅当无更新任务输入、存在真实压缩摘要、摘要后最后一条非宿主消息为 `role: 'tool'` 且无未决工具调用时，在 `buildFullPrompt` 中以中性提示替换冲突的 `HISTORY_NOTICE_TEXT` 并追加受预算保护的续办提示（明确摘要不构成新授权、不得重放已完成或结果未知操作、缺失原意或授权时用只读会话历史工具核查原始用户消息）；同时将 `elidedToolMessage` 改为禁止重放副作用并引导只读查看，并在 `droppedMarker` 中补充只读会话历史提示。
+> **升级提示**：本版删除了全部 DSH `0.2.x` 兼容分支。仍在 DSH `0.2.x` 上的环境请保持 `1.3.23`（`dsh plugin --profile <profile> add dsh-bundle-antigravity-acp@1.3.23`），升级到 DSH `>=0.3.0-rc.1` 后再安装 `2.x`。
 
-## 1.3.20-team.6 · 2026-12-14
-
-- **修复：跨线路工具步骤后切回 Antigravity 不再误报 `AGY_SESSION_UNRECOVERABLE（新增工具结果未与上一轮已交付输出中的调用一一匹配）`**（[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/session-reuse.ts](../src/session/session-reuse.ts)）：
-  - 原因：`evaluateRecordContinuity` 在常规未取消分支与 `inFlight === true` 分支对任何包含 `role === 'tool'` 的增量切片一刀切要求满足 `hasMatchingLateToolResults`，当编排器或换线机制在新一轮用户任务输入后（或同回合交接/首步未产出输出即换线后）先由其它模型执行了合法闭合的 `assistant(tool-call) + tool(result)` 步骤、再切回 Antigravity 时，在到达 `reset-fresh` 恢复分支前就被提前拦截为不可恢复错误。
-  - 现在新增 `hasPairedCrossTurnToolSteps` 校验 `record` 游标之后合法闭合的后续跨回合/跨线路工具步骤并返回 `reset-fresh` 保留完整历史重建底层 ACP 会话；同时继续严格将 `record` 自身回合内或任何无紧邻前序 `assistant` 调用匹配的孤立、失配、跨用户边界迟到、重复或悬空未结算 `tool` 结果判为 `unrecoverable`。
-
-## 1.3.20-team.5 · 2026-12-14
-
-- **修复：中途压缩后冷重放触发 150 KB 预算裁剪时不再优先丢弃压缩摘要与最新 `agent-instructions`**（[src/session/transcript.ts](../src/session/transcript.ts)）：
-  - 原因：中途压缩将前序用户输入合并为 `compact-checkpoint` 摘要后，`latestUserRequest` 为 `undefined` 且裁剪锚点回退到末尾附近；`fitMessagesToBudget` 第 3 阶段此前从 `index = 0` 起仅跳过 `system` 与 `isSubstantiveTaskInput`，导致开头的压缩摘要与最新 `agent-instructions`（含 `AGENTS.md` 与团队规则）早于中间 `assistant`/`tool` 步骤被丢弃。
-  - 现在优先省略已被更新同类块取代的旧 `agent-instructions`（排除 `skill-invocation`，避免技能块误取代），并在第 3 阶段保护压缩摘要与最新 `agent-instructions`、优先省略中间步骤；若受保护消息本身超 150 KB，仍由第 4 阶段按最旧优先回退裁剪以守住硬上限。
-
-## 1.3.20-team.4 · 2026-12-14
-
-- **修复：三方 5 小时滚动限额横幅（`⚠ 5-hour third-party usage limit reached ...`）不再按普通文本正常结束回合**（[src/session/turn-runner.ts](../src/session/turn-runner.ts)）：
-  - 原因：`describeUpstreamErrorNotice` 此前仅匹配 `⚠ 5-hour usage limit reached`，未覆盖带 `third-party` 修饰词的同类横幅，导致上游返回三方 5 小时限额横幅时被当成普通回答文本以 `stop` 结束，上层多账号调度无法识别并自动换线。
-  - 现在同步匹配 `5-hour (?:third-party )?usage limit reached`，并保留既有 `toolCallSeen` 与单行/普通正文边界。
-
-## 1.3.20-team.3 · 2026-12-14
-
-- **修复：已结算工具步骤后的瞬态自动续接不再误拦新工具调用（`AGY_RECOVERY_DISPATCH_REFUSED`）**（[src/bridge/mcp-bridge.ts](../src/bridge/mcp-bridge.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：
-  - 原因：此前 `#runTransientRetryOnSession` 以 `currentRequestHasToolActivity`（本轮出现过任何工具记录）直接开启 `recoveryReplyOnly`，导致多步任务只要第 1 步用过工具且结果已回填，后续任意步骤遇到零输出上游瞬态重试时发起下一步新工具都会被 `AGY_RECOVERY_DISPATCH_REFUSED` 中断。
-  - 现在按最近一条用户任务输入之后的完整 `tool-call.id <-> tool.toolCallId` 闭环、MCP 桥作用域挂起队列（`hasPendingForOwner`）以及失败步自身是否出现过工具/权限活动（`stepHadToolActivity`）联合判定：仅在确实存在结果未知的未决工具活动时启用 `recoveryReplyOnly` 拦截重放；所有前序工具均已回填结算且失败步零输出零工具活动时，允许续接步骤正常发起新的宿主工具调用。
-
-## 团队分支维护 · 2026-12-13
-
-- 清理常驻功能测试和旧运行入口；`npm run check` 保留类型检查和构建。行为回归按[开发与验证](development.md#构建与验证)现写现删。下文涉及旧套件的路径与命令仅为当时验证记录，可在[清理前的源码快照](https://github.com/eranfu/dsh-antigravity-acp/tree/dec1c6004c29a5485361cda45448026f9084fdc4)及更早历史中查询，不是当前入口。
-
-## 1.3.18-team.2 · 2026-12-11
-
-- **修复：模型误调一次原生 `read_file` 就让整轮空结束（`AGY_NATIVE_ACTIVITY_REFUSED`）**（[src/runtime/custom-agent.ts](../src/runtime/custom-agent.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)）：
-  - 原因：托管 hook 把所有原生读文件都转成 ACP 权限请求，插件拒绝后 agy 把它当成「用户否决」，取消剩余步骤并不再调用模型，模型没机会改用 DSH 工具（[docs/claims.md](claims.md) #63）。
-  - 现在普通原生读文件由 hook 直接拒绝，拒绝原因写明改用 dsh-tools 的 `read`（及 `grep`/`glob`/`list_dir`），模型在同一轮继续；只有落盘图片形状的路径仍交给原四重锁死审决。不放行任何新的读取；hook 读不到或看不懂输入时回到原来的 `force_ask`，从不输出 `allow`。脚本沿用 `force-ask.mjs` 文件名，运行中的 agy 下次调用即生效。
-  - 仍会走到权限拒绝的少数情况（如不属于本会话的落盘图片路径），报错改为说明 agy 已停止本轮、请直接重试。
-- **验证**：临时 hook 输入探针（node 与 DeepSeek Harness 内置 Node 两种运行器，14 种输入含 JSON 编码参数、`file://` 图片路径、乱码、空输入与 stdin 不关闭）全部按预期判定且 2.6 秒内必有决定；真机 `agy 1.5.29` A/B 探针：旧 hook 拒绝后 0 字正文结束，新闸门拒绝后模型继续回复；`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 154 通过 / 5 跳过）通过，探针已删除。
-
-## 1.3.18-team.1
-
-- 合并上游 #19 的挂起回合清理。保留团队账号隔离及工具调用 ID 校验：正常迟到的结果可续接，提前结束的回合按新会话恢复。
-- 修正未显式指定账号修订号时，把同一账号误判为切换的问题。已交付的工具结果交回原回合；后续自动恢复不能再派发宿主工具。
+- **清单与依赖**（[package.json](../package.json)、[package-lock.json](../package-lock.json)）：
+  - `engines.node` 升至 `>=24.22.3`，`engines.dsh` 由 `0.2.x` 段改为 `>=0.3.0-rc.1 <0.4.0-0`；
+  - `peerDependencies` 同步收口为 `@deepseek-ai/cordis >=4.2.0 <5` 与 `@deepseek-ai/dsh-{llm,subprocess,typert-protocol} >=0.3.0-rc.1 <0.4.0-0`；`@deepseek-ai/schemastery` 升至 `^3.20.0`；
+  - 开发依赖升到 `@deepseek-ai/dsh-{llm,attachment,subprocess,typert-protocol,session}@0.3.0-rc.1`、`@deepseek-ai/cordis@4.2.0`、`react@19.3.1`、`@types/react@~19.3.3`、`react-test-renderer@19.3.1`、`@types/react-test-renderer@19.3.1` 与 `dsh-provider-ui@^0.3.0`。
+- **Host：对齐 DSH 0.3.0 的 `BuiltinLlmFailureCode` 错误模型**（[src/runtime/abort.ts](../src/runtime/abort.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/model-router.ts](../src/session/model-router.ts)、[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/session-lifecycle.ts](../src/session/session-lifecycle.ts)、[src/index.ts](../src/index.ts)）：
+  - 取消与非支持内容改用 DSH 内置故障码 `ABORTED` / `UNSUPPORTED_CONTENT`（原 `AGY_ABORTED` / `AGY_UNSUPPORTED_CONTENT` 会绕过 `dsh-llm` 的取消态收尾与非文本内容拦截）；
+  - 全部插件专有诊断码（`AGY_LINK_CLOSED`、`AGY_LAUNCH_FAILED`、`AGY_SESSION_UNRECOVERABLE`、`AGY_EFFORT_UNSUPPORTED`、`AGY_IMAGE_UNAVAILABLE`、`AGY_INVALID_IMAGE`、`AGY_NO_MODEL_SELECTOR`、`AGY_MODEL_SELECTION_MISMATCH`、`AGY_UNSUPPORTED_CAPABILITY` 等）统一改由 `LlmError.fromFailure({ message, code })` 构造，匹配 DSH 0.3.0 的失败码声明方式。
+- **Host：移除事件强转并适配 0.3.0 Fork 语义**（[src/index.ts](../src/index.ts)）：
+  - 引入 `@deepseek-ai/dsh-session` 类型声明后，`llm/models-updated` 与 `session/disposed` 均由 `as unknown` 强转改为原生类型安全调用；
+  - 补充 DSH 0.3.0 Fork 行为说明：普通 fork 省略 `header.parentSession` 但保留 `isSeeded: true`（走平滑 `reset-fresh`），subagent / 侧边会话仍保留 `parentSession` 以触发 ACP `session/fork` 免冷重放。
+- **Host：转发适配器对齐 `GenerateOptions<string>`**（[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/session-lifecycle.ts](../src/session/session-lifecycle.ts)、[src/session/session-reuse.ts](../src/session/session-reuse.ts)）：按 DSH 0.3.0 `LlmRequestPurpose` 约束把 `GenerateOptions` 收窄为 `GenerateOptions<string>`。
+- **Client：升级至 `dsh-provider-ui@0.3.0` + React 19 自动 JSX 运行时**（[tsconfig.client.json](../tsconfig.client.json)、[scripts/build-client.mjs](../scripts/build-client.mjs)、[src/client/index.tsx](../src/client/index.tsx)、[src/client/quota-view.tsx](../src/client/quota-view.tsx)）：
+  - `tsconfig.client.json` 切换 `"jsx": "react-jsx"`；打包脚本改用 `runtime: 'automatic'`，把 React 19 共享模块表基线 `react` / `react/jsx-runtime` / `react-dom` / `react-dom/client` 全部声明为 `external`；
+  - 删除 `dsh-provider-ui` 0.2.x 的可选 React 桥接（`setPortalRequire` / 打包包装中的 `__optionalRequire`、`__setOptionalRequire` 注入），`dist/client.js` 现仅外部依赖 `react` 与 `react/jsx-runtime`；
+  - 额度药丸改用 DSH 0.3.0 全局标准槽位钩子 `useDocumentPortal` / `useDocumentViewport` 取 portal 与视口，不再自行按需 require React DOM；
+  - 新增 `AntigravityNavIcon` 并经 `registerProviderSettings` 注册到 `settings.section.icon`，设置页侧栏显示 Provider 图标。
+- **测试**（[tests/manifest-compat.test.ts](../tests/manifest-compat.test.ts)、[tests/client-bundle.test.ts](../tests/client-bundle.test.ts)、[tests/session-core.test.ts](../tests/session-core.test.ts)、[tests/real-session-core.test.ts](../tests/real-session-core.test.ts)）：
+  - 兼容性断言改为覆盖 `0.3.x` 段并显式拒绝 `0.2.3-alpha.4`、`0.3.0-alpha.1`、`0.4.0-0`、`0.4.0`；
+  - 客户端用例迁移到 React 19 的 `act`（自 `react` 导入并开启 `IS_REACT_ACT_ENVIRONMENT`），VM loader 提供 `react/jsx-runtime`，`settings.section.icon` 单独断言，并新增 `useDocumentPortal` / `useDocumentViewport` 与导航图标回归。
+- **验证**：`npm run typecheck`（Host + Client 双 tsconfig，0 错误）、`npm run build`（`dist/client.js` 干净构建）与 `npm run test:fast`（14 套件 227/227）全绿通过；`tests/real-session-core.test.ts` 在本机真机凭据下 7/8 通过，唯一失败的跨账号排空用例经实测确认为本机第二个隔离账号被 Google 上游返回 403 停用申诉通告（插件已正确归类 `AGY_UPSTREAM_ERROR_NOTICE`），与本次适配无关。
 
 ## 1.3.23 · 2026-12-13（适配 `agy 1.5.30` 权限设置隔离、修复 #23 跨重启 `AGY_SESSION_UNRECOVERABLE` 锁死并合入 PR #24）
 
@@ -184,7 +192,7 @@
   - `fitMessagesToBudget()` 改为保护当前请求最后一条 `assistant` 之后的整批工具结果，避免并行多工具结果在冷重放超预算时提前省略同批次前序结果；
   - 确认 `reset-fresh` 后显式 `invalidateScope()` 覆盖空工具集（`tools=[]`）场景，`#closeScopeChannels()` 延后一轮 `setImmediate` 关闭旧传输让挂起调用先收到错误响应；
   - 新增 `checkpointDirty` 保护延迟取消确认的落盘时机，并将 `delete live.cancelled` 移至 `markInFlightBeforePrompt()`（新 prompt 起点），避免排队中的工具交付覆盖本轮取消标记；同时保留 `v1.3.18` 的后台提前落定即时清理策略（工具挂起期间上游提前结束 `session/prompt` 时绝不清除磁盘 `inFlight`，立刻回收 `TurnRegistry` 防止 `isLinkBusy` 泄漏并关闭已分叉旧 ACP 会话，避免无 `tool` 结果时误复用分叉会话）。
-- **台账与验证**：整合 PR #20 真实故障现场 SQLite 超时证据至 [docs/claims.md](../docs/claims.md) #61；`tests/session-core.test.ts` 补齐迟到工具结果严格校验、请求来源统一、预算整批保护、取消/settle 交错及防分叉复用回归；`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 182/182）及 `npm run test:real`（`tests/real-session-core.test.ts` 8/8）全绿通过。
+- **台账与验证**：整合 PR #20 真实故障现场 SQLite 超时证据至 [docs/claims.md](../docs/claims.md) #61；[tests/session-core.test.ts](../tests/session-core.test.ts) 补齐迟到工具结果严格校验、请求来源统一、预算整批保护、取消/settle 交错及防分叉复用回归；`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 182/182）及 `npm run test:real`（`tests/real-session-core.test.ts` 8/8）全绿通过。
 
 ## 1.3.18 · 2026-12-11（修复 #19 工具长挂起超时后触发 `AGY_SESSION_UNRECOVERABLE` 永久锁死与句柄泄漏）
 
@@ -193,46 +201,14 @@
   - 将 `evaluateRecordContinuity` 中「新增消息包含未匹配的工具结果（`role: 'tool'`）」从 `unrecoverable` 改为 `reset-fresh`，丢弃已分叉旧映射并带完整历史重建 ACP 会话无缝续跑，彻底消除会话永久死锁；
   - 在 `AntigravityAcpAdapter` 的 `onPromptSettled` 与 `#streamSerialized` 中补充后台提前落定清理：当工具挂起期间上游 `session/prompt` 提前结束时，立即执行 `cleanupActive` 回收 `#turnsBySession` / `#turnsByKey` 与 `unsubBridge`（避免 `isLinkBusy` 永久为 `true` 阻塞空闲回收和切账号排空）、释放悬空 MCP `pending`、静默关闭已分叉旧 ACP 会话，并仅移除内存句柄（保留磁盘 `inFlight: true` 且标记允许同进程 `reset-fresh` 重建）；
   - 在 `McpToolBridge` 的 `createServer(...)` 后设置 `http.requestTimeout = 0`，禁用 Node 默认 5 分钟请求超时，避免误断长挂起 loopback MCP 连接。
-- **台账与验证**：登记 [docs/claims.md](../docs/claims.md) #61（`agy 1.5.28` MCP `CallTool` 180 秒默认超时实测）；`tests/session-core.test.ts` 与 `tests/mcp-bridge-concurrency.test.ts` 补齐端到端回归与 `requestTimeout === 0` 单测；`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 160/160）及 `npm run test:real`（`tests/real-session-core.test.ts` 8/8）全绿通过。
-
-## 1.3.17-team.1 · 2026-12-10
-
-- 合并上游交互登录修复：隔离登录进程不再自动拉起浏览器，宿主不再另开一次。保留团队版跨热更新的账号修订号和统一账号设置入口。
-
-## 1.3.16-team.1 · 2026-12-10
-
-- 合并上游 1.3.16，保留团队对上游通告与正文的区分；在分块进入缓冲前捕获 ACP 消息 ID，供精确压缩分叉使用。
-- 精确分叉用对话主干和回复一起定位边界，避免两轮回复相同（如两次「收到」）时误把较晚一轮压进摘要。
-- 恢复团队会话与重试保护：记住旧会话迁移后实际使用的 bridge agent；有权限活动不自动重试，恢复派发被拒后忽略迟到更新。
-
-## 1.3.15-team.2 · 2026-12-10（点名账号的压缩/标题请求不再被拒，长会话可以换模型）
-
-- **修复**：账号插件已经在请求上点名 Google 账号（`antigravityAccount`）时，后台辅助请求（上下文压缩、标题）照常执行；只有没点名账号的辅助请求仍以 `AGY_AMBIGUOUS_ACCOUNT_ROUTE` 拒绝。此前这类请求一律被拒，最近一步跑在 `agy-<账号>` 上的长会话切到任何其他模型都失败：`MODEL_SWITCH_COMPACTION_FAILED … Antigravity 内部辅助请求必须显式指定一个已登录账号`。
-- **验证**：临时回归直接驱动构建后的 `stream()`：改前点名/未点名都被拒，改后点名的请求越过拦截、未点名的仍被拒；`typecheck` 与 `test:fast`（14 套件 150 通过 / 5 跳过）通过，探针已删除。
-
-## 1.3.15-team.1 · 2026-12-09（真实合并上游 1.3.15，并恢复 1.3.14-team.1 快照式整合丢失的团队修复）
-
-- **整合方式**：用团队整合工具对上游 `v1.3.15`（`c52d53d`）做真实 `git merge`；`1.3.14-team.1` 当时以上游文件为底、凭人工补回团队改动，上游 `v1.3.14`（`c439650`）不在历史里，本次以它为合并基线补上，两个上游版本现在都是祖先。团队改动清单取自 `git log c52d53d..fcb2ef9 --no-merges`（22 条），每条都由临时行为探针在旧上游、团队头、新上游与合并树上逐一运行确认（探针不随源码提交）。
-- **恢复（被 1.3.14-team.1 丢掉、上游 1.3.15 也未提供）**：
-  - 账号插件已列出 `Antigravity · <邮箱>` 时隐藏重复的 `Antigravity (ACP)` 分组；选择器不列 `Orchestrator`，但仍可按 id 解析。
-  - 多账号链路按 `(账号, 登录版本, 代理)` 各自常驻，切换活动账号只退位默认链路；空闲时逐条回收每个账号的进程。
-  - 旧默认 agent 会话恢复时经 `session/fork` 迁移到托管 `dsh-bridge`（此前链路拿不到 agent 名，迁移从未生效）；服务端不支持 fork 时丢弃旧映射新建会话，不再永久报「无法接上原会话」。
-  - 热更新排空期的挂起回合 fail-closed：伪造/孤立工具结果、只有宿主上下文的输入一律拒绝；合法的模型/系统提示切换先取消旧回合再移交。退位本身仍不主动中止挂起工具。
-  - 编排器半路切模型时把工具结果作为增量发送（此前发出空 prompt、丢掉结果）；冷重放含在途步骤时使用「不要重复已成功工具」提示。
-  - 150KB 冷重放裁剪先丢旧运行快照和中间步骤，保留原始任务与用户反馈。
-  - 上游报错通告分块到达时不泄露为正文、仍触发瞬态重试；正常回复的首个文本块不再被吞。
-  - 工具回包后的自动续接不再派发新的宿主操作（`AGY_RECOVERY_DISPATCH_REFUSED`）。
-  - 原生工具被拒时在 `AGY_NATIVE_ACTIVITY_REFUSED` 里写出工具名（仅短标识符）。
-- **退役（上游已等效实现）**：跨重载唯一工具调用 id（上游 1.3.15 #17 实例前缀）；自定义 bridge agent 启动（上游 1.3.14 托管 `dsh-bridge`）；两个固定 MCP 入口（上游 1.3.14 直出工具目录，当前回合工具始终可见）。
-- **保留**：1.3.14-team.1 自身的重启会话恢复与编排器路由兼容，及其余团队修复；并入上游 `im`/`webhook` 直接请求来源。
-- **验证**：`npm run typecheck`、`npm run build`、离线套件（不含需真实账号的用例）全绿；22 个临时行为探针覆盖全部 22 条团队提交并在合并树上通过。
+- **台账与验证**：登记 [docs/claims.md](../docs/claims.md) #61（`agy 1.5.28` MCP `CallTool` 180 秒默认超时实测）；[tests/session-core.test.ts](../tests/session-core.test.ts) 与 [tests/mcp-bridge-concurrency.test.ts](../tests/mcp-bridge-concurrency.test.ts) 补齐端到端回归与 `requestTimeout === 0` 单测；`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 160/160）及 `npm run test:real`（`tests/real-session-core.test.ts` 8/8）全绿通过。
 
 ## 1.3.17 · 2026-12-10（修复 #18 Windows 交互登录重复弹浏览器、`&` 截断及隔离环境冷启动损坏浏览器配置）
 
 - **修复：抑制 `agy acp --login` 在隔离环境中自动拉起浏览器，并移除宿主侧 `openExternalUrl`（#18）**（[src/accounts/agy-auth-driver.ts](../src/accounts/agy-auth-driver.ts)、[src/index.ts](../src/index.ts)）：
   - 在 `startInteractiveLogin` 启动 `agy acp --login` 子进程时注入 `SSH_CONNECTION=1`（对应 `agy` `oauthMethod.StartInteractive` 原生无头判断，兼容 `agy 1.5.21–1.5.28`），彻底抑制 `agy` 在覆写 `HOME`/`USERPROFILE` 与临时 `TEMP`/`TMP` 的半隔离环境中调用 `rundll32`/`xdg-open`/`open` 冷启动默认浏览器；
   - 移除 [src/index.ts](../src/index.ts) 中的宿主侧 `openExternalUrl`（原 Windows 下 `cmd /c start "" <url>` 会因未转义 `&` 截断 OAuth 参数报错，且经 DSH Windows Job Object 带 5 秒超时强杀冷启浏览器导致配置异常退出与 Cookie/登录态丢失），改为完全由设置页现成外链「打开 Google 授权页面」与「复制授权链接」触发（Electron `shell.openExternal` 或远程用户本地浏览器），同步改善远程 Web 部署体验。
-- **台账与验证**：登记 [docs/claims.md](../docs/claims.md) #60（反汇编 + `agy 1.5.28` 伪造 `xdg-open` shim 实机对照探针）；`tests/auth-and-accounts.test.ts` 新增 `SSH_CONNECTION=1` 注入单测；`npm run typecheck`、`npm run build` 与 `npm run test:fast`（14 套件 158/158，含 `tests/auth-and-accounts.test.ts` 与 `tests/client-bundle.test.ts` 真机用例）全绿通过。
+- **台账与验证**：登记 [docs/claims.md](../docs/claims.md) #60（反汇编 + `agy 1.5.28` 伪造 `xdg-open` shim 实机对照探针）；[tests/auth-and-accounts.test.ts](../tests/auth-and-accounts.test.ts) 新增 `SSH_CONNECTION=1` 注入单测；`npm run typecheck`、`npm run build` 与 `npm run test:fast`（14 套件 158/158，含 `tests/auth-and-accounts.test.ts` 与 `tests/client-bundle.test.ts` 真机用例）全绿通过。
 
 ## 1.3.16 · 2026-12-10（适配 `agy 1.5.28` 逐轮精确分叉与 `agy login --status` 快速账号探测）
 
@@ -241,11 +217,11 @@
   - 当 `purpose === 'compaction'` 保留近期尾巴（`shadowedPrefix.length < record.sentCount`）且截断点命中历史 `assistant` 回复的 `messageId` 时，在 `session/fork` 的 `_meta` 中透传 `jetbrains.air.fork: { messageId }`（与 `_meta.antigravity.systemPrompt.append` 共存）由服务端精确硬截断尾部对话，并直接省略 `<dsh-compaction-scope>` 软提示；若过期 ID 被拒（`-32602`）则平滑回退冷重放且绝不删除源映射；旧版 `agy < 1.5.28` 自动保持原路径无影响。
 - **优化：账号登录态与邮箱探测优先走 `agy 1.5.28+` 顶层 `agy login --status`**（[src/accounts/agy-auth-driver.ts](../src/accounts/agy-auth-driver.ts)）：
   - 通过 `HOME` + `ANTIGRAVITY_GEMINI_DIR` + `ANTIGRAVITY_APP_DATA_DIR` + `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 严格隔离调用 `agy login --status`（在线 OAuth 校验并直接解析 `Signed in as <email>`，免起完整 ACP 进程，真机探测耗时从 ~6–8s 降至 ~2.7s）；旧版 CLI（`<1.5.28`）报未知子命令时自动无缝降级回 `agy acp --log-file` 探测。
-- **台账与验证**：新增 [docs/claims.md](../docs/claims.md) #58–#59 真机实测断言；补齐 `tests/session-core.test.ts` 与 `tests/real-session-core.test.ts` 服务端截断压缩单测/真机端到端回归；`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 157/157）、`tests/real-session-core.test.ts`（8/8）、`tests/integration-real-agent.test.ts`（8/8）及 `tests/real-usage-accounting.test.ts`（2/2）均在本机 `agy 1.5.28` 全绿通过。
+- **台账与验证**：新增 [docs/claims.md](../docs/claims.md) #58–#59 真机实测断言；补齐 [tests/session-core.test.ts](../tests/session-core.test.ts) 与 [tests/real-session-core.test.ts](../tests/real-session-core.test.ts) 服务端截断压缩单测/真机端到端回归；`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 157/157）、`tests/real-session-core.test.ts`（8/8）、`tests/integration-real-agent.test.ts`（8/8）及 `tests/real-usage-accounting.test.ts`（2/2）均在本机 `agy 1.5.28` 全绿通过。
 
 ## 1.3.15 · 2026-12-09（修复 #17 跨重启 `callId` 撞号、上下文压缩 `session/fork` 免重放 #16 与 `agy 1.5.27` 适配）
 
-- **修复：MCP 桥重建/重启后 `#callSeq` 归零导致 `callId` 撞号引发 DSH 历史会话重放报 `corrupt`（#17）**（[src/bridge/mcp-bridge.ts](../src/bridge/mcp-bridge.ts)、`tests/mcp-bridge-concurrency.test.ts`）：
+- **修复：MCP 桥重建/重启后 `#callSeq` 归零导致 `callId` 撞号引发 DSH 历史会话重放报 `corrupt`（#17）**（[src/bridge/mcp-bridge.ts](../src/bridge/mcp-bridge.ts)、[tests/mcp-bridge-concurrency.test.ts](../tests/mcp-bridge-concurrency.test.ts)）：
   - 为 `McpToolBridge` 构造时生成实例级 48-bit 随机前缀 `#instanceId = randomBytes(6).toString('hex')`，`callId` 格式升级为 `dsh-tools-<12位hex>-<seq>`（总长约 24–28 字符，兼顾跨进程/跨 HMR 重载防碰撞与 OpenAI 等跨 Provider 重放 40 字符上限）；
   - 补充跨实例重启 `callId` 全局唯一性与长度合规单测。
 - **优化：上下文压缩（`purpose === 'compaction'`）优先走 `session/fork` 免冷重放，避免长对话 150 KB 截断（#16）**（[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/session-lifecycle.ts](../src/session/session-lifecycle.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：
@@ -256,13 +232,6 @@
   - `latestUserRequest()` 将 `schedule` / `im` / `webhook` 纳入直接触发来源，避免定时任务冷重放时把上一轮旧用户命令塞入 `<dsh-current-request>`；
   - 更新 [docs/claims.md](../docs/claims.md) #54 并新增 #55–#57 实测与逆向台账。
 - **验证**：`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 156/156）以及本机 `agy 1.5.27` 真机回归（`tests/real-session-core.test.ts` 8/8 含压缩 `session/fork` 端到端、`tests/integration-real-agent.test.ts` 8/8、`tests/real-usage-accounting.test.ts` 2/2 与构建产物 `PreToolUse` 探针）全部通过。
-
-## 1.3.14-team.1 · 2026-12-09（重启会话恢复与编排器路由兼容）
-
-- **修复维护重启后会话映射丢失**：已交付的工具调用步骤即使尚未完成整个 prompt，也立即保存会话映射和输出游标；重启后仅接受与原调用精确匹配的工具结果，伪造或孤立结果仍拒绝复用。
-- **支持编排器合法切换**：路由指纹识别恢复后的真实 Antigravity lane provider，同一路由下模型与思考档位原位切换；合法系统提示变化可新建 ACP 会话保留历史，任意历史或工具身份漂移仍 fail-closed。
-- **修复热更新与重试边界**：无关会话不被退休实例重置，挂起工具不被主动中止；移交严格匹配账号和工具身份；瞬态重试保留原账号与 ACP 链路、每轮使用独立游标、耗尽时只产生一个终态并正确清理。
-- **上游整合**：保留上游 1.3.14 的托管 CustomAgent、原生媒体读取权限收紧、直接工具目录与生命周期拆分；本机类型检查、构建及 152 项离线/临时回归通过，29 项需要真实账号环境的用例按条件跳过。
 
 ## 1.3.14 · 2026-12-09（托管最小 CustomAgent 裁剪、双重锁死修复 #13、adapter 薄外观拆分与 #15 收尾）
 
@@ -289,7 +258,7 @@
   - `#openNewSession` / `#resumeSession` / `#forkSession` 拿到 `configOptions` 后、写入 `CatalogStore` 前前置检测目标模型缺失（及 `set_config_option` / `reuse` / `onTerminate` 命中 `Unknown model ID`），跳过脏目录入库并自动退位旧进程重试 1 次（活会话 `reuse` 通过 `snapshotEntry` + `session/resume` 免重放无缝接续）；配套 60s `(account, model)` 防风暴冷却与同链并发兄弟共享重试，选型成功后立即清冷却；
   - 收窄 `#resumeSession` 删盘条件：**仅远端明确返回 `-32002`（会话不存在）时**删除 `sessions.json` 映射，`Unknown model ID`、超时、断链等一律保留持久化映射；
   - `CatalogStore` 对被动 ACP 目录观测加防收缩保护（拒绝残缺观测覆盖整表写盘 `catalog.json` 并输出 `warn`），启动加载时自动识别旧版已受损 `catalog.json` 并促使 `listAllModels` 拉一次 `agy models` 补齐；用户显式强制刷新（`force: true`）拿到非空官方 CLI 清单时权威收敛已退役模型。
-- **验证**：`tests/agent-link.test.ts` 与 `tests/session-core.test.ts` 补齐 `eagerMcpServers` / `mcpCapabilities.http` 与 #15 全套回归单测；`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 152/152）、`tests/real-session-core.test.ts`（7/7）、`tests/integration-real-agent.test.ts`（8/8）及 `tests/real-usage-accounting.test.ts`（2/2）均在本机 `agy 1.5.26` 全绿通过。
+- **验证**：[tests/agent-link.test.ts](../tests/agent-link.test.ts) 与 [tests/session-core.test.ts](../tests/session-core.test.ts) 补齐 `eagerMcpServers` / `mcpCapabilities.http` 与 #15 全套回归单测；`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 152/152）、`tests/real-session-core.test.ts`（7/7）、`tests/integration-real-agent.test.ts`（8/8）及 `tests/real-usage-accounting.test.ts`（2/2）均在本机 `agy 1.5.26` 全绿通过。
 
 ## 1.3.12 · 2026-12-08（OTel `/v1/traces` 异步用量校准、跨 Turn/跨进程前缀缓存基线与冷启动续轮容错）
 
@@ -301,7 +270,7 @@
   - 新增 `SessionUsageMemory` 按 `sessionId` 记忆上下文前缀水位与历史 `executionId`（隔离上一回合晚到 span 串台），并在 `sessions.json` 持久化 `lastContextTokens`（跨进程 `session/resume` / `session/fork` 在 10 分钟热缓存窗内自动延续热基线；切换模型或思考档位时自动归零按冷启动估算）。
 - **修复：冷启动空 `catalog.json` 步间 `reasoningEffort` 漂移触发 `AGY_SESSION_UNRECOVERABLE`**（[src/session/session-reuse.ts](../src/session/session-reuse.ts)）：
   - `ContinuationState` 改用去掉思考档位的 `routeBaseFingerprint`（`provider / model / system`）校验工具续轮，避免首次冷启动期间目录刷新导致 `reasoningEffort` 从默认 `medium` 漂移为 `high` 时误杀在途 ACP 工具回合；新档位在下一轮复用时由 `session/set_config_option` 原位同步，中途切模型或改系统提示仍严格拒绝。
-- **验证**：新增 `tests/usage-accounting-otel.test.ts`（10 项专项单测）；`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 148/148）、`tests/real-usage-accounting.test.ts`（2/2）、`tests/real-session-core.test.ts`（7/7）、真机 OTLP `/v1/traces` 鉴权探针及真实 DSH Headless + 外部 MCP Server 端到端验证全部通过。
+- **验证**：新增 [tests/usage-accounting-otel.test.ts](../tests/usage-accounting-otel.test.ts)（10 项专项单测）；`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 148/148）、`tests/real-usage-accounting.test.ts`（2/2）、`tests/real-session-core.test.ts`（7/7）、真机 OTLP `/v1/traces` 鉴权探针及真实 DSH Headless + 外部 MCP Server 端到端验证全部通过。
 
 ## 1.3.11 · 2026-12-08（全面单飞与并发竞态加固：消除 `agy` 进程风暴、链路引用泄漏与客户端失效脏写回）
 
@@ -366,7 +335,7 @@
 - **修复：复用会话 `-32002` 自愈与上游错误/`/credits` 诊断增强**（[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/runtime/agy-cli.ts](../src/runtime/agy-cli.ts)）：
   - 复用会话在 `session/set_config_option` 遇到 `-32002` 时自动清理失效映射并无缝冷重放重建；`session/prompt` 遇 `-32002` 时同步清理磁盘持久化映射并输出清晰指引；
   - `describeUpstreamErrorNotice` 新增识别 Vertex 模型不可用（`1.5.3`）与新版 HTTP 403 账号/账单拦截通告（`1.5.24`）；`fetchAgyCredits` 同步解析 JSON stdout 中的 `error` 与 `finished_reason`。
-- **断言与验证**：[docs/claims.md](claims.md) 新增真机断言 `#47`（记录 `agy 1.5.25` `disableBuiltInTools` 现状、`autoReview`、`--include-default-customizations=false` A/B 实测及 `agy conversations` 隔离行为）；修复真机测试桩 `tests/fixtures/mcp-probe-server.mjs` 日志目录缺失；离线与真实 CLI 套件 131/131、真机 `real-usage-accounting` 2/2、`integration-real-agent` 8/8 全部通过。
+- **断言与验证**：[docs/claims.md](claims.md) 新增真机断言 `#47`（记录 `agy 1.5.25` `disableBuiltInTools` 现状、`autoReview`、`--include-default-customizations=false` A/B 实测及 `agy conversations` 隔离行为）；修复真机测试桩 [tests/fixtures/mcp-probe-server.mjs](../tests/fixtures/mcp-probe-server.mjs) 日志目录缺失；离线与真实 CLI 套件 131/131、真机 `real-usage-accounting` 2/2、`integration-real-agent` 8/8 全部通过。
 
 ## 1.3.7 · 2026-12-05（接入 `agy usage --json` 与 ACP `session/fork` 免重放分叉、修复多步上下文环归零并清理旧版回退）
 
@@ -409,7 +378,7 @@
 - **修复（[#10](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/10)）：工具续轮阶段不再静默吞掉 `subagent-settled`、`tool-jobs` 等步间到达的宿主消息**（[src/session/session-reuse.ts](../src/session/session-reuse.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：
   - `ContinuationState` 新增 `collectMidTurnHostMessages()`（与 `accepts()` 共享 `#matchContinuation()`），在 `rotateContinuation()` 刷新 `#knownIds` 前完整收集「`assistant` 与 `tool` 之间夹带 + `tool` 结果尾部被裁」的全部新增宿主消息（含 `subagent-settled`、`tool-jobs`、`agent-message`、`time-context`、`developer` 快照等），并修正无 `source` 的手造 `RequestUserInput` 仍按人类用户发言处理。
   - 新增 `buildMidTurnHostContent()`，将步间宿主消息以 `<dsh-mid-turn-events>` 信封与标准 `<dsh-message role="...">` 编码（支持附带图像块），在 `#runContinuation()` 中优先挂载到最后一个非报错 `BridgeToolResult` 末尾随 `deliverToolResults()` 零中断透传给 ACP。
-- **验证**：`tests/session-core.test.ts` 与 `tests/real-session-core.test.ts` 补齐 Issue #9 / #10 单元与真机端到端回归用例；离线校验、真机状态机回归（`real-session-core`）、`real-injection-regression`、`real-restart-resume` 及发版前真机集成套件（`integration-real-agent`、`real-usage-accounting`）全量通过。
+- **验证**：[tests/session-core.test.ts](../tests/session-core.test.ts) 与 [tests/real-session-core.test.ts](../tests/real-session-core.test.ts) 补齐 Issue #9 / #10 单元与真机端到端回归用例；离线校验、真机状态机回归（`real-session-core`）、`real-injection-regression`、`real-restart-resume` 及发版前真机集成套件（`integration-real-agent`、`real-usage-accounting`）全量通过。
 
 ## 1.3.3 · 2026-12-03（MCP 工具预算二分水位与溢出口路由、JSON Schema 兼容性清洗、验证拒绝加固与彻底瘦身）
 
@@ -439,13 +408,13 @@
 - **修复：交互登录 `openBrowser` 等待期 `unhandledRejection` 竞态**（[src/accounts/agy-auth-driver.ts](../src/accounts/agy-auth-driver.ts)）：为 `session.result` 提前挂无副作用异常观测标记，防止登录进程在打开浏览器期间提前退出触发 Node `unhandledRejection`。
 - **修复：切换或删除当前账号后额度药丸串显上一个账号旧额度**（[src/client/remote.ts](../src/client/remote.ts)、[src/client/quota-view.tsx](../src/client/quota-view.tsx)）：切到无缓存新账号时清空 `currentQuotaCache` 与在途请求表，拦截旧账号在途响应回写，药丸订阅收到账号变更时同步清空旧进度条。
 - **修复：热更新 `agyCliPath` 联动刷新模型目录**（[src/index.ts](../src/index.ts)）：`loader/volatile-update` 监听 `agyCliPath`，变更时清空 `CatalogStore` CLI 模型缓存并触发 `llm/models-updated`。
-- **测试**：`tests/auth-and-accounts.test.ts`、`tests/remote-and-plugin.test.ts`、`tests/client-bundle.test.ts` 补齐全部 7 项回归单测，离线全量测试 12 文件 / 109 用例通过，本机 `AGY_REAL_ACP=1` 实机套件 3 文件 / 15 用例全绿。
+- **测试**：[tests/auth-and-accounts.test.ts](../tests/auth-and-accounts.test.ts)、[tests/remote-and-plugin.test.ts](../tests/remote-and-plugin.test.ts)、[tests/client-bundle.test.ts](../tests/client-bundle.test.ts) 补齐全部 7 项回归单测，离线全量测试 12 文件 / 109 用例通过，本机 `AGY_REAL_ACP=1` 实机套件 3 文件 / 15 用例全绿。
 
 ## 1.3.1 · 2026-12-02（修复升级/HMR 重载后 `remote.antigravity` 全部方法失效）
 
 - **修复：HMR 重载后 `remote.antigravity` 端点永久缺失，设置页报 `its strict definition was withdrawn and SRC fallback is forbidden`**（[src/remote/service.ts](../src/remote/service.ts)）：Cordis 热重载的顺序是**先 apply 新实例、后 dispose 旧实例**（`Fiber._reload`），而旧实例仍持有 `dsh-bundle-antigravity-acp#host` 这个 package face，于是新实例的 `typert.register()` 抛「already registered」后被 `catch` 吞掉、彻底放弃注册；紧接着旧实例 dispose 把 10 个 endpoint 全部 `withdraw`，从此 `local.hasSeen(endpoint) === true` 而 `local.get(endpoint) === undefined`，Gateway 拒绝回退反射解析，每次调用必报该错。
   - 现改为**占用时有界重试**（每 100ms，最多 300 次 / 30s）：等待上一实例释放后立即补注册；effect 释放时清理定时器并撤销自己那次注册。首次占用只记 `info`（属于预期重载过程），重试耗尽才 `warn`。
-- **测试**：`tests/remote-and-plugin.test.ts` 新增用例「retries remote registration while the previous HMR instance still owns it, then re-registers after release」，模拟连续两次占用后成功补注册，并断言释放后自身注册被撤销、无残留。
+- **测试**：[tests/remote-and-plugin.test.ts](../tests/remote-and-plugin.test.ts) 新增用例「retries remote registration while the previous HMR instance still owns it, then re-registers after release」，模拟连续两次占用后成功补注册，并断言释放后自身注册被撤销、无残留。
 
 ## 1.3.0 · 2026-12-01（合规重构：移除自管 OAuth 与直连 Google HTTP 额度，登录与额度全部交由官方 agy）
 
@@ -461,19 +430,19 @@
 - **优化 `role === 'system'` 消息序列化**（[`src/session/transcript.ts`](../src/session/transcript.ts)）：纯文本系统消息改为无转义多行正文输出（原文一字不改），去掉 `[{"type":"text","text":"..."}]` 包装与 `\n` / `\"` 转义噪音，减少字节预算占用；含闭合标签或非纯文本块时安全回退 JSON 并转义 `</dsh-message>`，`parsePromptTranscript` 无歧义往返。
 - **红线固化**：在 [AGENTS.md](../AGENTS.md) 与 [claims.md](claims.md) 写死「零自管 OAuth / 零直连 Google HTTP / 不做指纹对抗（绝不改写 Harness 字样以绕过风控，也不修改官方 `agy`）」；README 增补使用范围说明。
 - **断言**：[claims.md](claims.md) 新增 **#40**（真机实测官方隔离登录与探测链路），#20 自管 OAuth 标记为已下线，#32 钥匙串降级为「仅登记上游行为、插件不再读取」。
-- **测试**：重写 `tests/auth-and-accounts.test.ts` 覆盖隔离元数据/fail-closed 标记/日志邮箱解析/无 secret 种子/验证链接白名单/账号状态机，并新增实机用例（真实 `agy acp --login` 出 URL、空 `--gemini-dir` 严格未登录、系统账号探测邮箱、未登录 `/usage` 15s 内中止）；`tests/remote-and-plugin.test.ts` 改为校验「无 CLI → `cli-missing` 且不回落 HTTP」与可选 `/credits`；`tests/session-core.test.ts` 补充纯文本 `system` 序列化与回退往返用例。
+- **测试**：重写 [tests/auth-and-accounts.test.ts](../tests/auth-and-accounts.test.ts) 覆盖隔离元数据/fail-closed 标记/日志邮箱解析/无 secret 种子/验证链接白名单/账号状态机，并新增实机用例（真实 `agy acp --login` 出 URL、空 `--gemini-dir` 严格未登录、系统账号探测邮箱、未登录 `/usage` 15s 内中止）；[tests/remote-and-plugin.test.ts](../tests/remote-and-plugin.test.ts) 改为校验「无 CLI → `cli-missing` 且不回落 HTTP」与可选 `/credits`；[tests/session-core.test.ts](../tests/session-core.test.ts) 补充纯文本 `system` 序列化与回退往返用例。
 
 ## 1.2.8 · 2026-12-01（修复常规对话在 Gemini 4 Neon 触发上游连续 HTTP 429 的回归）
 
 - **修复（回退 `v1.2.5`～`v1.2.7` 回归）：常规对话不再将 DSH `role === 'system'` 消息注入 `_meta.antigravity.systemPrompt.append`**（[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[docs/claims.md](claims.md) #39）：真机 A/B 探针证实 Cloud Code Assist 上游对 `systemInstruction`（`systemPrompt.append`）执行第三方 Harness 身份风控，哪怕仅注入 48 字节 `"You are an AI agent powered by DeepSeek Harness."` 也会在 `Gemini 4 Neon` 上 100% 触发连续 8 次 `HTTP 429 RESOURCE_EXHAUSTED`。现恢复为**仅显式 one-shot `options.system`**（如 `session-title`）走 `systemPrompt.append`，常规对话的 DSH 系统消息与工具策略/签名留在 `USER_INPUT`；`v1.2.5`～`v1.2.7` 的其余全部能力（`_meta.disableBuiltInTools`、`models.availableModels` 吸收、MCP `listChanged`、额度缓存与模型即时切换）完整保留。
-- **测试**：`tests/session-core.test.ts` 更新回归用例，锁死常规对话不向 `systemPrompt.append` 注入 DSH `role === 'system'`、one-shot `options.system` 仍走 `systemPrompt.append`；同时将 `CatalogStore` 上下文窗口测试中的 `setTimeout(30)` 替换为 `await store.flush()` 消除 CI 偶发抖动。
+- **测试**：[tests/session-core.test.ts](../tests/session-core.test.ts) 更新回归用例，锁死常规对话不向 `systemPrompt.append` 注入 DSH `role === 'system'`、one-shot `options.system` 仍走 `systemPrompt.append`；同时将 `CatalogStore` 上下文窗口测试中的 `setTimeout(30)` 替换为 `await store.flush()` 消除 CI 偶发抖动。
 
 ## 1.2.7 · 2026-12-01（优化额度请求流畅度与缓存共享，模型显示/隐藏开关改为点击即时生效）
 
 - **优化：Host 侧额度取数复用内存 `accessToken` 与 `projectId`**（[src/auth/code-assist.ts](../src/auth/code-assist.ts)、[src/remote/service.ts](../src/remote/service.ts)）：新增按账号进程内 `CodeAssistSessionCache`（`projectId/plan` 缓存 30 分钟，`accessToken` 在有效期内复用，401/403 或账号重登自动失效重刷），将热刷/手动刷新由 3 次串行外网请求降至 1 次；强制刷新偶发失败时保留原有有效缓存。
 - **优化：Client 侧额度缓存共享、并发去重与 SWR 无闪烁**（[src/client/remote.ts](../src/client/remote.ts)、[src/client/quota-view.tsx](../src/client/quota-view.tsx)、[src/client/settings/AccountsTab.tsx](../src/client/settings/AccountsTab.tsx)）：药丸与设置页账号卡片共享客户端额度快照缓存并双向同步，首帧零闪烁渲染；切账号命中目标账号缓存时 0ms 切换且后台仅做非强制校验；刷新失败时通过 `mergeQuotaUpdate()` 保留旧额度百分比与进度条并温和提示错误。
 - **优化：模型显示/隐藏改为点击即时生效**（[src/client/settings/SettingsCard.tsx](../src/client/settings/SettingsCard.tsx)、[src/client/settings/ModelsTab.tsx](../src/client/settings/ModelsTab.tsx)、[src/client/i18n.ts](../src/client/i18n.ts)）：移除模型分页的 `DirtyBar` 保存栏，单个开关及批量「全部显示 / 全部隐藏」均改为 0ms 乐观更新 + 后台串行防竞态提交（含 revision 冲突自动刷新重试与失败回滚）；消除首次加载时的只读提示短暂闪烁。
-- **测试**：`tests/auth-and-accounts.test.ts` 与 `tests/client-bundle.test.ts` 补齐 `CodeAssistSessionCache`、客户端额度共享/去重与真实打包产物模型即时切换回归测试。
+- **测试**：[tests/auth-and-accounts.test.ts](../tests/auth-and-accounts.test.ts) 与 [tests/client-bundle.test.ts](../tests/client-bundle.test.ts) 补齐 `CodeAssistSessionCache`、客户端额度共享/去重与真实打包产物模型即时切换回归测试。
 
 ## 1.2.6 · 2026-12-01（升级 dsh-provider-ui 至 ^0.2.0 并重建客户端产物）
 
@@ -485,29 +454,29 @@
 - **清理：移除 `agy 1.5.21` 已失效的 `enabledTools` / `eagerMcpServers`，统一发送 `_meta.disableBuiltInTools: true`**（[src/session/adapter.ts](../src/session/adapter.ts)、[docs/claims.md](claims.md)）：同步更正上游断言台账 #11–#13。
 - **增强：MCP 桥支持 `tools.listChanged` 动态工具刷新与 `deferLoading` 优先压缩**（[src/bridge/mcp-bridge.ts](../src/bridge/mcp-bridge.ts)、[src/session/tool-args.ts](../src/session/tool-args.ts)）：声明 `capabilities.tools.listChanged: true`，在工具目录变化后通过活跃 `tools/call` 的 Streamable HTTP 响应 SSE 流内联推送 `notifications/tools/list_changed`（真机 `agy 1.5.21` 实测可立即触发回合中重拉 `tools/list`，台账 #31 升级为 ✅）；超预算压缩工具描述时优先压缩 `deferLoading: true` 工具，尽量完整保留核心工具描述。
 - **优化：直采 `session/new` / `session/resume` 的 `models.availableModels`**（[src/session/catalog-store.ts](../src/session/catalog-store.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：新增 `observeAvailableModels()`，直接折叠 ACP 会话响应的完整模型档位清单并缓存为 `acpFamilyTiers`，无需依赖外部 `agy models` CLI 子进程即可获知各家族精确思考档位（台账新增 #38）。
-- **测试与验证**：`tests/session-core.test.ts` 与 `tests/mcp-bridge-concurrency.test.ts` 补齐回归用例；`npm run check`（13/13 文件 115 用例，含 `real-session-core.test.ts`）与 `AGY_REAL_ACP=1` 真机集成/用量对账（2/2 文件 9 用例）全部通过。
+- **测试与验证**：[tests/session-core.test.ts](../tests/session-core.test.ts) 与 [tests/mcp-bridge-concurrency.test.ts](../tests/mcp-bridge-concurrency.test.ts) 补齐回归用例；`npm run check`（13/13 文件 115 用例，含 `real-session-core.test.ts`）与 `AGY_REAL_ACP=1` 真机集成/用量对账（2/2 文件 9 用例）全部通过。
 
 ## 1.2.4 · 2026-12-01（修复跨 Provider 切回 Gemini 缺映射无法续聊、长历史冷重放截断丢失中间回复）
 
 - **修复（[#6](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/6)）：Gemini → 其它 provider → Gemini 切回时缺少会话映射不再报 `AGY_SESSION_UNRECOVERABLE`**（[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：新增 `lastAssistantFromOtherProvider()`，仅当最近一条助手回复的 `source.provider` 明确为其它 provider 时，映射缺失改走 `reset-fresh`（历史保留）；同 provider、来源不明、关闭 `resumeSessions` 的不可恢复保护保持不变。
 - **修复：冷重放引入 150 KB UTF-8 字节预算**（[src/session/transcript.ts](../src/session/transcript.ts)）：`buildFullPrompt` 超预算时依次显式省略较早的工具结果、整条省略最早消息（插入省略说明）、最后才省略本轮较早工具结果；系统消息、当前请求及其后回复永不丢弃，短对话不裁剪，避免撞上 `agy acp` 单次 `USER_INPUT` ~178 KB 尾部截断（[docs/claims.md](claims.md) #37）。
-- **测试**：`tests/session-core.test.ts` 补齐函数级回归；新增真机回归 `tests/real-long-history-switchback.test.ts`（读取本机 DSH 会话日志，需 `AGY_REAL_ACP=1` 与 `AGY_LONG_HISTORY_SESSION`）：1.09 MB 长历史切回实测 1,124,492 B → 146,503 B，模型可见中间 provider 回复，下一轮原位复用；修复前同场景复现 `AGY_SESSION_UNRECOVERABLE`。
+- **测试**：[tests/session-core.test.ts](../tests/session-core.test.ts) 补齐函数级回归；新增真机回归 [tests/real-long-history-switchback.test.ts](../tests/real-long-history-switchback.test.ts)（读取本机 DSH 会话日志，需 `AGY_REAL_ACP=1` 与 `AGY_LONG_HISTORY_SESSION`）：1.09 MB 长历史切回实测 1,124,492 B → 146,503 B，模型可见中间 provider 回复，下一轮原位复用；修复前同场景复现 `AGY_SESSION_UNRECOVERABLE`。
 
 ## 1.2.3 · 2026-11-30（新增账号登录支持 Refresh Token 导入）
 
-- **新增：通过 Refresh Token（RT）导入账号**（[src/accounts/manager.ts](../src/accounts/manager.ts)、[src/shared/rpc-contract.ts](../src/shared/rpc-contract.ts)、[src/remote/service.ts](../src/remote/service.ts)、[src/client/remote.ts](../src/client/remote.ts)、[src/client/settings/AccountsTab.tsx](../src/client/settings/AccountsTab.tsx)）：设置页「账号」标签顶部新增「导入 RT」入口，支持粘贴纯 `refresh_token`、`refresh_token=...` 键值行，以及平铺或嵌套 `token.{...}` 的 JSON 文件（如 `antigravity-oauth-token` / `acp_token.json`）；后端通过 Google OAuth token 端点换发 `access_token` 校验有效性并自动拉取账号邮箱，以 0600 原子落盘隔离账号凭据并在当前账号未就绪时自动激活；同步补齐中英文词条与单元测试（`tests/auth-and-accounts.test.ts`、`tests/settings-and-shared.test.ts`）。
+- **新增：通过 Refresh Token（RT）导入账号**（[src/accounts/manager.ts](../src/accounts/manager.ts)、[src/shared/rpc-contract.ts](../src/shared/rpc-contract.ts)、[src/remote/service.ts](../src/remote/service.ts)、[src/client/remote.ts](../src/client/remote.ts)、[src/client/settings/AccountsTab.tsx](../src/client/settings/AccountsTab.tsx)）：设置页「账号」标签顶部新增「导入 RT」入口，支持粘贴纯 `refresh_token`、`refresh_token=...` 键值行，以及平铺或嵌套 `token.{...}` 的 JSON 文件（如 `antigravity-oauth-token` / `acp_token.json`）；后端通过 Google OAuth token 端点换发 `access_token` 校验有效性并自动拉取账号邮箱，以 0600 原子落盘隔离账号凭据并在当前账号未就绪时自动激活；同步补齐中英文词条与单元测试（[tests/auth-and-accounts.test.ts](../tests/auth-and-accounts.test.ts)、[tests/settings-and-shared.test.ts](../tests/settings-and-shared.test.ts)）。
 
 ## 1.2.2 · 2026-11-30（模型展示分组与额度匹配改为上游驱动，修复 Argon 等子系列无独立额度组时显示未知）
 
 - **重构：解耦模型展示分组与上游额度池匹配**（[src/shared/model-groups.ts](../src/shared/model-groups.ts)、[src/client/settings/ModelsTab.tsx](../src/client/settings/ModelsTab.tsx)、[src/client/quota-view.tsx](../src/client/quota-view.tsx)）：移除硬编码的 `MODEL_GROUPS`（`gemini`/`claude`/`argon`）白名单；设置页模型列表改用 `modelDisplayGroup()` 按厂商/主前缀动态归类（`gemini-4-argon` 归入 `Gemini`，未知前缀自动成组）；`groupedQuotas()` 改为完全以上游返回的 `groups` 为准并保留空窗口组以便排障。
 - **修复：4 级模型-额度匹配，解决无独立 Argon 额度组时药丸长期显示「未知」**（[src/shared/model-groups.ts](../src/shared/model-groups.ts)、[src/shared/rpc-contract.ts](../src/shared/rpc-contract.ts)、[src/auth/code-assist.ts](../src/auth/code-assist.ts)、[src/runtime/agy-cli.ts](../src/runtime/agy-cli.ts)）：解析并透传上游 `QuotaGroup` 可选字段 `id` 与 `models`；`resolveQuotaGroupForModel()` 按「上游显式 `models` 声明（`exact`）→ 模型特异性子词元匹配（`specific`）→ 主家族词元回退（`family-fallback`）」顺序匹配，上游有独立 Argon 组时优先命中，无独立组时透明回退至所属主家族组并在 tooltip 中标注「共享额度组」，同时在药丸上直接显示实际命中的上游组名。
-- **测试**：在 `tests/settings-and-shared.test.ts`、`tests/auth-and-accounts.test.ts` 与 `tests/runtime-proxy-env.test.ts` 补齐动态分组、4 级额度匹配、空窗口组保留与 `id`/`models` 解析单元测试。
+- **测试**：在 [tests/settings-and-shared.test.ts](../tests/settings-and-shared.test.ts)、[tests/auth-and-accounts.test.ts](../tests/auth-and-accounts.test.ts) 与 [tests/runtime-proxy-env.test.ts](../tests/runtime-proxy-env.test.ts) 补齐动态分组、4 级额度匹配、空窗口组保留与 `id`/`models` 解析单元测试。
 
 ## 1.2.1 · 2026-11-29（彻底修复思考档位与模型切换触发全量冷重放、及跨会话默认档位污染）
 
 - **修复：思考档位与同 provider 切模型改为原位 `session/set_config_option` 热切，彻底消除这两类场景的全量冷重放**（[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/model-router.ts](../src/session/model-router.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：此前 `evaluateRecordContinuity` 在思考档位或模型变化时返回 `reset-fresh`，导致新建 ACP 会话并重放全量历史；长会话重放极易撞上 `agy acp` 单次 `USER_INPUT` ~178 KB 尾部硬截断上限，裁掉近期对话与最新用户请求。现实测确认 `agy acp` 在 live 复用（`reuse`）与跨进程恢复（`session/resume`）时均支持原位热切 `thought_level` 与 `model`（含 Gemini ↔ Claude 跨家族切换）并保留上下文，故统一改为原位 `applySessionSelection()` + 增量发送（免重放）；同时在 `#resumeSession` 遇用户取消或档位不支持时不误删磁盘映射，并保持 `ROUTE_FINGERPRINT_VERSION = 3` 兼容既有 `sessions.json`。
 - **修复：阻断单会话档位覆写污染全局 `defaultEffort`**（[src/session/adapter.ts](../src/session/adapter.ts)）：仅在 `session/new` 返回的原始配置（施加单会话覆写之前）中学习 agent 默认档位；`applySessionSelection` 之后、`#resumeSession`、复用热切及回合中 `config_option_update` 统一改为 `authoritative: false`，仅更新模型选项表、不再改写全局 `defaultEffort`，避免其它对话切换档位牵连使用 `adapterDefaults` 的老会话。
-- **测试与断言**：在 [docs/claims.md](claims.md) 登记 #36 / #37 真机断言；在 `tests/session-core.test.ts` 与 `tests/real-session-core.test.ts` 补齐 live 复用热切、跨进程 `resume` 原位切换零重放及全局 `defaultEffort` 隔离回归测试。
+- **测试与断言**：在 [docs/claims.md](claims.md) 登记 #36 / #37 真机断言；在 [tests/session-core.test.ts](../tests/session-core.test.ts) 与 [tests/real-session-core.test.ts](../tests/real-session-core.test.ts) 补齐 live 复用热切、跨进程 `resume` 原位切换零重放及全局 `defaultEffort` 隔离回归测试。
 
 ## 1.2.0 · 2026-11-28（采用 `dsh-provider-ui` 统一 DSH Provider UI/UX）
 
@@ -516,20 +485,20 @@
 ## 1.1.3 · 2026-11-28（适配 `agy 1.5+` MCP 工具总字节预算，防止工具过多时静默淘汰 `bash` / `edit` 等核心工具）
 
 - **修复（[#4](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/4)）：MCP 桥工具清单超预算时自动渐进压缩 `description`**（[src/session/tool-args.ts](../src/session/tool-args.ts)、[src/bridge/mcp-bridge.ts](../src/bridge/mcp-bridge.ts)）：上游 `agy 1.5+` 对 `eagerMcpServers` 暴露给模型的 MCP 工具存在 ~64 KiB 总 schema 字节上限，当 DSH 启用较多插件/MCP 工具导致总体积超限时，`agy` 会按体积从大到小静默淘汰工具，最先被丢弃的是描述较长的 `bash`、`edit`、`subagent`、`workflow` 等核心工具。现新增 `compactToolSchemas()`：总字节在安全预算内原样透传，超限时分档渐进精简 `description` 文本，绝不改动工具名、参数名（含名为 `description` 的参数键）、`type`、`enum`、`required`、`items` 等结构字段；桥内 `scope.tools` 仍保留完整原始 schema 供参数预检与权限匹配使用。
-- **测试与断言**：在 `tests/mcp-bridge-concurrency.test.ts` 补齐 110 工具超预算压缩单元测试，在 [docs/claims.md](claims.md) 登记 #35 真机 `agy 1.5.18` 断言（实测 150 工具全部可见）。
+- **测试与断言**：在 [tests/mcp-bridge-concurrency.test.ts](../tests/mcp-bridge-concurrency.test.ts) 补齐 110 工具超预算压缩单元测试，在 [docs/claims.md](claims.md) 登记 #35 真机 `agy 1.5.18` 断言（实测 150 工具全部可见）。
 
 ## 1.1.2 · 2026-11-28（修复 `agy 1.5+` 权限请求被误拒导致工具回合报 `AGY_EMPTY_RESPONSE`）
 
 - **修复（[#5](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/5)、[#4](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/4)）：兼容 `agy 1.5+` 的 MCP 桥权限请求格式**（[src/session/permission.ts](../src/session/permission.ts)）：`agy acp`（不带 `--dangerously-skip-permissions`）调用 DSH MCP 桥工具时发出 `toolCall.name = "mcp_dsh-tools_<tool>"`（多会话下带 8 位 hex 哈希 `mcp_dsh-tools_<hash>_<tool>`）、`title = "Run <toolCall.name>"`（无 `?`）、无 `_meta`。旧版 `parsePermissionHandoff` 未识别该格式，导致合法的桥工具调用被插件误拒为原生能力请求并使回合空结束。现已精确匹配 `mcp_<serverName>[_<8hex>]_<tool>` 与哈希 `serverName`，同时继续严格拒绝原生能力与非本桥工具；脱敏诊断 `describePermissionRequest` 同步新增 `programmaticName: 'bridge-mcp'`。
 - **修复：权限/原生能力被拒绝导致空回合时不再吞成笼统的 `AGY_EMPTY_RESPONSE`**（[src/session/turn-runner.ts](../src/session/turn-runner.ts)）：当本轮存在被拒绝的原生能力或未识别工具权限请求（`nativeRefusals > 0`）且随后以 `end_turn` 空结束时，明确报 `AGY_NATIVE_ACTIVITY_REFUSED` 并给出拒绝次数。
 - **修复：`isAgyCliExecutable` 兼容官方 CLI 别名 `antigravity` / `antigravity.exe`**（[src/runtime/binary.ts](../src/runtime/binary.ts)）：指向 `antigravity` / `antigravity.exe` 时同样自动补齐 `acp` 子命令且不附带旧版 Linux `--uid=`。
-- **测试加固**：移除 `tests/real-session-core.test.ts` 与 `tests/helpers/real-adapter.ts` 中的 `--dangerously-skip-permissions`，使真机回归套件直接覆盖真实生产权限握手链路；在 `tests/session-core.test.ts` 与 [docs/claims.md](claims.md) 补齐单元测试与 #34 真机断言。
+- **测试加固**：移除 [tests/real-session-core.test.ts](../tests/real-session-core.test.ts) 与 [tests/helpers/real-adapter.ts](../tests/helpers/real-adapter.ts) 中的 `--dangerously-skip-permissions`，使真机回归套件直接覆盖真实生产权限握手链路；在 [tests/session-core.test.ts](../tests/session-core.test.ts) 与 [docs/claims.md](claims.md) 补齐单元测试与 #34 真机断言。
 
 ## 1.1.1 · 2026-11-27（修复本机仅安装新版 `agy` CLI 时找不到 ACP server 二进制及未自动传 `acp` 子命令）
 
 - **修复（[#4](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/4)）：`ensureAgentBinary` 支持自动回退发现本机官方 `agy` CLI**（[src/runtime/binary.ts](../src/runtime/binary.ts)、[src/runtime/acp-runtime.ts](../src/runtime/acp-runtime.ts)）：当 `config.binaryPath`、`AGY_ACP_BIN` 与缓存目录（1.4.0）均未命中时，自动复用 `agyCliCandidates` 依次查找 `config.agyCliPath`、`AGY_CLI_BIN`、`PATH` 与平台默认安装目录（`~/.local/bin/agy`、`~/bin/agy`、`%LOCALAPPDATA%\agy\bin\agy.exe`），不再因 DSH 进程未继承 shell 环境变量或缺少旧版 1.4.0 独立缓存而报错 `AGY_BINARY_MISSING`。
 - **修复（[#4](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/4)）：指向统一 `agy` CLI 时自动以 `acp` 子命令启动**（[src/runtime/binary.ts](../src/runtime/binary.ts)、[src/runtime/acp-runtime.ts](../src/runtime/acp-runtime.ts)）：新增 `isAgyCliExecutable` 与 `resolveAgentArgs`，无论通过 `binaryPath`、`AGY_ACP_BIN` 还是自动回退解析到 `agy` / `agy.exe`，均自动补齐 `['acp', ...extraArgs]`（若 `extraArgs` 首位已是 `acp` 则不重复），且不再附加旧版独立 `agy_acp_server.par` 在 Linux 上的 `--uid=` 参数；旧版独立 server 行为保持不变。
-- **测试与文档**：在 `tests/runtime-proxy-env.test.ts` 补齐默认目录 / `PATH` / `cliPath` / `AGY_ACP_BIN` 回退与多平台参数构造单元测试；同步更新 [src/settings.ts](../src/settings.ts)、[docs/configuration.md](configuration.md) 与 [docs/claims.md](claims.md)（#33 真机 `agy 1.5.18` 实测断言）。
+- **测试与文档**：在 [tests/runtime-proxy-env.test.ts](../tests/runtime-proxy-env.test.ts) 补齐默认目录 / `PATH` / `cliPath` / `AGY_ACP_BIN` 回退与多平台参数构造单元测试；同步更新 [src/settings.ts](../src/settings.ts)、[docs/configuration.md](configuration.md) 与 [docs/claims.md](claims.md)（#33 真机 `agy 1.5.18` 实测断言）。
 
 ## 1.1.0 · 2026-11-27（协议/并发稳定性加固、持久化裁剪、设置页高级配置与 DSH Bundle 生态完善）
 

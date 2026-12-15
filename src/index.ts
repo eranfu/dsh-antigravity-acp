@@ -10,34 +10,40 @@
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import type { Context } from '@deepseek-ai/cordis'
-import { LlmError } from '@deepseek-ai/dsh-llm'
-import type {} from '@deepseek-ai/dsh-llm'
-import type {} from '@deepseek-ai/dsh-subprocess'
+import { Context } from '@deepseek-ai/cordis'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
+import type {} from '@deepseek-ai/dsh-llm'
+import { LlmError } from '@deepseek-ai/dsh-llm'
+import type {} from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-subprocess'
 import { createAgyAuthDriver } from './accounts/agy-auth-driver.js'
 import { AccountsManager } from './accounts/manager.js'
 import { resolveAccountsDir } from './accounts/paths.js'
 import { AntigravityRemoteService, registerAntigravityRemote, withStorageDirLock } from './remote/service.js'
 import { AcpRuntimeManager } from './runtime/acp-runtime.js'
+import {
+  agyCliCandidates,
+  createEphemeralConversationCleaner,
+  createSubprocessCliRun,
+  fetchAgyModels,
+} from './runtime/agy-cli.js'
 import { installAgyCli } from './runtime/agy-cli-install.js'
-import { agyCliCandidates, createEphemeralConversationCleaner, createSubprocessCliRun, fetchAgyModels } from './runtime/agy-cli.js'
 import { resolveCacheDir } from './runtime/binary.js'
-import { createLiveProxiedFetch, resolveHttpsProxy } from './runtime/proxy.js'
 import type { ProxySettings } from './runtime/proxy.js'
+import { createLiveProxiedFetch, resolveHttpsProxy } from './runtime/proxy.js'
 import { redactSensitiveText } from './runtime/redact.js'
-import { AntigravityAcpAdapter, AGY_PROVIDER_ID } from './session/adapter.js'
+import { AGY_PROVIDER_ID, AntigravityAcpAdapter } from './session/adapter.js'
 import { CatalogStore } from './session/catalog-store.js'
-import { createFileSessionStore, readSessionMap } from './session/session-store.js'
-import { createColdReplaySpillCache } from './session/transcript.js'
 import { clearReloadState, currentUpgrade, reloadState } from './session/reload-handoff.js'
 import type { RetiredAdapter } from './session/reload-handoff.js'
-import { liveHostConfig } from './settings.js'
+import { createFileSessionStore, readSessionMap } from './session/session-store.js'
+import { createColdReplaySpillCache } from './session/transcript.js'
 import type { AntigravityPluginConfig } from './settings.js'
+import { liveHostConfig } from './settings.js'
 
 export { AGY_PROVIDER_ID } from './session/adapter.js'
-export { Config } from './settings.js'
 export type { AntigravityHostConfig } from './settings.js'
+export { Config } from './settings.js'
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
@@ -65,24 +71,19 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     return url ? { url } : undefined
   }
 
-  const pluginFetch = createLiveProxiedFetch(() =>
-    resolveHttpsProxy(readProxySettings()),
-  )
+  const pluginFetch = createLiveProxiedFetch(() => resolveHttpsProxy(readProxySettings()))
 
   const findCli = (): string | undefined =>
     agyCliCandidates(process.env, homedir(), config.agyCliPath).find((candidate) => existsSync(candidate))
 
-  const cliRun = createSubprocessCliRun(
-    ctx.subprocess,
-    readProxySettings,
-  )
+  const cliRun = createSubprocessCliRun(ctx.subprocess, readProxySettings)
   const ephemeralCleaner = createEphemeralConversationCleaner({
     run: (req) => withStorageDirLock(req.homeDir, () => cliRun(req)),
     resolveCliPath: findCli,
   })
 
   const notifyCatalogChanged = (): void => {
-    ;(ctx as unknown as { emit(event: string, ...args: unknown[]): void }).emit('llm/models-updated', AGY_PROVIDER_ID)
+    ctx.emit('llm/models-updated', AGY_PROVIDER_ID)
   }
 
   /**
@@ -122,7 +123,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     log,
   })
 
-  const reloadRoot = ctx.root ?? ctx
+  const reloadRoot = ctx[Context.root] ?? ctx
   const reload = reloadState(
     reloadRoot,
     (warn) => createFileSessionStore(cacheDir, warn),
@@ -203,11 +204,11 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     cacheDir,
     readHiddenModels: () => config.hiddenModels,
     canReadImages: () => resolveAttachmentStore() !== undefined,
-    loadCliModels: async () => {
+    loadCliModels: async (_force, signal) => {
       const cliPath = findCli()
       if (!cliPath) return []
       const account = accounts.active()
-      return fetchAgyModels(cliRun, cliPath, account.dir)
+      return fetchAgyModels(cliRun, cliPath, account.dir, signal)
     },
     onCatalogChanged: notifyCatalogChanged,
     log,
@@ -243,11 +244,17 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     },
     hasAccountProviders,
     isSeededSession: (dshSessionId) => {
-      const sessions = ctx.get('sessions') as { get?(id: string): { header?: { isSeeded?: boolean } } | undefined } | undefined
+      const sessions = ctx.get('sessions') as
+        | { get?(id: string): { header?: { isSeeded?: boolean } } | undefined }
+        | undefined
       return sessions?.get?.(dshSessionId)?.header?.isSeeded === true
     },
     resolveParentSessionId: (dshSessionId) => {
-      const sessions = ctx.get('sessions') as { get?(id: string): { header?: { isSeeded?: boolean; parentSession?: string } } | undefined } | undefined
+      // DSH 0.3.0 中普通 fork 省略 parentSession（仍保留 isSeeded: true 以走平滑 reset-fresh），
+      // subagent / 侧边会话保留 parentSession，可触发 ACP session/fork 免冷重放。
+      const sessions = ctx.get('sessions') as
+        | { get?(id: string): { header?: { isSeeded?: boolean; parentSession?: string } } | undefined }
+        | undefined
       const header = sessions?.get?.(dshSessionId)?.header
       if (header?.isSeeded !== true || !header.parentSession) return undefined
       return String(header.parentSession)
@@ -266,11 +273,14 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       idleRecycleMs: config.idleRecycleMs,
       promptTimeoutMs: config.promptTimeoutMs,
       bridgeParkSettleMs: config.bridgeParkSettleMs,
+      enableNativeImageGeneration: config.enableNativeImageGeneration,
     }),
     canReadImages: () => resolveAttachmentStore() !== undefined,
     readImage: (ref, signal) => {
       const store = resolveAttachmentStore()
-      if (!store) throw new LlmError('宿主附件服务不可用，无法读取图片', 'AGY_IMAGE_UNAVAILABLE')
+      if (!store) {
+        throw LlmError.fromFailure({ message: '宿主附件服务不可用，无法读取图片', code: 'AGY_IMAGE_UNAVAILABLE' })
+      }
       return store.readImage(ref, signal)
     },
     spillText: hostSpillCache.spillText,
@@ -317,8 +327,8 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       catalog.clearCliModels()
       notifyCatalogChanged()
     }
-    if (paths.some((path) => path[0] === 'proxyUrl')) {
-      void runtime.retireIfProxyChanged().catch(() => undefined)
+    if (paths.some((path) => path[0] === 'proxyUrl' || path[0] === 'enableNativeImageGeneration')) {
+      void runtime.retireIfRuntimeConfigChanged().catch(() => undefined)
     }
     if (paths.some((path) => path[0] === 'idleRecycleMs')) {
       adapter.refreshIdleTimer()
@@ -336,12 +346,12 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
 
   // 宿主卸载内存活会话（含进程关闭/重启与 live → cold 切换）时仅释放内存句柄、MCP 作用域与
   // ACP 进程侧活跃会话，保留 sessions.json 持久化映射以便重新打开或重启后 session/resume。
-  const sessionEvents = ctx as unknown as {
-    on(event: 'session/disposed', listener: (session: { id: string }) => void): void
-  }
-  sessionEvents.on('session/disposed', (session) => {
-    try { adapter.releaseConversation(String(session.id)) }
-    catch (error) { log.warn('antigravity-acp: 释放已卸载会话失败', error) }
+  ctx.on('session/disposed', (session) => {
+    try {
+      adapter.releaseConversation(String(session.id))
+    } catch (error) {
+      log.warn('antigravity-acp: 释放已卸载会话失败', error)
+    }
   })
 
   const unregisterAdapter = ctx.llm.registerAdapter([AGY_PROVIDER_ID], adapter)
@@ -410,7 +420,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       finally {
         try { await accounts.dispose() }
         finally {
-          try { await sessionStore.flush() }
+          try { await sessionStore.close() }
           finally { await pluginFetch.close() }
         }
       }
@@ -436,10 +446,10 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
         if (closeRetired) clearWarnIfCurrent()
       })
     }
-    if (!upgrade || !adapter.busy || !ctx.root) {
+    const root = ctx[Context.root]
+    if (!upgrade || !adapter.busy || !root) {
       return disposeNow(!upgrade)
     }
-    const root = ctx.root
     let offEnd: (() => void) | undefined
     let offDisposed: (() => void) | undefined
     let offRoot: (() => Promise<void> | void) | undefined

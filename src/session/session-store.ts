@@ -10,7 +10,20 @@
  */
 import { mkdir, readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
-import { writeAtomicJson } from '../storage/atomic-json.js'
+import { isRecord } from '../core/guards.js'
+import { writeAtomicJson } from '../storage/atomic-fs.js'
+
+/** 单一显式会话生命周期状态视图（从兼容的持久化标志位归一化派生）。 */
+export type SessionStatus = 'active' | 'cancelled' | 'in-flight' | 'reset-pending'
+
+export function sessionStatusOf(
+  entry: Pick<SessionMapEntry, 'resetPending' | 'inFlight' | 'cancelled'>,
+): SessionStatus {
+  if (entry.resetPending === true) return 'reset-pending'
+  if (entry.inFlight === true) return 'in-flight'
+  if (entry.cancelled === true) return 'cancelled'
+  return 'active'
+}
 
 export interface SessionMapEntry {
   sessionId: string
@@ -21,7 +34,7 @@ export interface SessionMapEntry {
   coreSentCount?: number
   /** 非 developer 对话主干的前缀哈希。 */
   coreSentHash?: string
-  /** 非 developer 对话主干的耐裁剪骨架前缀哈希（用于跨进程 resume 识别工具结果中段裁剪与图片 offload）。 */
+  /** 非 developer 对话主干的耐裁剪骨架前缀哈希（用于跨进程 resume 识别工具结果裁剪与图片 offload）。 */
   coreSkeletonHash?: string
   /** 已发送的 developer 消息短指纹序列（按发送顺序，用于识别纯退休与原地改写/中插）。 */
   sentDeveloperDigests?: readonly string[]
@@ -122,10 +135,10 @@ function isShortDigest(value: unknown): value is string {
 const MAX_TURN_MESSAGE_IDS = 64
 
 function parseTurnMessageIds(raw: unknown): Record<string, string> | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  if (!isRecord(raw)) return undefined
   const out: Record<string, string> = {}
   let count = 0
-  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+  for (const [k, v] of Object.entries(raw)) {
     if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue
     if (!isHash(k) || typeof v !== 'string' || v.trim() === '') continue
     out[k] = v.trim()
@@ -167,34 +180,32 @@ export async function readSessionMap(cacheDir: string): Promise<Record<string, S
       if (row.routeBase !== undefined && !isHash(row.routeBase)) continue
       if (row.routeSystem !== undefined && !isHash(row.routeSystem)) continue
       if (row.accountId !== undefined && (typeof row.accountId !== 'string' || row.accountId.trim() === '')) continue
-      const routeVersion = typeof row.routeVersion === 'number' && Number.isSafeInteger(row.routeVersion)
-        ? row.routeVersion
-        : 0
-      const coreSentCount = typeof row.coreSentCount === 'number'
-        && Number.isSafeInteger(row.coreSentCount)
-        && row.coreSentCount >= 0
-        ? row.coreSentCount
-        : undefined
+      const routeVersion =
+        typeof row.routeVersion === 'number' && Number.isSafeInteger(row.routeVersion) ? row.routeVersion : 0
+      const coreSentCount =
+        typeof row.coreSentCount === 'number' && Number.isSafeInteger(row.coreSentCount) && row.coreSentCount >= 0
+          ? row.coreSentCount
+          : undefined
       const coreSentHash = isHash(row.coreSentHash) ? row.coreSentHash : undefined
       const coreSkeletonHash = isHash(row.coreSkeletonHash) ? row.coreSkeletonHash : undefined
       const sentDeveloperDigests = parseDeveloperDigests(row.sentDeveloperDigests)
-      const agent = typeof row.agent === 'string' && row.agent.trim() !== '' && row.agent.trim().length <= 128
-        ? row.agent.trim()
-        : undefined
-      const lastContextTokens = typeof row.lastContextTokens === 'number'
-        && Number.isSafeInteger(row.lastContextTokens)
-        && row.lastContextTokens > 0
-        ? row.lastContextTokens
-        : undefined
+      const agent =
+        typeof row.agent === 'string' && row.agent.trim() !== '' && row.agent.trim().length <= 128
+          ? row.agent.trim()
+          : undefined
+      const lastContextTokens =
+        typeof row.lastContextTokens === 'number' &&
+        Number.isSafeInteger(row.lastContextTokens) &&
+        row.lastContextTokens > 0
+          ? row.lastContextTokens
+          : undefined
       const turnMessageIds = parseTurnMessageIds(row.turnMessageIds)
       entries[key] = {
         sessionId: row.sessionId,
         cwd: row.cwd,
         sentCount: row.sentCount,
         sentHash: row.sentHash,
-        ...(coreSentCount !== undefined && coreSentHash !== undefined
-          ? { coreSentCount, coreSentHash }
-          : {}),
+        ...(coreSentCount !== undefined && coreSentHash !== undefined ? { coreSentCount, coreSentHash } : {}),
         ...(coreSentCount !== undefined && coreSkeletonHash !== undefined ? { coreSkeletonHash } : {}),
         ...(sentDeveloperDigests !== undefined ? { sentDeveloperDigests } : {}),
         outputHash: row.outputHash,
@@ -202,7 +213,9 @@ export async function readSessionMap(cacheDir: string): Promise<Record<string, S
         ...(isHash(row.routeBase) ? { routeBase: row.routeBase } : {}),
         ...(isHash(row.routeSystem) ? { routeSystem: row.routeSystem } : {}),
         routeVersion,
-        ...(typeof row.accountId === 'string' && row.accountId.trim() !== '' ? { accountId: row.accountId.trim() } : {}),
+        ...(typeof row.accountId === 'string' && row.accountId.trim() !== ''
+          ? { accountId: row.accountId.trim() }
+          : {}),
         ...(agent !== undefined ? { agent } : {}),
         updatedAt: typeof row.updatedAt === 'number' && Number.isFinite(row.updatedAt) ? row.updatedAt : 0,
         ...(lastContextTokens !== undefined ? { lastContextTokens } : {}),
@@ -224,7 +237,7 @@ export interface SessionStoreBackend {
   onError?(): void
 }
 
-export class SessionStore {
+export class SessionStore implements AsyncDisposable {
   #entries: Record<string, SessionMapEntry> = {}
   readonly #deleted = new Map<string, number>()
   #deleteSeq = 0
@@ -267,6 +280,10 @@ export class SessionStore {
     await this.flush()
   }
 
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close()
+  }
+
   async #ensureLoaded(): Promise<void> {
     this.#ready ??= this.backend.load().then(
       (entries) => {
@@ -276,7 +293,9 @@ export class SessionStore {
         }
         this.#entries = merged
       },
-      () => { this.#reportError() },
+      () => {
+        this.#reportError()
+      },
     )
     await this.#ready
   }
@@ -285,16 +304,18 @@ export class SessionStore {
     const snapshot = structuredClone(this.#entries)
     const deletedSnapshot = new Map(this.#deleted)
     const deletedKeys = deletedSnapshot.size > 0 ? new Set(deletedSnapshot.keys()) : undefined
-    this.#writes = this.#writes.then(async () => {
-      await this.#ensureLoaded()
-      await this.backend.save(snapshot, deletedKeys)
-      for (const [key, seq] of deletedSnapshot) {
-        if (this.#deleted.get(key) === seq) this.#deleted.delete(key)
-      }
-      this.#errorReported = false
-    }).catch(() => {
-      this.#reportError()
-    })
+    this.#writes = this.#writes
+      .then(async () => {
+        await this.#ensureLoaded()
+        await this.backend.save(snapshot, deletedKeys)
+        for (const [key, seq] of deletedSnapshot) {
+          if (this.#deleted.get(key) === seq) this.#deleted.delete(key)
+        }
+        this.#errorReported = false
+      })
+      .catch(() => {
+        this.#reportError()
+      })
   }
 
   #reportError(): void {
@@ -320,9 +341,10 @@ export function createFileSessionStore(
     },
     save: async (entries, deletedKeys) => {
       const currentSig = await readSessionFileSig(cacheDir)
-      const onDisk = currentSig && currentSig === cachedSig && cachedDisk !== undefined
-        ? cachedDisk
-        : await readSessionMap(cacheDir).catch(() => ({} as Record<string, SessionMapEntry>))
+      const onDisk =
+        currentSig && currentSig === cachedSig && cachedDisk !== undefined
+          ? cachedDisk
+          : await readSessionMap(cacheDir).catch(() => ({}) as Record<string, SessionMapEntry>)
       const ordered = mergeAndPruneSessionMap(onDisk, entries, deletedKeys, options)
       try {
         await mkdir(cacheDir, { recursive: true })
