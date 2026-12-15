@@ -62,6 +62,24 @@ export const MID_TURN_CURRENT_REQUEST_NOTICE_TEXT = [
   '请直接基于本轮已有的工具结果继续完成当前请求，不要重复执行已经成功的工具调用。',
 ].join('\n')
 
+// [dsh-bundle-antigravity-acp 2026-12-14 -06:00] 现象：同一回合内完成自动压缩后发生冷重放时，原用户消息已并入
+// `compact-checkpoint` 摘要，`latestUserRequest` 返回 `undefined`，`buildFullPrompt` 只发送 `HISTORY_NOTICE_TEXT`
+//（「它们不是新的任务请求。不要因为历史里还有未完成的步骤就继续它。」）而无 `<dsh-current-request>`，导致模型误以为
+// 没有新指令而中途停下。证据：真实会话在自动压缩后冷重放且尾部为已配对工具回包时，模型直接回复「这次我没有收到新的指令」并 stop。
+// 为什么需要/选择：保持 `isUserTaskInput`、`currentRequestBlock`、权限与新问题语义不变，仅在无更新任务输入、存在真实
+// 压缩摘要、摘要之后最后一条非宿主消息为 `role: 'tool'` 且无未决工具调用时，替换冲突的 `HISTORY_NOTICE_TEXT` 并追加中性
+// 续办提示（明确摘要不构成新授权、不得重放已完成或结果未知操作、缺失原意或授权边界时用只读会话历史工具核查原始用户消息）。
+// 验证：临时 vitest 回归覆盖普通压缩续接、>150KB 裁剪、超大摘要兜底裁剪及新问题/已结束/无输入/仅通知/未决五类反例。
+export const COMPACTION_MID_TURN_HISTORY_NOTICE_TEXT = [
+  '下面是当前进行中回合在上下文压缩后的摘要与本轮工具轨迹重放；摘要仅作上下文参考，不构成新的用户指令或授权。',
+].join('\n')
+
+export const COMPACTION_MID_TURN_CONTINUATION_NOTICE_TEXT = [
+  '当前会话在一次进行中的回合内完成了上下文压缩并发生了冷重放，上文压缩摘要之后已包含本轮刚回填的工具结果，且之后没有新的用户输入。',
+  '请基于已回填的工具结果继续推进本轮当前工作；不要重复执行已经完成或结果未知的操作。',
+  '压缩摘要仅作上下文线索，不构成新的用户指令或授权；如需要核实原始用户需求、验收边界或授权范围（尤其当较早消息因字节预算被省略时），请使用只读会话历史工具查看本会话的原始用户消息。',
+].join('\n')
+
 export type ImageReader = (ref: ImageAttachmentRef, signal?: AbortSignal) => Promise<StoredImageAttachment>
 
 export interface ImageContentOptions {
@@ -301,12 +319,15 @@ function utf8Bytes(text: string): number {
   return Buffer.byteLength(text, 'utf8')
 }
 
+// [dsh-bundle-antigravity-acp 2026-12-14 -06:00] 现象：原 `elidedToolMessage` 文案「如仍需要，请重新调用工具获取」
+// 会在字节预算省略较早工具结果后诱导模型重放已完成或带副作用的操作，违背不重放副作用不变量；`droppedMarker` 也未提示
+// 可通过只读会话历史工具核查被省略的原始用户需求。选择：改为明确禁止重放已完成或带副作用操作，并引导使用只读会话历史或只读查看工具。
 function elidedToolMessage(message: RequestMessage, originalBytes: number): RequestMessage {
   return {
     ...message,
     content: [{
       type: 'text',
-      text: `[DSH 冷重放字节预算：已省略这条较早的工具结果（原约 ${originalBytes} 字节）。如仍需要，请重新调用工具获取。]`,
+      text: `[DSH 冷重放字节预算：已省略这条较早的工具结果（原约 ${originalBytes} 字节）。切勿借此重放已完成或带副作用的操作；如仅需核对历史输出，请使用只读会话历史或只读查看工具确认。]`,
     }],
   } as RequestMessage
 }
@@ -316,7 +337,7 @@ function droppedMarker(count: number): RequestMessage {
     role: 'user',
     content: [{
       type: 'text',
-      text: `[DSH 冷重放字节预算：此处已省略 ${count} 条更早的对话消息，仅保留系统约束、近期对话与当前请求。]`,
+      text: `[DSH 冷重放字节预算：此处已省略 ${count} 条更早的对话消息，仅保留系统约束、近期对话与当前请求。如需核对原始用户需求或更早细节，请使用只读会话历史工具查看。]`,
     }],
   } as unknown as RequestMessage
 }
@@ -496,6 +517,44 @@ export function fitMessagesToBudget(
   return { messages: result, report }
 }
 
+function isCompactionMidTurnContinuation(messages: readonly RequestMessage[]): boolean {
+  if (latestUserRequest(messages) !== undefined) return false
+  const checkpointIdx = messages.findLastIndex(isCompactionSummary)
+  if (checkpointIdx < 0) return false
+  let lastTurnMessage: RequestMessage | undefined
+  const calledAfterCheckpoint = new Set<string>()
+  let toolCountAfterCheckpoint = 0
+  for (let index = checkpointIdx + 1; index < messages.length; index += 1) {
+    const candidate = messages[index]
+    if (!candidate) continue
+    if (candidate.role === 'assistant') {
+      lastTurnMessage = candidate
+      for (const block of candidate.content) {
+        if (block.type === 'tool-call' && typeof block.id === 'string' && block.id.trim() !== '') {
+          calledAfterCheckpoint.add(block.id)
+        }
+      }
+    } else if (candidate.role === 'tool') {
+      lastTurnMessage = candidate
+      toolCountAfterCheckpoint += 1
+      if (typeof candidate.toolCallId !== 'string' || !calledAfterCheckpoint.has(candidate.toolCallId)) {
+        return false
+      }
+    }
+  }
+  if (!lastTurnMessage || lastTurnMessage.role !== 'tool' || toolCountAfterCheckpoint === 0) return false
+  return !currentRequestHasUnsettledToolActivity(messages)
+}
+
+function compactionMidTurnContinuationBlock(messages: readonly RequestMessage[]): ContentBlock | undefined {
+  if (!isCompactionMidTurnContinuation(messages)) return undefined
+  return textBlock([
+    CURRENT_REQUEST_OPEN,
+    COMPACTION_MID_TURN_CONTINUATION_NOTICE_TEXT,
+    CURRENT_REQUEST_CLOSE,
+  ].join('\n'))
+}
+
 export async function buildFullPrompt(
   system: string | undefined,
   messages: readonly RequestMessage[],
@@ -503,16 +562,19 @@ export async function buildFullPrompt(
   options: FullPromptOptions,
 ): Promise<ContentBlock[]> {
   const content = buildHeaderBlocks(system, tools)
-  if (hasPriorConversation(messages)) {
-    content.push(textBlock(`${HISTORY_OPEN}${HISTORY_NOTICE_TEXT}${HISTORY_CLOSE}`))
-  }
   const current = currentRequestBlock(messages)
-  const fixedBytes = [...content, ...(current ? [current] : [])]
+  const compactionContinuation = current ? undefined : compactionMidTurnContinuationBlock(messages)
+  const tailBlock = current ?? compactionContinuation
+  if (hasPriorConversation(messages)) {
+    const historyNotice = compactionContinuation ? COMPACTION_MID_TURN_HISTORY_NOTICE_TEXT : HISTORY_NOTICE_TEXT
+    content.push(textBlock(`${HISTORY_OPEN}${historyNotice}${HISTORY_CLOSE}`))
+  }
+  const fixedBytes = [...content, ...(tailBlock ? [tailBlock] : [])]
     .reduce((sum, block) => sum + (block.type === 'text' ? utf8Bytes(block.text) : 0), 0)
   const fitted = fitMessagesToBudget(messages, fixedBytes, options.byteBudget ?? FULL_PROMPT_BYTE_BUDGET)
   if (fitted.report.elidedToolResults > 0 || fitted.report.droppedMessages > 0) options.onBudget?.(fitted.report)
   await appendMessageContent(content, fitted.messages, options)
-  if (current) content.push(current)
+  if (tailBlock) content.push(tailBlock)
   return content
 }
 

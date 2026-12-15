@@ -4,6 +4,12 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.20-team.7 · 2026-12-15
+
+- **修复：同一回合自动压缩后冷重放不再只发送「不要继续历史」提示而误停，并替换字节预算省略工具结果的危险重调提示**（[src/session/transcript.ts](../src/session/transcript.ts)）：
+  - 原因：同一回合内自动压缩把前序用户输入并入 `compact-checkpoint` 后，`latestUserRequest` 返回 `undefined`，`buildFullPrompt` 在无更新任务输入时只发出 `HISTORY_NOTICE_TEXT`（「它们不是新的任务请求。不要因为历史里还有未完成的步骤就继续它。」）而没有续办提示，模型可能误以为没有收到新指令而主动停止；此外，`elidedToolMessage` 的「如仍需要，请重新调用工具获取」在省略较早工具结果时会诱导重放已完成或带副作用的操作。
+  - 现在保持 `isUserTaskInput`、`currentRequestBlock`、权限与新问题语义不变：仅当无更新任务输入、存在真实压缩摘要、摘要后最后一条非宿主消息为 `role: 'tool'` 且无未决工具调用时，在 `buildFullPrompt` 中以中性提示替换冲突的 `HISTORY_NOTICE_TEXT` 并追加受预算保护的续办提示（明确摘要不构成新授权、不得重放已完成或结果未知操作、缺失原意或授权时用只读会话历史工具核查原始用户消息）；同时将 `elidedToolMessage` 改为禁止重放副作用并引导只读查看，并在 `droppedMarker` 中补充只读会话历史提示。
+
 ## 1.3.20-team.6 · 2026-12-14
 
 - **修复：跨线路工具步骤后切回 Antigravity 不再误报 `AGY_SESSION_UNRECOVERABLE（新增工具结果未与上一轮已交付输出中的调用一一匹配）`**（[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/session-reuse.ts](../src/session/session-reuse.ts)）：
