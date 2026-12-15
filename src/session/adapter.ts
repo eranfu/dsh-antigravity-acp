@@ -27,7 +27,7 @@ import type { AgentLink, AgentLinkHandlers } from '../protocol/agent-link.js'
 import { McpToolBridge } from '../bridge/mcp-bridge.js'
 import type { BridgeToolResult, OtelBridgeConfig, OtelUsageSample } from '../bridge/mcp-bridge.js'
 import { PROVIDER_ID } from '../shared/rpc-contract.js'
-import { throwIfAborted, withAbort } from '../runtime/abort.js'
+import { registerHostLlmError, throwIfAborted, withAbort } from '../runtime/abort.js'
 import type { CatalogStore } from './catalog-store.js'
 import type { ResolvedAccount } from '../accounts/types.js'
 import { AGY_ROUTING_ERROR, applySessionSelection, selectionNeedsUpdate } from './model-router.js'
@@ -62,20 +62,22 @@ import {
   buildTransientRetryPrompt,
   buildMidTurnHostContent,
   buildToolResultContent,
+  createColdReplaySpillCache,
   currentRequestHasToolActivity,
   currentRequestHasUnsettledToolActivity,
   hasPriorConversation,
-
   currentRequestBlock,
   hasPriorProviderConversation,
   lastAssistantFromOtherProvider,
 } from './transcript.js'
-import type { ImageReader, ImageContentOptions } from './transcript.js'
+import type { ColdReplaySpillCache, ColdReplaySpillWriter, ImageReader, ImageContentOptions } from './transcript.js'
 import { TurnRegistry } from './turn-registry.js'
 import type { ActiveConversation } from './turn-registry.js'
 import { AGY_TURN_ERROR, isModelNotFoundErrorText, PromptTurn } from './turn-runner.js'
 import type { PromptContent } from './turn-runner.js'
 import { SessionUsageMemory } from './usage-accounting.js'
+
+registerHostLlmError(LlmError)
 
 export const AGY_PROVIDER_ID = PROVIDER_ID
 export { AGY_ADAPTER_ERROR, buildSessionMeta, extractAntigravityTierName }
@@ -132,6 +134,10 @@ export interface AntigravityAdapterOptions {
   }
   readImage?: ImageReader
   canReadImages?: () => boolean
+  /** 将冷重放被裁消息与中等工具输出写入会话私有 `0700` `cold-replay-history.txt`（缺席或抛错平滑降级）。 */
+  spillText?: ColdReplaySpillWriter
+  /** 会话卸载（`releaseConversation`）或适配器销毁时联动清理外层 spill 幂等缓存。 */
+  onReleaseSpillCache?: (dshSessionId?: string) => void
   log?: AdapterLog
 }
 
@@ -151,6 +157,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   readonly #options: AntigravityAdapterOptions
   readonly #cwd: string
   readonly #handlers: AgentLinkHandlers
+  /** 按 `(dshSessionId, sha256)` 缓存冷重放落盘引用，`releaseConversation` / `dispose` 释放。 */
+  readonly #spillCache: ColdReplaySpillCache
   /** 按 ACP sessionId 维护跨 Turn 上下文前缀水位与历史 OTel executionId（防晚到 span 串台）。 */
   readonly #usageMemory = new SessionUsageMemory()
   #discoverInflight: InflightDiscovery | undefined
@@ -165,6 +173,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     this.#options = options
     this.#catalog = options.catalog
     this.#cwd = options.cwd ?? process.cwd()
+    this.#spillCache = createColdReplaySpillCache(options.spillText)
     this.#bridge = new McpToolBridge({
       onToolsListed: (diag) => {
         if (diag.compacted || diag.routedTools > 0) {
@@ -541,6 +550,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
    * 重新打开或重启后通过 `session/resume` 接回；仅当显式传入 `deletePersisted: true` 时才删磁盘映射。
    */
   releaseConversation(dshSessionId: string, options?: { deletePersisted?: boolean }): void {
+    this.#spillCache.deleteSession(dshSessionId)
+    this.#options.onReleaseSpillCache?.(dshSessionId)
     const key = `${dshSessionId}::chat`
     const live = this.#coordinator.drop(key, options?.deletePersisted === true)
     this.#bridge.releaseScope(key)
@@ -652,6 +663,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     }
     this.#registry.dispose()
     this.#links.clear()
+    this.#spillCache.clear()
+    this.#options.onReleaseSpillCache?.()
     this.#usageMemory.clear()
     this.#coordinator.clearMemory()
     await this.#bridge.close()
@@ -1216,6 +1229,15 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     let promptContent: PromptContent
     try {
       const imageOpts = this.#imageOptions(options.signal)
+      const spillOpts = options.sessionId && this.#options.spillText
+        ? {
+            sessionId: options.sessionId,
+            spillText: this.#spillCache.spillText,
+            onSpillError: (err: unknown) => {
+              this.#options.log?.warn('antigravity-acp: 冷重放历史私有落盘失败，平滑降级为内联防重放台账', err)
+            },
+          }
+        : {}
       if (reused && live) {
         // [antigravity-acp team 2026-12-09 -06:00] 现象：编排器同账号半路切模型时挂起工具被取消、记录置
         // cancelled，复用增量一刀切 `skipToolResults: true`，向原 ACP 会话发出空 prompt（`[]`），真实工具结果被静默丢弃。
@@ -1229,6 +1251,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         const delta = incrementalMessages(options.messages, baseOffset, { skipToolResults })
         promptContent = await buildDeltaPrompt(delta, {
           ...imageOpts,
+          ...spillOpts,
           onBudget: (report) => {
             this.#options.log?.warn(
               `antigravity-acp: 增量续轮超出字节预算 ${report.originalBytes}B → ${report.finalBytes}B，`
@@ -1239,6 +1262,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       } else if (ephemeralForked) {
         promptContent = await buildCompactionDeltaPrompt(options.messages, {
           ...imageOpts,
+          ...spillOpts,
           ...(!compactionForkedAtCutoff
             ? {
                 ...(compactionForkSentCount !== undefined ? { sourceSentCount: compactionForkSentCount } : {}),
@@ -1253,6 +1277,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         const systemBlock = systemViaMeta ? undefined : options.system
         promptContent = await buildFullPrompt(systemBlock, options.messages, tools, {
           ...imageOpts,
+          ...spillOpts,
           onBudget: (report) => {
             this.#options.log?.warn(
               `antigravity-acp: 冷重放超出字节预算 ${report.originalBytes}B → ${report.finalBytes}B，`

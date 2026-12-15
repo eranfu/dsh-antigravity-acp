@@ -4,6 +4,12 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.20-team.14 · 2026-12-15
+
+- **功能与加固：冷重放接入 `ctx.spillStore` 会话私有落盘与防重放行号目录、纯文本 `user`/`developer` 去外层 JSON 转义，以及解除 `transcript.ts` 顶层宿主 peer 强运行时耦合**（[src/index.ts](../src/index.ts)、[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[src/runtime/abort.ts](../src/runtime/abort.ts)）：
+  - 原因：(1) 冷重放 150 KB 预算裁剪此前一刀切覆盖文本，既抹除了宿主 `@deepseek-ai/dsh-spill-policy` 与搜索工具已生成的 `stored at: <path>` 原落盘路径，又使未达 ~50 KB 阈值的中等工具输出与被裁历史请求无处按需回查，且通用省略文案缺少逐项工具名、参数摘要、结算终态与精确行号定位；(2) 纯文本 `user` / `developer` 消息仍包裹外层 `JSON.stringify` 产生约 8–15 KB 双重转义膨胀；(3) `src/session/transcript.ts` 与传递依赖 `src/runtime/abort.ts` 顶层静态值导入宿主 peer `@deepseek-ai/dsh-llm`（仅用于构造 `LlmError`），导致外部独立 Node 直接 `import` 实装 `dist/session/transcript.js` 必报 `ERR_MODULE_NOT_FOUND`；此外 `src/session/message-source.ts` 已无任何运行时引用。
+  - 现在：(1) `src/index.ts` 弱依赖注入 `spillStore`，通过 `(sessionId, sha256)` 幂等缓存（`releaseConversation` 与卸载时清理）向 `adapter.ts` 提供写入 `0700` 会话私有 `cold-replay-history.txt` 的 `spillText`（不放宽 `agy` 原生 `read_file` hook，不暴露原始 `.jsonl`）；(2) `src/session/transcript.ts` 无损保留既有 `stored at: <path>` 原落盘路径，将未预落盘的被裁消息与中等工具输出统一写入 `cold-replay-history.txt`（顶置不可信历史与磁盘漂移警告，转义 `</dsh-*>` 与 `</system-reminder>`，记录 1-based `#M<idx>` `Lx-Ly`），省略标记渲染包含实质请求摘要、行号及 `toolName + 参数摘要 + settled_ok/settled_error + [SETTLED — DO NOT REPLAY] + <locator> Lx-Ly` 的紧凑台账供 DSH `read(offset, limit)` 单次精确读取，`spillStore` 缺席或抛错平滑降级，全程仅操作投影副本零原地变异 `options.messages`（确保 N+1 轮 `SessionCoordinator` `sentHash` 100% 命中 `reuse`/`resume`），严格守住总长 `<= 150000B` 与未结算调用保护；(3) 无闭合 `<dsh-*>` 信封标签的纯文本 `user` / `developer` 消息去除外层 JSON 转义（严守 `claims.md` #39 主会话 `system` 不迁入 `_meta`），删除无引用的 `src/session/message-source.ts`；(4) `transcript.ts` 与 `abort.ts` 解除对 `@deepseek-ai/dsh-llm` 的顶层硬运行时耦合（宿主内由 `adapter.ts` 同步注册真实 `LlmError`，独立 Node 下平滑回退同名 `code` 错误实例）。
+
 ## 1.3.20-team.13 · 2026-12-15
 
 - **修复：150 KB 预算裁剪按 `runtime-context` 快照分区优先级保护 `# 团队规则` 与 `team-continuation-anchor`、先省略本轮陈旧已结算步骤再节选最新快照，并严格保护未结算并行 `tool-call`**（[src/session/transcript.ts](../src/session/transcript.ts)）：

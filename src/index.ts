@@ -29,6 +29,7 @@ import { redactSensitiveText } from './runtime/redact.js'
 import { AntigravityAcpAdapter, AGY_PROVIDER_ID } from './session/adapter.js'
 import { CatalogStore } from './session/catalog-store.js'
 import { createFileSessionStore } from './session/session-store.js'
+import { createColdReplaySpillCache } from './session/transcript.js'
 import { clearReloadState, currentManagedUpgrade, reloadState } from './session/reload-handoff.js'
 import type { RetiredAdapter } from './session/reload-handoff.js'
 import { liveHostConfig } from './settings.js'
@@ -142,7 +143,41 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     log,
   })
 
+  interface HostSpillStore {
+    saveText(input: {
+      owner: { sessionId: string }
+      source:
+        | { kind: 'session-reference'; sessionId: string; label: string }
+        | { kind: 'tool'; toolName: string; callId: string; label: string }
+      suggestedName: string
+      content: string
+    }): Promise<{ locator: string; bytes?: number; retrievalHint?: string }>
+  }
+
   let attachmentStore: AttachmentStore | undefined
+  let spillStore: HostSpillStore | undefined
+
+  // [dsh-bundle-antigravity-acp 2026-12-15 -06:00] 现象：冷重放 150 KB 裁剪时被裁早期对话与中等工具输出
+  // 无处按需回查，而直接暴露宿主 `.jsonl` 会绕过归档隔离且撞上超大原始负载，放宽 `agy` 原生 `read_file` hook 又会破坏沙箱与审计。
+  // 证据与触发条件：宿主 `@deepseek-ai/dsh-spill-local` 提供 `ctx.spillStore.saveText()`，在系统临时根下按会话创建
+  // `0700` 私有目录与 `0600` 独占文件，且在 `workspace-write` 默认沙箱下可直接通过 DSH `read(offset, limit)` 免提权读取。
+  // 为什么需要与方案选择：弱依赖注入 `spillStore`（不阻塞无该服务的轻量宿主启动），通过 `(sessionId, sha256)` 幂等缓存
+  // 向 `adapter` 提供写入 `cold-replay-history.txt` 的 `spillText`，并在 `releaseConversation` / `spillStore` 卸载时清理缓存。
+  // 验证：`.local` 临时回归验证 `workspace-write` 下 `LocalSpillStore` 单次 DSH `read` 读取、幂等命中与 `releaseConversation` 清理。
+  const hostSpillCache = createColdReplaySpillCache(async ({ sessionId, content, suggestedName }) => {
+    const store = spillStore ?? (ctx.get?.('spillStore') as HostSpillStore | undefined)
+    if (!store || !sessionId) return undefined
+    return store.saveText({
+      owner: { sessionId },
+      source: {
+        kind: 'session-reference',
+        sessionId,
+        label: 'antigravity-cold-replay',
+      },
+      suggestedName: suggestedName ?? 'cold-replay-history.txt',
+      content,
+    })
+  })
 
   const catalog = new CatalogStore({
     cacheDir,
@@ -217,6 +252,11 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       if (!attachmentStore) throw new LlmError('宿主附件服务不可用，无法读取图片', 'AGY_IMAGE_UNAVAILABLE')
       return attachmentStore.readImage(ref, signal)
     },
+    spillText: hostSpillCache.spillText,
+    onReleaseSpillCache: (dshSessionId) => {
+      if (dshSessionId !== undefined) hostSpillCache.deleteSession(dshSessionId)
+      else hostSpillCache.clear()
+    },
     log,
   })
   adapterRef = adapter
@@ -230,6 +270,19 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       if (attachmentStore === store) {
         attachmentStore = undefined
         notifyCatalogChanged()
+      }
+    })
+  })
+
+  // 弱依赖私有落盘服务：用于冷重放被裁历史与中等工具输出的 `0700` 会话私有落盘。
+  ctx.inject(['spillStore'], (scope) => {
+    const store = (scope as unknown as { spillStore?: HostSpillStore }).spillStore
+      ?? (scope.get?.('spillStore') as HostSpillStore | undefined)
+    spillStore = store
+    scope.effect(() => () => {
+      if (spillStore === store) {
+        spillStore = undefined
+        hostSpillCache.clear()
       }
     })
   })
