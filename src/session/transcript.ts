@@ -643,6 +643,7 @@ export interface SpillLineRange {
 interface ColdReplaySpillContext {
   readonly locator?: string
   readonly lineRanges?: ReadonlyMap<number, SpillLineRange>
+  readonly directoryEndLine?: number
   readonly estimateAllSpillable?: boolean
 }
 
@@ -657,39 +658,86 @@ interface ExistingSpillInfo {
   readonly notice: string
 }
 
-const EXISTING_SPILL_NOTICE_RE = /\((?:[^\r\n()]*?\b)?Full(?: (?:formatted|grep|sorted))? result stored at: ([^\r\n)]+)\)/g
+const EXISTING_SPILL_NOTICE_RE = /\((?:[^\r\n()]*?\b)?Full(?: (?:formatted|grep|sorted))? result stored at: ((?:[^\r\n()]|\([^\r\n()]*\))+)\)/g
+const SESSION_SPILL_DIR_RE = /[/\\]session-[0-9a-f]{12}[/\\]/g
 const SPILL_CLOSING_TAG_ESCAPE_RE = /<\/(?=\s*(?:dsh-[A-Za-z0-9_*-]*|system-reminder)(?:[\s>/]|$))/gi
 
 /**
- * [dsh-bundle-antigravity-acp 2026-12-15 -06:00] 现象：(1) 超过 ~50 KB 的工具输出已被宿主
- * `@deepseek-ai/dsh-spill-policy`（或 `grep`/`glob`/`grep_search`/`find_by_name`）落盘并附带
- * `Full ... result stored at: <path>`，但冷重放省略/节选一刀切覆盖文本后抹除了原落盘路径；
- * (2) 低于 ~50 KB 的中等工具输出与被裁历史消息在冷重放中直接丢失细节，且旧通用省略提示缺少逐项工具名、
- * 参数摘要、结算状态与精确行号定位。
- * 证据与触发条件：冷重放 150 KB 预算裁剪 `transcript.ts` 实测轨迹与多步工具会话现场。
+ * [dsh-bundle-antigravity-acp 2026-12-15 -06:00] 现象：(1) 超过阈值被宿主
+ * `@deepseek-ai/dsh-spill-policy`（或 `grep`/`glob`/`grep_search`/`find_by_name`）落盘的工具输出附带
+ * `(... Full ... result stored at: <locator>. Use read with offset/limit, or grep this path to search within it.)`；
+ * `1.3.20-team.14` 用 `Math.max(tail.lastIndexOf('/'), tail.lastIndexOf('\\'))` 定位文件名起点时，尾句
+ * `offset/limit` 中的 `/` 落在 `. Use read with ` 之后，导致 Windows 与 macOS 实机冷重放均把
+ * `. Use read with offset/limit...` 误拼入 `origSpill.locator`（实机冷重放 `#M87`/`#M91` 现场复现）；
+ * (2) `buildColdReplaySpillDocument` 计算首节 1-based 起始行 `cursor` 时少计了前置空行后的 `+1` 偏移，
+ * 使 `#M<idx>` `Lx-Ly` 整体早移 1 行（首行指向分隔空行、末行漏掉正文最后 1 行）。
+ * 证据与触发条件：实机 `1.3.20-team.14` 冷重放 `#M87` `user_items_board_status` 原 spill 台账与
+ * `cold-replay-history.txt` `#M2`/`#M3` 真实行号比对，以及 `@deepseek-ai/dsh-spill-policy` /
+ * `@deepseek-ai/dsh-spill-local` 源码核对。
  * 为什么需要与方案选择：
- * 1) 先从最后一个路径分隔符之后切分 `. <retrievalHint>`，无损保留 Windows 含点号/空格用户目录
- *   （如 `C:\Users\J. Doe\...`）与 macOS `/var/folders/...` 的原 `stored at: <locator>`；
- * 2) 未预落盘的被裁消息与中等工具输出统一写入会话私有 `0700` `cold-replay-history.txt`（顶置不可信历史与
- *    磁盘漂移警告，转义 `</dsh-*>` 与 `</system-reminder>`，记录 1-based `#M<idx>` `Lx-Ly`），并在省略标记中渲染
- *    包含实质请求摘要、行号及 `toolName + 参数摘要 + settled_ok/settled_error + [SETTLED — DO NOT REPLAY] + <locator> Lx-Ly`
- *    的紧凑防重放台账，引导通过 DSH `read(offset, limit)` 单次精确读取；`spillStore` 缺席或抛错时平滑降级。
- * 验证：`.local` 临时回归覆盖 `workspace-write` 沙箱下 30 KB 新 spill 与 80 KB 原 spill 单次 DSH `read` 取回暗号、
- * 标签转义、异常降级、深冻结 `options.messages` 零原地变异及 N+1 轮 `reuse`/`resume` 100% 命中。
+ * 1) 按路径形态精确剥离 `. <retrievalHint>`：Windows 盘符/UNC 路径仅用 `\` 作目录分隔符，直接从最后一个 `\`
+ *    之后切分首个 `. `；`LocalSpillStore` 的 `/session-<12hex>/` 文件名经 `encodeSegment` 编码不含空格或斜杠，
+ *    从该目录分隔符后切分首个 `. `；其余通用 POSIX 路径优先匹配 `. Use (?:read|grep)\b` 再按目录/散文斜杠特征切分，
+ *    并允许目录名含平衡括号（如 `Alice (Work)`）与点号空格（如 `J. R. Doe`）；
+ * 2) `buildColdReplaySpillDocument` 以 `directoryEndLine = H + 2 + entries.length`、`cursor = directoryEndLine + 2`
+ *    精确对齐 1-based 首尾行，使 `DSH read(offset=Lx, limit=Ly-Lx+1)` 完整覆盖节标题至正文末行。
+ * 验证：`.local` 临时回归覆盖 Windows/macOS 含 `offset/limit` 真实宿主通知、点号/空格/括号用户目录、末行哨兵暗号单次
+ * `DSH read` 精确命中，以及独立 Node 免 `@deepseek-ai/dsh-llm` 直接导入 `dist/session/transcript.js`。
  */
+function splitSpillLocatorFromNoticeTail(tail: string): string {
+  let dotSpace = -1
+  if (/^(?:[A-Za-z]:\\|\\\\)/.test(tail)) {
+    const lastBackslash = tail.lastIndexOf('\\')
+    dotSpace = tail.indexOf('. ', lastBackslash + 1)
+  } else {
+    SESSION_SPILL_DIR_RE.lastIndex = 0
+    let lastSessionMatch: RegExpExecArray | undefined
+    let m: RegExpExecArray | null
+    while ((m = SESSION_SPILL_DIR_RE.exec(tail)) !== null) {
+      lastSessionMatch = m
+    }
+    if (lastSessionMatch) {
+      const fileStart = lastSessionMatch.index + lastSessionMatch[0].length
+      dotSpace = tail.indexOf('. ', fileStart)
+    } else {
+      const dshHint = /\. Use (?:read|grep)\b/.exec(tail)
+      if (dshHint) {
+        dotSpace = dshHint.index
+      } else {
+        let searchFrom = 0
+        while (true) {
+          const pos = tail.indexOf('. ', searchFrom)
+          if (pos < 0) break
+          const after = tail.slice(pos + 2)
+          const nextSlash = after.indexOf('/')
+          if (nextSlash < 0) {
+            dotSpace = pos
+            break
+          }
+          const beforeSlash = after.slice(0, nextSlash)
+          const spaceCount = (beforeSlash.match(/ /g) ?? []).length
+          if (beforeSlash.includes(',') || spaceCount >= 2) {
+            dotSpace = pos
+            break
+          }
+          searchFrom = pos + 2
+        }
+      }
+    }
+  }
+  let candidate = dotSpace >= 0 ? tail.slice(0, dotSpace) : tail
+  if (dotSpace < 0 && candidate.endsWith('.')) {
+    candidate = candidate.slice(0, -1)
+  }
+  return candidate.trim()
+}
+
 export function extractExistingSpillInfo(text: string): ExistingSpillInfo | undefined {
   EXISTING_SPILL_NOTICE_RE.lastIndex = 0
   let lastValid: ExistingSpillInfo | undefined
   let match: RegExpExecArray | null
   while ((match = EXISTING_SPILL_NOTICE_RE.exec(text)) !== null) {
-    const tail = match[1] ?? ''
-    const lastSep = Math.max(tail.lastIndexOf('/'), tail.lastIndexOf('\\'))
-    const dotSpace = tail.indexOf('. ', lastSep + 1)
-    let candidate = dotSpace >= 0 ? tail.slice(0, dotSpace) : tail
-    if (dotSpace < 0 && candidate.endsWith('.')) {
-      candidate = candidate.slice(0, -1)
-    }
-    candidate = candidate.trim()
+    const candidate = splitSpillLocatorFromNoticeTail(match[1] ?? '')
     if (candidate.length > 0 && !/[\r\n\0]/.test(candidate) && !candidate.includes('</')) {
       lastValid = { locator: candidate, notice: match[0] }
     }
@@ -830,7 +878,7 @@ function buildColdReplaySpillDocument(
   messages: readonly RequestMessage[],
   spillIndices: readonly number[],
   toolCallMeta: ReadonlyMap<string, ToolCallMeta>,
-): { content: string; lineRanges: Map<number, SpillLineRange> } {
+): { content: string; lineRanges: Map<number, SpillLineRange>; directoryEndLine: number } {
   const entries: {
     index: number
     dirMeta: string
@@ -845,14 +893,14 @@ function buildColdReplaySpillDocument(
     const bodyLines = sanitized.split('\n')
     if (msg.role === 'tool') {
       const meta = typeof msg.toolCallId === 'string' ? toolCallMeta.get(msg.toolCallId) : undefined
-      const toolName = meta?.toolName ?? 'tool'
+      const safeToolName = sanitizeInlineSummary(meta?.toolName ?? 'tool', 48)
       const argsPart = meta?.argsSummary ? `(${meta.argsSummary})` : '()'
       const status = msg.isError === true ? 'settled_error' : 'settled_ok'
       const callId = typeof msg.toolCallId === 'string' ? msg.toolCallId : 'unknown'
       entries.push({
         index,
-        dirMeta: `[tool] ${toolName}${argsPart} | ${status} | [SETTLED — DO NOT REPLAY]`,
-        sectionMeta: `[role=tool callId=${sanitizeInlineSummary(callId, 64)} tool=${sanitizeInlineSummary(toolName, 48)} status=${status} [SETTLED — DO NOT REPLAY]]`,
+        dirMeta: `[tool] ${safeToolName}${argsPart} | ${status} | [SETTLED — DO NOT REPLAY]`,
+        sectionMeta: `[role=tool callId=${sanitizeInlineSummary(callId, 64)} tool=${safeToolName} status=${status} [SETTLED — DO NOT REPLAY]]`,
         bodyLines,
       })
     } else {
@@ -869,19 +917,21 @@ function buildColdReplaySpillDocument(
   }
 
   // Exact 1-based line calculation:
-  // Header: COLD_REPLAY_SPILL_HEADER_LINES.length
-  // Blank line: 1
-  // Directory title: 1 (`## Directory (#M<idx> -> Lx-Ly)`)
-  // Directory rows: entries.length (strictly 1 line each)
-  // Blank line before first section: 1
-  let cursor = COLD_REPLAY_SPILL_HEADER_LINES.length + 1 + 1 + entries.length + 1
+  // Lines 1..H: COLD_REPLAY_SPILL_HEADER_LINES (H = COLD_REPLAY_SPILL_HEADER_LINES.length)
+  // Line H+1: '' (blank line)
+  // Line H+2: '## Directory (#M<idx> -> Lx-Ly)'
+  // Lines H+3 .. H+2+entries.length: directory rows (strictly 1 line each)
+  // Line H+3+entries.length: '' (blank separator line before first section)
+  // First section header starts on 1-based line H+4+entries.length (= directoryEndLine + 2).
+  const directoryEndLine = COLD_REPLAY_SPILL_HEADER_LINES.length + 2 + entries.length
+  let cursor = directoryEndLine + 2
   const lineRanges = new Map<number, SpillLineRange>()
   for (const entry of entries) {
     const startLine = cursor
-    // 1 section header line + bodyLines.length
+    // 1 section header line + bodyLines.length -> inclusive endLine = startLine + bodyLines.length
     const endLine = startLine + entry.bodyLines.length
     lineRanges.set(entry.index, { startLine, endLine })
-    // +1 blank separator line after each section
+    // +1 blank separator line after endLine -> next section starts at endLine + 2
     cursor = endLine + 2
   }
 
@@ -902,7 +952,7 @@ function buildColdReplaySpillDocument(
     outLines.push('')
   }
 
-  return { content: outLines.join('\n'), lineRanges }
+  return { content: outLines.join('\n'), lineRanges, directoryEndLine }
 }
 
 function resolveSpillRange(
@@ -1062,6 +1112,7 @@ function buildDroppedLedgerMarker(
     usedBytes += rowBytes
   }
 
+  const dirRangeSuffix = spillCtx?.directoryEndLine ? ` L1-L${spillCtx.directoryEndLine}` : ''
   const orderedLines: string[] = [header]
   let omittedRows = 0
   for (let i = 0; i < rows.length; i += 1) {
@@ -1069,7 +1120,7 @@ function buildDroppedLedgerMarker(
       if (omittedRows > 0) {
         orderedLines.push(
           spillCtx?.locator
-            ? `- ...（另有 ${omittedRows} 条已结算历史步骤 [SETTLED — DO NOT REPLAY]，完整目录见 ${spillCtx.locator} L1-L${COLD_REPLAY_SPILL_HEADER_LINES.length + 3 + rows.length}）`
+            ? `- ...（另有 ${omittedRows} 条已结算历史步骤 [SETTLED — DO NOT REPLAY]，完整目录见 ${spillCtx.locator}${dirRangeSuffix}）`
             : `- ...（另有 ${omittedRows} 条已结算历史步骤 [SETTLED — DO NOT REPLAY]，严禁重放）`,
         )
         omittedRows = 0
@@ -1082,7 +1133,7 @@ function buildDroppedLedgerMarker(
   if (omittedRows > 0) {
     orderedLines.push(
       spillCtx?.locator
-        ? `- ...（另有 ${omittedRows} 条已结算历史步骤 [SETTLED — DO NOT REPLAY]，完整目录见 ${spillCtx.locator}）`
+        ? `- ...（另有 ${omittedRows} 条已结算历史步骤 [SETTLED — DO NOT REPLAY]，完整目录见 ${spillCtx.locator}${dirRangeSuffix}）`
         : `- ...（另有 ${omittedRows} 条已结算历史步骤 [SETTLED — DO NOT REPLAY]，严禁重放）`,
     )
   }
@@ -2389,6 +2440,7 @@ async function fitMessagesWithOptionalSpill(
 
   const estimateOutcome = fitMessagesToBudgetCore(messages, fixedBytes, budget, {
     locator: PLACEHOLDER_SPILL_LOCATOR,
+    directoryEndLine: 999,
     estimateAllSpillable: true,
   })
 
@@ -2409,7 +2461,7 @@ async function fitMessagesWithOptionalSpill(
     return materializeOutcomeWithSpill(messages, fixedBytes, estimateOutcome, undefined)
   }
 
-  const { content: spillDoc, lineRanges } = buildColdReplaySpillDocument(
+  const { content: spillDoc, lineRanges, directoryEndLine } = buildColdReplaySpillDocument(
     messages,
     spillIndices,
     estimateOutcome.toolCallMeta,
@@ -2430,7 +2482,7 @@ async function fitMessagesWithOptionalSpill(
   }
 
   const realCtx: ColdReplaySpillContext | undefined = realLocator
-    ? { locator: realLocator, lineRanges }
+    ? { locator: realLocator, lineRanges, directoryEndLine }
     : undefined
   const materialized = materializeOutcomeWithSpill(messages, fixedBytes, estimateOutcome, realCtx)
   if (materialized.report.finalBytes <= budget) {

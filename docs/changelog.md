@@ -4,6 +4,12 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.20-team.15 · 2026-12-15
+
+- **修复：冷重放原落盘路径剥离含 `offset/limit` 斜杠的检索尾句，并修正 `cold-replay-history.txt` 1-based 行号目录首尾偏移**（[src/session/transcript.ts](../src/session/transcript.ts)）：
+  - 原因：(1) `@deepseek-ai/dsh-spill-policy` 与搜索工具生成的落盘通知形如 `(... Full ... result stored at: <locator>. Use read with offset/limit, or grep this path to search within it.)`，尾句 `offset/limit` 中的 `/` 落在 `. Use read with ` 之后，导致 `1.3.20-team.14` 从最后一个路径分隔符向后寻找 `. ` 时跳过分隔点，把 `. Use read with offset/limit...` 误拼入 `origSpill.locator`（Windows 与 macOS 共现）；(2) `buildColdReplaySpillDocument` 计算首节 1-based 起始行 `cursor` 时少计了目录后分隔空行的 `+1` 偏移，导致 `#M<idx>` `Lx-Ly` 整体早移 1 行（首行落在前置空行、末行少覆盖正文最后 1 行）。
+  - 现在：(1) 按 Windows 盘符/UNC 反斜杠、`LocalSpillStore` `/session-<12hex>/` 安全编码目录与通用 POSIX `. Use (?:read|grep)` / 散文斜杠特征精确剥离 `. <retrievalHint>`，并兼容含点号、空格与平衡括号的用户目录（如 `J. R. Doe (Work)`）；(2) 以 `directoryEndLine = H + 2 + entries.length`、`cursor = directoryEndLine + 2` 精确对齐 1-based 节范围与省略目录区间提示，保证 `DSH read(offset=Lx, limit=Ly-Lx+1)` 完整覆盖节头至正文最后一行。
+
 ## 1.3.20-team.14 · 2026-12-15
 
 - **功能与加固：冷重放接入 `ctx.spillStore` 会话私有落盘与防重放行号目录、纯文本 `user`/`developer` 去外层 JSON 转义，以及解除 `transcript.ts` 顶层宿主 peer 强运行时耦合**（[src/index.ts](../src/index.ts)、[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[src/runtime/abort.ts](../src/runtime/abort.ts)）：
