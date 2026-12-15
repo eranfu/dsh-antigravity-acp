@@ -156,6 +156,21 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
 
   let attachmentStore: AttachmentStore | undefined
   let spillStore: HostSpillStore | undefined
+  let retiredForDrain = false
+
+  // [dsh-bundle-antigravity-acp 2026-12-15 -06:00] 现象：长回合跨在线热更新继续在 `reload.retired` 退休实例上
+  // 续轮时，首次读取图片（如 PTC `read_image` 产出的步间图像块或工具结果图像）抛出 `AGY_IMAGE_UNAVAILABLE`，
+  // 而新回合切入新实例后立即恢复正常。证据与触发条件：Cordis 卸载旧插件 fiber 时会先执行子作用域
+  // `ctx.inject(['attachments'])` 的清理回调，将旧实例闭包 `attachmentStore` 置为 `undefined`，即便宿主的
+  // `attachments` 服务在 `ctx.root` 上始终存活。为什么需要与方案选择：在保留 `ctx.inject(['attachments'])`
+  // 目录变更通知的同时，经 `resolveAttachmentStore()` 读取 `attachmentStore ?? ctx.get?.('attachments')`，
+  // 且仅当旧实例处于 `retiredForDrain` 排空期时回退查询存活的 `reloadRoot.get?.('attachments')`（若宿主确实未挂载
+  // 附件服务仍返回 `undefined`，保持 fail-closed）。验证：`.local` 跨热更新退休续轮读图回归探针与 `npm run check`。
+  const resolveAttachmentStore = (): AttachmentStore | undefined => attachmentStore
+    ?? (ctx.get?.('attachments') as AttachmentStore | undefined)
+    ?? (retiredForDrain
+      ? (reloadRoot as unknown as { get?(name: string): AttachmentStore | undefined }).get?.('attachments')
+      : undefined)
 
   // [dsh-bundle-antigravity-acp 2026-12-15 -06:00] 现象：冷重放 150 KB 裁剪时被裁早期对话与中等工具输出
   // 无处按需回查，而直接暴露宿主 `.jsonl` 会绕过归档隔离且撞上超大原始负载，放宽 `agy` 原生 `read_file` hook 又会破坏沙箱与审计。
@@ -182,7 +197,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   const catalog = new CatalogStore({
     cacheDir,
     readHiddenModels: () => config.hiddenModels,
-    canReadImages: () => attachmentStore !== undefined,
+    canReadImages: () => resolveAttachmentStore() !== undefined,
     loadCliModels: async () => {
       const cliPath = findCli()
       if (!cliPath) return []
@@ -247,10 +262,11 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       promptTimeoutMs: config.promptTimeoutMs,
       bridgeParkSettleMs: config.bridgeParkSettleMs,
     }),
-    canReadImages: () => attachmentStore !== undefined,
+    canReadImages: () => resolveAttachmentStore() !== undefined,
     readImage: (ref, signal) => {
-      if (!attachmentStore) throw new LlmError('宿主附件服务不可用，无法读取图片', 'AGY_IMAGE_UNAVAILABLE')
-      return attachmentStore.readImage(ref, signal)
+      const store = resolveAttachmentStore()
+      if (!store) throw new LlmError('宿主附件服务不可用，无法读取图片', 'AGY_IMAGE_UNAVAILABLE')
+      return store.readImage(ref, signal)
     },
     spillText: hostSpillCache.spillText,
     onReleaseSpillCache: (dshSessionId) => {
@@ -379,6 +395,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   })
 
   const dispose = async () => {
+    retiredForDrain = false
     ephemeralCleaner.dispose()
     unsubAccountTiers()
     accountTierNames.clear()
@@ -459,6 +476,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     // A failed or non-compatible replacement must not keep the retired fiber alive forever.
     deadline = setTimeout(() => { void old.close() }, config.promptTimeoutMs ?? 1_800_000)
     deadline.unref?.()
+    retiredForDrain = true
     reload.retired.add(old)
     adapter.retire('插件受管升级，旧实例进入挂起回合移交')
   }, 'antigravity-acp: lifecycle teardown')

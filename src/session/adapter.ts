@@ -571,7 +571,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     }
     const midTurnHostMessages = active.continuation.collectMidTurnHostMessages(options, tail.length)
     rotateContinuation(active, options)
-    yield* this.#runContinuation(key, active, options, tail, midTurnHostMessages)
+    yield* this.#runContinuation(key, active, options, tail, midTurnHostMessages, images)
   }
 
   override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
@@ -1228,7 +1228,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     const tools = options.tools ?? []
     let promptContent: PromptContent
     try {
-      const imageOpts = this.#imageOptions(options.signal)
+      const imageOpts = this.#resolveTurnImageOptions(options.signal, link)
       const spillOpts = options.sessionId && this.#options.spillText
         ? {
             sessionId: options.sessionId,
@@ -1367,6 +1367,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     options: GenerateOptions,
     tail: readonly RequestMessage[],
     midTurnHostMessages: readonly RequestMessage[] = [],
+    handoffImages?: ImageContentOptions,
   ): AsyncGenerator<StreamChunk> {
     const { turn, link } = active
     const chatKey = reusableSessionKey(options)
@@ -1379,7 +1380,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     active.checkpointDirty = true
     try {
       this.#bridge.publishTools(options.tools ?? [], turn.bridgeOwner)
-      const imageOpts = this.#imageOptions(options.signal)
+      const imageOpts = this.#resolveTurnImageOptions(options.signal, link, handoffImages)
       const results: BridgeToolResult[] = []
       for (const message of tail) {
         if (message.role !== 'tool') continue
@@ -1650,10 +1651,47 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     this.#catalog.setImageSupported(imageSupported)
   }
 
-  #imageOptions(signal?: AbortSignal) {
+  #imageOptions(signal?: AbortSignal, link?: AgentLink): ImageContentOptions {
+    const hostCanRead = Boolean(this.#options.readImage) && (this.#options.canReadImages?.() ?? false)
+    const linkSupported = link
+      ? link.initializeResponse?.agentCapabilities?.promptCapabilities?.image === true
+      : this.#catalog.imageSupported === true
     return {
       readImage: this.#options.readImage,
-      supported: this.#catalog.imageSupported === true && (this.#options.canReadImages?.() ?? false),
+      hostCanRead,
+      supported: linkSupported && hostCanRead,
+      signal,
+    }
+  }
+
+  // [dsh-bundle-antigravity-acp 2026-12-15 -06:00] 现象：热更新退休实例续轮（`#continueWithResults`）忽略了
+  // 新实例传入的 `images`，继续在旧实例上调 `#imageOptions` 读取已清空的 `attachmentStore`；且 `#imageOptions`
+  // 依赖全局 `CatalogStore.imageSupported`，若新实例尚未观测过自身链路或跳过 `prepareCall` 会将已支持图像的
+  // `active.link` 误判为 `supported: false`。证据与触发条件：跨在线热更新长回合首遇读图块触发 `AGY_IMAGE_UNAVAILABLE`，
+  // 且 `active.link.initializeResponse.agentCapabilities.promptCapabilities.image` 已在初始化握手时固定。
+  // 为什么需要与方案选择：将 `images` 从 `#continueWithResults` 透传到 `#runContinuation`，并在 `#resolveTurnImageOptions`
+  // 中优先使用活跃新实例提供的 `handoffImages.readImage`（辅以本实例 `resolveAttachmentStore` 回退），同时直接以
+  // 当前回合实际 `link` 的 `promptCapabilities.image === true` 判定 ACP 能力；ACP 未声明支持或宿主无附件服务时仍
+  // 严格返回 `supported: false` 保持 fail-closed。验证：`.local` 跨热更新与冷目录区分性回归探针与 `npm run check`。
+  #resolveTurnImageOptions(
+    signal?: AbortSignal,
+    link?: AgentLink,
+    handoffImages?: ImageContentOptions,
+  ): ImageContentOptions {
+    const localCanRead = Boolean(this.#options.readImage) && (this.#options.canReadImages?.() ?? false)
+    const handoffCanRead = Boolean(handoffImages?.readImage)
+      && (handoffImages?.hostCanRead ?? handoffImages?.supported ?? false)
+    const readImage = handoffCanRead
+      ? handoffImages!.readImage
+      : (localCanRead ? this.#options.readImage : (handoffImages?.readImage ?? this.#options.readImage))
+    const hostCanRead = handoffCanRead || localCanRead
+    const linkSupported = link
+      ? link.initializeResponse?.agentCapabilities?.promptCapabilities?.image === true
+      : this.#catalog.imageSupported === true
+    return {
+      readImage,
+      hostCanRead,
+      supported: linkSupported && hostCanRead,
       signal,
     }
   }

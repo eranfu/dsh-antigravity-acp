@@ -102,6 +102,8 @@ export type ImageReader = (ref: ImageAttachmentRef, signal?: AbortSignal) => Pro
 export interface ImageContentOptions {
   readImage?: ImageReader
   supported: boolean
+  /** 宿主附件服务当前是否可读图（热更新移交时与实际 `AgentLink` 的 `promptCapabilities.image` 解耦判定）。 */
+  hostCanRead?: boolean
   signal?: AbortSignal
 }
 
