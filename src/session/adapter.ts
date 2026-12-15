@@ -44,11 +44,11 @@ import type { LifecycleAccountRef, LifecycleLog } from './session-lifecycle.js'
 import {
   ContinuationState,
   incrementalMessages,
+  isActionableTurnWakeup,
   isUserTaskInput,
   messageSourceKind,
   outputHash,
-  prefixMatches,
-  resolveDeveloperRetirementOffset,
+  resolveAlignedPrefixOffset,
   shouldSkipToolResultsForRecord,
   reusableSessionKey,
   rotateContinuation,
@@ -390,7 +390,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           const skipTools = shouldSkipToolResultsForRecord(options.messages, check.deltaStartIndex, true, live.outputHash)
           const deltaItems = incrementalMessages(options.messages, check.deltaStartIndex, { skipToolResults: skipTools })
           const verifiedTool = !skipTools && deltaItems.some((message) => message.role === 'tool')
-          const taskInput = deltaItems.some((message) => isUserTaskInput(message))
+          const taskInput = deltaItems.some((message) => isUserTaskInput(message) || isActionableTurnWakeup(message))
           if (!verifiedTool && !taskInput) return { allow: false }
         }
         return { allow: true, resetFresh: true, reason: check.reason }
@@ -747,6 +747,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     let compactionForkSourceKey: string | undefined
     let compactionForkSentCount: number | undefined
     let compactionForkedAtCutoff = false
+    let compactionForkTruncatedPrefix = false
+    let compactionExtraUndeliveredMessages: readonly RequestMessage[] | undefined
     let compactionWarmContextTokens: number | undefined
     let ephemeralForked = false
 
@@ -905,9 +907,17 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         await withAbort(pendingSourceCancel.promise, options.signal, 'Antigravity ACP 压缩请求在等待源会话取消确认时被取消')
       }
       const sourceActiveTurn = this.#registry.getByKey(sourceKey)
-      const hasInFlightSourceTurn = Boolean(sourceActiveTurn && !sourceActiveTurn.turn.terminated && !sourceActiveTurn.turn.promptSettled)
+      // 仅当源回合仍在流式输出（checkpointDirty=true，尚未经 advance 锚定本步输出）时跳过分叉；
+      // 回合挂起等待 MCP 工具回包（checkpointDirty=false）时，支持只读 session/fork 完整继承已完成步骤，
+      // 避免步间阶段 2 压缩无谓回退 150 KB 冷重放裁剪。
+      const hasUnsettledStreamingSourceTurn = Boolean(
+        sourceActiveTurn
+        && !sourceActiveTurn.turn.terminated
+        && !sourceActiveTurn.turn.promptSettled
+        && sourceActiveTurn.checkpointDirty,
+      )
       let forked: Awaited<ReturnType<SessionLifecycleService['forkEphemeral']>>
-      if (!hasInFlightSourceTurn) {
+      if (!hasUnsettledStreamingSourceTurn) {
         const resolved = await this.#coordinator.resolveCompactionForkSource({
           sourceKey,
           options,
@@ -931,13 +941,15 @@ export class AntigravityAcpAdapter extends LlmAdapter {
             compactionForkSourceKey = sourceKey
             compactionForkSentCount = resolved.source.sentCount
             compactionForkedAtCutoff = resolved.source.forkMessageId !== undefined
+            compactionForkTruncatedPrefix = resolved.source.truncatedPrefix === true
+            compactionExtraUndeliveredMessages = resolved.source.extraUndeliveredMessages
             compactionWarmContextTokens = resolved.source.warmContextTokens
           }
         } else {
           this.#options.log?.info(`antigravity-acp: 压缩请求不满足免重放分叉条件（${resolved.reason}），回退冷重放摘要`)
         }
       } else {
-        this.#options.log?.info('antigravity-acp: 源会话存在在途工具回合，压缩请求安全回退冷重放摘要')
+        this.#options.log?.info('antigravity-acp: 源会话仍在流式输出中，压缩请求安全回退冷重放摘要')
       }
 
       if (forked) {
@@ -986,7 +998,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     yield* this.#runActiveTurn({ lockKey, active, live, options, settings, account, reused, configChanged, deltaStartIndex, systemViaMeta,
       ephemeralForked,
       ...(compactionForkSourceKey === undefined ? {} : { compactionForkSourceKey }),
-      ...(compactionForkSentCount === undefined ? {} : { compactionForkSentCount }), compactionForkedAtCutoff })
+      ...(compactionForkSentCount === undefined ? {} : { compactionForkSentCount }),
+      compactionForkedAtCutoff,
+      compactionForkTruncatedPrefix,
+      ...(compactionExtraUndeliveredMessages === undefined ? {} : { compactionExtraUndeliveredMessages }) })
   }
 
   #createActiveTurn(input: {
@@ -1187,9 +1202,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     // [antigravity-acp 2026-12-10 -06:00] v1.3.16's exact fork reached the split runner with an unbound flag (TS2552).
     // Carry the successful fork result explicitly; the session-core cutoff test checks that only a precise fork skips the scope marker.
     compactionForkedAtCutoff?: boolean
+    compactionForkTruncatedPrefix?: boolean
+    compactionExtraUndeliveredMessages?: readonly RequestMessage[]
   }): AsyncGenerator<StreamChunk> {
     const { lockKey, active, live, options, account, reused, deltaStartIndex, systemViaMeta,
-      ephemeralForked = false, compactionForkSourceKey, compactionForkSentCount, compactionForkedAtCutoff = false } = input
+      ephemeralForked = false, compactionForkSourceKey, compactionForkSentCount, compactionForkedAtCutoff = false,
+      compactionForkTruncatedPrefix = false, compactionExtraUndeliveredMessages } = input
     const { turn, continuation, link } = active
     const sessionId = turn.sessionId
     const chatKey = reusableSessionKey(options)
@@ -1213,8 +1231,14 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       } else if (ephemeralForked) {
         promptContent = await buildCompactionDeltaPrompt(options.messages, {
           ...imageOpts,
-          ...(!compactionForkedAtCutoff && compactionForkSentCount !== undefined
-            ? { sourceSentCount: compactionForkSentCount }
+          ...(!compactionForkedAtCutoff
+            ? {
+                ...(compactionForkSentCount !== undefined ? { sourceSentCount: compactionForkSentCount } : {}),
+                truncatedPrefix: compactionForkTruncatedPrefix,
+              }
+            : {}),
+          ...(compactionExtraUndeliveredMessages && compactionExtraUndeliveredMessages.length > 0
+            ? { extraUndeliveredMessages: compactionExtraUndeliveredMessages }
             : {}),
         })
       } else {
@@ -1783,14 +1807,9 @@ function resolveParkedHandoffScope(
   live: LiveSession,
   continuation: ContinuationState,
 ): { readonly scopeStart: number; readonly fromCompactionCheckpoint: boolean } | undefined {
-  if (messages.length > live.sentCount && prefixMatches(messages, live.sentCount, live.sentHash)) {
-    const lead = leadingAssistantOutputMatches(messages, live.sentCount, continuation, live.outputHash)
-    return lead.matched ? { scopeStart: lead.assistantStart, fromCompactionCheckpoint: false } : undefined
-  }
-
-  const retiredOffset = resolveDeveloperRetirementOffset(messages, live)
-  if (retiredOffset !== undefined && retiredOffset < messages.length) {
-    const lead = leadingAssistantOutputMatches(messages, retiredOffset, continuation, live.outputHash)
+  const aligned = resolveAlignedPrefixOffset(messages, live)
+  if (aligned !== undefined && aligned.offset < messages.length) {
+    const lead = leadingAssistantOutputMatches(messages, aligned.offset, continuation, live.outputHash)
     return lead.matched ? { scopeStart: lead.assistantStart, fromCompactionCheckpoint: false } : undefined
   }
 
@@ -1862,7 +1881,7 @@ function verifyParkedTurnHandoff(
   }
 
   const afterLastAssistant = scope.slice(lastAssistantIndex + 1)
-  const hasTaskInput = afterLastAssistant.some((message) => isUserTaskInput(message))
+  const hasTaskInput = afterLastAssistant.some((message) => isUserTaskInput(message) || isActionableTurnWakeup(message))
   const allParkedSettled = !resolved.fromCompactionCheckpoint
     && requiredParkedIds.size > 0
     && settledParkedIds.size === requiredParkedIds.size

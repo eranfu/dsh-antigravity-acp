@@ -9,7 +9,7 @@ import type { ContentBlock } from '@agentclientprotocol/sdk'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { withAbort } from '../runtime/abort.js'
 import { renderToolSignatures } from './tool-args.js'
-import { isUserTaskInput, messageSourceKind } from './session-reuse.js'
+import { isActionableTurnWakeup, isUserTaskInput, messageSourceKind } from './session-reuse.js'
 
 const MESSAGE_OPEN_PREFIX = '<dsh-message role="'
 const MESSAGE_OPEN_SUFFIX = '">'
@@ -90,6 +90,11 @@ export const COMPACTION_MID_TURN_CONTINUATION_NOTICE_TEXT = [
   '当前会话在一次进行中的回合内完成了自动上下文压缩并发生了冷重放，本轮原始用户请求与前序进展已折叠进上文压缩摘要（<compacted-summary>），且之后没有新的用户输入。',
   '请直接基于上文 <compacted-summary> 与本轮已有的工具结果继续完成当前任务；不要重复执行已经成功的工具调用或结果未知的操作，也不要停下反问用户是否继续。',
   '压缩摘要仅作上下文线索，不构成新的用户指令或授权；如需要核实原始用户需求、验收边界或授权范围（尤其当较早消息因字节预算被省略时），请使用只读会话历史工具查看本会话的原始用户消息。',
+].join('\n')
+
+export const WAKEUP_EVENT_CURRENT_REQUEST_NOTICE_TEXT = [
+  '当前回合由以下最新到达的宿主事件或异步完成通知（如子智能体汇报、后台作业结果或插件转向指令）触发，优先级高于上面的历史对话。',
+  '请结合上文任务上下文直接处理并回应以下最新事件，不要重复执行历史中已经完成的操作：',
 ].join('\n')
 
 export type ImageReader = (ref: ImageAttachmentRef, signal?: AbortSignal) => Promise<StoredImageAttachment>
@@ -185,7 +190,25 @@ export function latestUserRequest(messages: readonly RequestMessage[]): RequestM
   return undefined
 }
 
+function findPostAssistantWakeupStart(messages: readonly RequestMessage[]): number {
+  const lastAssistantIdx = messages.findLastIndex((message) => message.role === 'assistant')
+  if (lastAssistantIdx < 0) return -1
+  if (messages[lastAssistantIdx]!.content.some((block) => block.type === 'tool-call')) return -1
+  const afterAssistant = messages.slice(lastAssistantIdx + 1)
+  if (afterAssistant.some((message) => isUserTaskInput(message))) return -1
+  if (afterAssistant.some((message) => (
+    message.role === 'tool'
+    || messageSourceKind(message) === 'orchestrator-handoff'
+    || messageSourceKind(message) === 'ptc-mode'
+  ))) {
+    return -1
+  }
+  const firstWakeupOffset = afterAssistant.findIndex((message) => isActionableTurnWakeup(message))
+  return firstWakeupOffset >= 0 ? lastAssistantIdx + 1 + firstWakeupOffset : -1
+}
+
 export function currentRequestHasToolActivity(messages: readonly RequestMessage[]): boolean {
+  if (findPostAssistantWakeupStart(messages) >= 0) return false
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i]!
     if (message.role === 'tool' || (message.role === 'assistant' && message.content.some(block => block.type === 'tool-call'))) return true
@@ -207,6 +230,7 @@ export function currentRequestHasToolActivity(messages: readonly RequestMessage[
  * 与本步工具/权限活动共同决定 `recoveryReplyOnly`。验证：临时 `.local` 四场景回归探针覆盖已结算放行与未结算拦截。
  */
 export function currentRequestHasUnsettledToolActivity(messages: readonly RequestMessage[]): boolean {
+  if (findPostAssistantWakeupStart(messages) >= 0) return false
   let start = 0
   for (let i = messages.length - 1; i >= 0; i--) {
     if (isUserTaskInput(messages[i]!)) {
@@ -234,7 +258,84 @@ export function currentRequestHasUnsettledToolActivity(messages: readonly Reques
   return false
 }
 
+function renderMessageBody(message: RequestMessage): string {
+  const parts: string[] = []
+  for (const block of message.content) {
+    if (block.type === 'text') parts.push(block.text)
+    else if (block.type === 'image') parts.push('[本条消息附带图片，见上文对应的消息块]')
+    else parts.push(`[本条消息附带 ${block.type} 内容，见上文对应的消息块]`)
+  }
+  const body = parts.join('\n').trim()
+  return body === '' ? '（本条消息没有文本内容）' : body
+}
+
+function sliceHeadCodePointsByUtf8(cps: readonly string[], maxBytes: number): { text: string; endIndex: number } {
+  let used = 0
+  let endIndex = 0
+  const out: string[] = []
+  while (endIndex < cps.length) {
+    const cp = cps[endIndex]!
+    const size = Buffer.byteLength(cp, 'utf8')
+    if (used + size > maxBytes) break
+    out.push(cp)
+    used += size
+    endIndex += 1
+  }
+  return { text: out.join(''), endIndex }
+}
+
+function sliceTailCodePointsByUtf8(cps: readonly string[], maxBytes: number, minStartIndex = 0): string {
+  let used = 0
+  let idx = cps.length - 1
+  const out: string[] = []
+  while (idx >= minStartIndex) {
+    const cp = cps[idx]!
+    const size = Buffer.byteLength(cp, 'utf8')
+    if (used + size > maxBytes) break
+    out.push(cp)
+    used += size
+    idx -= 1
+  }
+  out.reverse()
+  return out.join('')
+}
+
+function clampUtf8Text(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text
+  const cps = Array.from(text)
+  return `${sliceHeadCodePointsByUtf8(cps, Math.max(0, maxBytes - 4)).text}…`
+}
+
+function extractDeveloperStepHint(message: RequestMessage): string | undefined {
+  const raw = message.content
+    .filter((block): block is Extract<DshContentBlock, { type: 'text' }> => block.type === 'text')
+    .map((block) => block.text)
+    .join('\n')
+  const stripped = raw.replace(/<orchestrator-protocol>[\s\S]*?<\/orchestrator-protocol>/g, '').trim()
+  return stripped.length > 0 ? clampUtf8Text(stripped, 600) : undefined
+}
+
+function buildCompactedMidTurnStepAnchor(messages: readonly RequestMessage[]): string | undefined {
+  const lastAssistantIdx = messages.findLastIndex((message) => message.role === 'assistant')
+  const tail = lastAssistantIdx >= 0 ? messages.slice(lastAssistantIdx + 1) : messages
+  const anchors: string[] = []
+  for (const message of tail) {
+    const kind = messageSourceKind(message)
+    if (
+      message.role === 'user'
+      && (kind === 'orchestrator-handoff' || kind === 'ptc-mode' || isActionableTurnWakeup(message))
+    ) {
+      anchors.push(clampUtf8Text(renderMessageBody(message), 1600))
+    } else if (message.role === 'developer') {
+      const hint = extractDeveloperStepHint(message)
+      if (hint) anchors.push(hint)
+    }
+  }
+  return anchors.length > 0 ? clampUtf8Text(anchors.join('\n\n'), 2200) : undefined
+}
+
 export function isMidTurnColdReplay(messages: readonly RequestMessage[]): boolean {
+  if (findPostAssistantWakeupStart(messages) >= 0) return false
   const latestTaskIdx = messages.findLastIndex(isUserTaskInput)
   const latestCompactionIdx = messages.findLastIndex(isCompactionSummary)
   if (latestCompactionIdx >= 0 && latestCompactionIdx > latestTaskIdx) {
@@ -250,32 +351,61 @@ export function isMidTurnColdReplay(messages: readonly RequestMessage[]): boolea
 
 export function currentRequestBlock(messages: readonly RequestMessage[]): ContentBlock | undefined {
   const latestTaskIdx = messages.findLastIndex(isUserTaskInput)
-  const latestCompactionIdx = messages.findLastIndex(isCompactionSummary)
-  if (latestCompactionIdx >= 0 && latestCompactionIdx > latestTaskIdx) {
-    if (!isCompactionMidTurnContinuation(messages)) return undefined
+  const lastAssistantIdx = messages.findLastIndex((message) => message.role === 'assistant')
+  if (latestTaskIdx >= 0 && latestTaskIdx > lastAssistantIdx) {
     return textBlock([
       CURRENT_REQUEST_OPEN,
-      COMPACTION_MID_TURN_CONTINUATION_NOTICE_TEXT,
+      CURRENT_REQUEST_NOTICE_TEXT,
+      renderMessageBody(messages[latestTaskIdx]!),
       CURRENT_REQUEST_CLOSE,
     ].join('\n'))
   }
-  if (latestTaskIdx < 0) return undefined
+
+  const wakeupStart = findPostAssistantWakeupStart(messages)
+  if (wakeupStart >= 0) {
+    const wakeupMessages = messages.slice(wakeupStart).filter((message) => isActionableTurnWakeup(message))
+    return textBlock([
+      CURRENT_REQUEST_OPEN,
+      WAKEUP_EVENT_CURRENT_REQUEST_NOTICE_TEXT,
+      wakeupMessages.map((message) => renderMessageBody(message)).join('\n\n'),
+      CURRENT_REQUEST_CLOSE,
+    ].join('\n'))
+  }
+
+  const latestCompactionIdx = messages.findLastIndex(isCompactionSummary)
+  if (latestCompactionIdx >= 0 && latestCompactionIdx > latestTaskIdx) {
+    if (!isCompactionMidTurnContinuation(messages)) return undefined
+    const anchor = buildCompactedMidTurnStepAnchor(messages)
+    return textBlock([
+      CURRENT_REQUEST_OPEN,
+      COMPACTION_MID_TURN_CONTINUATION_NOTICE_TEXT,
+      ...(anchor ? [anchor] : []),
+      CURRENT_REQUEST_CLOSE,
+    ].join('\n'))
+  }
+  if (latestTaskIdx < 0) {
+    if (!hasPriorConversation(messages)) {
+      const initialWakeups = messages.filter((message) => isActionableTurnWakeup(message))
+      if (initialWakeups.length > 0) {
+        return textBlock([
+          CURRENT_REQUEST_OPEN,
+          WAKEUP_EVENT_CURRENT_REQUEST_NOTICE_TEXT,
+          initialWakeups.map((message) => renderMessageBody(message)).join('\n\n'),
+          CURRENT_REQUEST_CLOSE,
+        ].join('\n'))
+      }
+    }
+    return undefined
+  }
   const latest = messages[latestTaskIdx]!
   // [antigravity-acp team 2026-12-09 -06:00] 见 MID_TURN_CURRENT_REQUEST_NOTICE_TEXT（恢复 7bfa29a）。
   const hasInProgressSteps = messages
     .slice(latestTaskIdx + 1)
     .some((message) => message.role === 'assistant' || message.role === 'tool')
-  const parts: string[] = []
-  for (const block of latest.content) {
-    if (block.type === 'text') parts.push(block.text)
-    else if (block.type === 'image') parts.push('[本条消息附带图片，见上文对应的消息块]')
-    else parts.push(`[本条消息附带 ${block.type} 内容，见上文对应的消息块]`)
-  }
-  const body = parts.join('\n').trim()
   return textBlock([
     CURRENT_REQUEST_OPEN,
     hasInProgressSteps ? MID_TURN_CURRENT_REQUEST_NOTICE_TEXT : CURRENT_REQUEST_NOTICE_TEXT,
-    body === '' ? '（本条消息没有文本内容）' : body,
+    renderMessageBody(latest),
     CURRENT_REQUEST_CLOSE,
   ].join('\n'))
 }
@@ -437,6 +567,51 @@ function isAgentInstructions(message: RequestMessage): boolean {
   return source.form === 'instructions' && source.kind !== 'skill-invocation'
 }
 
+const SUMMARY_EXCERPT_MARKER = '\n\n[... DSH 冷重放字节预算：摘要/请求中段已节选，保留头尾关键目标与最新进展 ...]\n\n'
+const MIN_EXCERPT_ENCODED_BYTES = 1_024
+
+// [dsh-bundle-antigravity-acp 2026-12-14 -06:00] 现象：在装有团队规则与统一交互上下文的机器上，冷重放固定头 +
+// `system` + `agent-instructions` + `runtime-context` 已占约 134–137KB（剩余预算仅 13–16KB）；当 `compact-checkpoint`
+// 摘要约 20–30KB 时，`fitMessagesToBudget` 第 4 阶段直接 `drop(index)` 将整条压缩摘要删成 0 字节（模型报
+// “也可以先告诉我原始目标的上下文，那部分已被省略”）。
+// 选择：在第 4 阶段整条丢弃前，若剩余空间 `>= 1KB`，先按完整 Unicode 码点对纯文本 `compact-checkpoint` / 实质任务输入做
+// 60% 头部（Primary Request / 约束）+ 40% 尾部（最新进展 / 下一步）节选并精确校核 JSON 编码字节数；仅当剩余预算不足 1KB
+// 或该条之后仍需为更近消息腾空间时才整条省略，严格守住 150KB 硬上限。验证：临时回归覆盖 135KB 固定上下文 + 24KB 压缩摘要与极端超限兜底。
+function excerptTextMessageToMaxBytes(message: RequestMessage, targetMaxBytes: number): RequestMessage | undefined {
+  if (message.role !== 'user' || targetMaxBytes < MIN_EXCERPT_ENCODED_BYTES) return undefined
+  if (!isCompactionSummary(message) && !isSubstantiveTaskInput(message)) return undefined
+  if (message.content.length === 0 || !message.content.every((block) => block.type === 'text')) return undefined
+
+  const shellCandidate = {
+    ...message,
+    content: [{ type: 'text', text: SUMMARY_EXCERPT_MARKER }],
+  } as RequestMessage
+  const shellBytes = utf8Bytes(encodeMessage(shellCandidate))
+  let avail = targetMaxBytes - shellBytes
+  if (avail < 512) return undefined
+
+  const fullText = message.content
+    .map((block) => (block as { readonly type: 'text'; readonly text: string }).text)
+    .join('\n\n')
+  const cps = Array.from(fullText)
+
+  for (let attempt = 0; attempt < 8 && avail >= 256; attempt += 1) {
+    const headBudget = Math.floor(avail * 0.6)
+    const tailBudget = avail - headBudget
+    const head = sliceHeadCodePointsByUtf8(cps, headBudget)
+    const tail = sliceTailCodePointsByUtf8(cps, tailBudget, head.endIndex)
+    const candidate = {
+      ...message,
+      content: [{ type: 'text', text: `${head.text}${SUMMARY_EXCERPT_MARKER}${tail}` }],
+    } as RequestMessage
+    const encodedSize = utf8Bytes(encodeMessage(candidate))
+    if (encodedSize <= targetMaxBytes) return candidate
+    const overshoot = encodedSize - targetMaxBytes
+    avail -= Math.max(overshoot + 64, Math.ceil(avail * 0.1))
+  }
+  return undefined
+}
+
 /**
  * 在字节预算内挑选要重放的消息：
  * 1. 优先省略已被后续同类块替换的旧运行环境快照与旧 `agent-instructions`，再按需缩短当前请求之前及本轮较早批次的工具结果；
@@ -459,20 +634,25 @@ export function fitMessagesToBudget(
   const finalAssistantIndex = messages.findLastIndex((message) => message.role === 'assistant')
   let latestIndex = latest ? messages.lastIndexOf(latest) : -1
   if (latestIndex < 0) {
-    // 会话无显式直接用户请求（例如仅含子智能体/宿主事件驱动的消息）时，回退锚定到最后一条 user 或 assistant，
-    // 绝不令 latestIndex = messages.length 导致整段对话被清空。
-    for (let index = messages.length - 1; index >= 0; index -= 1) {
-      const role = messages[index]?.role
-      if (role === 'user' || role === 'assistant') {
-        latestIndex = index
-        break
+    const wakeupStart = findPostAssistantWakeupStart(messages)
+    if (wakeupStart >= 0) {
+      latestIndex = wakeupStart
+    } else {
+      // 会话无显式直接用户请求（例如仅含子智能体/宿主事件驱动的消息）时，回退锚定到最后一条 user 或 assistant，
+      // 绝不令 latestIndex = messages.length 导致整段对话被清空。
+      for (let index = messages.length - 1; index >= 0; index -= 1) {
+        const role = messages[index]?.role
+        if (role === 'user' || role === 'assistant') {
+          latestIndex = index
+          break
+        }
       }
-    }
-    if (latestIndex < 0) latestIndex = 0
-    // 宿主通知可能穿插在最新工具批次中；回退锚定不能切开该批次。
-    if (finalAssistantIndex >= 0 && finalAssistantIndex < latestIndex
-      && messages.slice(finalAssistantIndex + 1).some((message) => message.role === 'tool')) {
-      latestIndex = finalAssistantIndex
+      if (latestIndex < 0) latestIndex = 0
+      // 宿主通知可能穿插在最新工具批次中；回退锚定不能切开该批次。
+      if (finalAssistantIndex >= 0 && finalAssistantIndex < latestIndex
+        && messages.slice(finalAssistantIndex + 1).some((message) => message.role === 'tool')) {
+        latestIndex = finalAssistantIndex
+      }
     }
   }
   const working: (RequestMessage | undefined)[] = [...messages]
@@ -532,6 +712,18 @@ export function fitMessagesToBudget(
   for (let index = 0; index < latestIndex && overBudget(); index += 1) {
     const message = working[index]
     if (!message || message.role === 'system') continue
+    const curSize = workingSizes[index] ?? 0
+    const neededReduction = total + markerBytes() - budget
+    const excerpted = excerptTextMessageToMaxBytes(message, curSize - neededReduction)
+    if (excerpted) {
+      const excerptSize = utf8Bytes(encodeMessage(excerpted))
+      if (excerptSize < curSize) {
+        total -= curSize - excerptSize
+        working[index] = excerpted
+        workingSizes[index] = excerptSize
+        continue
+      }
+    }
     drop(index)
   }
   total += markerBytes()
@@ -638,6 +830,9 @@ export function buildTransientRetryPrompt(afterTools = false, unsettledTools = f
 
 function compactionAnchorPreview(message: RequestMessage): string {
   const parts: string[] = []
+  if (message.role === 'tool' && message.toolCallId) {
+    parts.push(`[tool-result:${message.toolCallId}]`)
+  }
   for (const block of message.content) {
     if (block.type === 'text' && block.text.trim().length > 0) parts.push(block.text.trim())
     else if (block.type === 'tool-call') parts.push(`[tool-call:${block.name}]`)
@@ -650,6 +845,10 @@ function compactionAnchorPreview(message: RequestMessage): string {
 export interface CompactionDeltaOptions extends ImageContentOptions {
   /** 源 ACP 会话已发送的消息数，用于判断宿主是否排除了近期保留尾巴。 */
   sourceSentCount?: number
+  /** 显式标明被压缩区间是否严格短于源会话已发送历史（优先于 `sourceSentCount` 长度推断）。 */
+  truncatedPrefix?: boolean
+  /** 步间 `context-overflow` 压缩包含刚执行但尚未交付给 ACP 的工具结果时，随增量一并补发。 */
+  extraUndeliveredMessages?: readonly RequestMessage[]
 }
 
 /**
@@ -667,7 +866,11 @@ export async function buildCompactionDeltaPrompt(
   const shadowedPrefix = messages.slice(0, -1)
   const content: ContentBlock[] = []
 
-  if (options.sourceSentCount !== undefined && shadowedPrefix.length < options.sourceSentCount) {
+  const isTruncated = options.truncatedPrefix !== undefined
+    ? options.truncatedPrefix
+    : (options.sourceSentCount !== undefined && shadowedPrefix.length < options.sourceSentCount)
+
+  if (isTruncated) {
     let lastShadowed: RequestMessage | undefined
     for (let i = shadowedPrefix.length - 1; i >= 0; i -= 1) {
       const candidate = shadowedPrefix[i]
@@ -685,6 +888,9 @@ export async function buildCompactionDeltaPrompt(
     content.push(textBlock(`${COMPACTION_SCOPE_OPEN}\n${scopeLines.join('\n')}\n${COMPACTION_SCOPE_CLOSE}`))
   }
 
+  if (options.extraUndeliveredMessages && options.extraUndeliveredMessages.length > 0) {
+    await appendMessageContent(content, options.extraUndeliveredMessages, options)
+  }
   await appendMessageContent(content, [trailing], options)
   return content
 }

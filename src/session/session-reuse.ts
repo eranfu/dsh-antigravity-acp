@@ -14,6 +14,9 @@ import type { ContentBlock, GenerateOptions, RequestMessage } from '@deepseek-ai
 
 export const ROUTE_FINGERPRINT_VERSION = 3
 
+/** `@deepseek-ai/dsh-compaction-tool-result-pruner` 原地替换长工具结果中段时写入的固定标记。 */
+export const DSH_TOOL_RESULT_PRUNE_MARKER = '\n\n[... tool result middle pruned ...]\n\n'
+
 export function messageId(message: RequestMessage): string {
   const id = (message as { readonly id?: unknown }).id
   return typeof id === 'string' ? id : ''
@@ -54,6 +57,18 @@ const USER_TASK_INPUT_KINDS = new Set<string>([
   // 统一判定真实任务输入，整合时把这两类并入白名单，保留上游修复；宿主上下文形态仍按 HOST_CONTEXT_FORMS 排除。
   'im',
   'webhook',
+  // [dsh-bundle-antigravity-acp 2026-12-14 -06:00] 现象：远程协作（`remote-hub-local-accept` /
+  // `remote-hub-collaboration`）、宿主自动恢复（`session-auto-resume`）与 `human` 来源触发的回合在冷重放时
+  // `isUserTaskInput` 返回 `false`，导致缺少 `<dsh-current-request>`（模型回复“只有之前对话的重放，没有新的指令”）
+  // 或在额度拦截后恢复时误抛 `AGY_SESSION_UNRECOVERABLE`。证据：核对本机 DSH `0.2.2-rc.5` `app.asar` 与已装团队包全部
+  // `createUserMessage` / `followup` / `steer` 生产方。为什么需要/选择：这四类均为开启新轮次的真实任务/中继输入（其中
+  // `remote-hub-collaboration` 为 `form: 'relay'`，与 `agent-message` 对偶），并入 `USER_TASK_INPUT_KINDS`；
+  // 步间/空闲两用的异步完成通知（`subagent-settled`、`tool-jobs` 等 `form: 'notice'`）由下方 `isActionableTurnWakeup`
+  // 独立识别，避免在途工具等待期间破坏 `ContinuationState.isHostContext`。验证：临时回归套件覆盖四类来源与续轮边界。
+  'human',
+  'session-auto-resume',
+  'remote-hub-local-accept',
+  'remote-hub-collaboration',
 ])
 
 const HOST_CONTEXT_FORMS = new Set<string>([
@@ -64,12 +79,31 @@ const HOST_CONTEXT_FORMS = new Set<string>([
   'recall',
 ])
 
+const PASSIVE_CONTEXT_SOURCE_KINDS = new Set<string>([
+  'compact-checkpoint',
+  'compaction/summary',
+  'orchestrator-handoff',
+  'ptc-mode',
+  'skill-invocation',
+  'model-selection',
+  'user-approval',
+  'working-directory',
+  'repeat-tool-reminder',
+])
+
+const PASSIVE_CONTEXT_FORMS = new Set<string>([
+  'instructions',
+  'catalog',
+  'snapshot',
+  'recall',
+])
+
 /**
  * 判断一条 `role === 'user'` 消息是否为真实任务/轮次输入（而非宿主或插件注入的环境上下文/事件通知）。
  *
  * - 无 `source`（手造 `RequestUserInput`）视为真实输入；
  * - 携带 `ContextFormed` 上下文形态（`instructions / catalog / snapshot / notice / recall`）一律视为宿主上下文；
- * - 仅白名单内的真实任务来源（含 `form: 'relay'` 的 `agent-message`）返回 `true`，未知来源默认保守归为宿主上下文。
+ * - 仅白名单内的真实任务来源（含 `form: 'relay'` 的 `agent-message` / `remote-hub-collaboration`）返回 `true`，未知来源默认保守归为宿主上下文。
  */
 export function isUserTaskInput(message: RequestMessage): boolean {
   if (message.role !== 'user') return false
@@ -78,6 +112,25 @@ export function isUserTaskInput(message: RequestMessage): boolean {
   if (typeof source.kind !== 'string') return false
   if (typeof source.form === 'string' && HOST_CONTEXT_FORMS.has(source.form)) return false
   return USER_TASK_INPUT_KINDS.has(source.kind)
+}
+
+/**
+ * [dsh-bundle-antigravity-acp 2026-12-14 -06:00] 识别可在上一轮 `assistant` 已结束后独立唤醒新一轮执行的宿主事件/转向通知
+ * （例如 `subagent-settled`、`tool-jobs`、`action-cards`、`plan-mode`、`tool-goal`、`cordis-host-runner`、`plugin:dsh-mobile` 等）。
+ *
+ * 现象：子代理或后台作业在主会话结束后完成并通过 `followup` / `steer` 唤醒新一轮时，因携带 `form: 'notice'` 不属于
+ * `isUserTaskInput`，冷重放要么漏发 `<dsh-current-request>`（历史已压缩时回复“没有新的指令”），要么误指向上一轮已答完的旧提问，
+ * 额度拦截后恢复也会被误拒为 `AGY_SESSION_UNRECOVERABLE`。为什么需要与选择：此类消息在工具执行步间属于需经
+ * `<dsh-mid-turn-events>` 透传的宿主通知（不能并入 `isUserTaskInput` 打断工具续轮），但在已闭合 `assistant` 回合之后出现时则是
+ * 新一轮的真实驱动事件；排除被动快照/目录/指令/摘要与步内工具上下文后精准识别。验证：临时回归覆盖唤醒回合与步间续轮两路。
+ */
+export function isActionableTurnWakeup(message: RequestMessage): boolean {
+  if (message.role !== 'user' || isUserTaskInput(message)) return false
+  const source = (message as { readonly source?: { readonly kind?: unknown; readonly form?: unknown } }).source
+  if (!source || typeof source.kind !== 'string' || source.kind === '') return false
+  if (PASSIVE_CONTEXT_SOURCE_KINDS.has(source.kind)) return false
+  if (typeof source.form === 'string' && PASSIVE_CONTEXT_FORMS.has(source.form)) return false
+  return true
 }
 
 export function messageValue(message: RequestMessage): unknown {
@@ -107,6 +160,11 @@ function requestedRoute(options: unknown): string | undefined {
   if (!options || typeof options !== 'object') return undefined
   const value = (options as Record<string, unknown>).antigravityRoute
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
+}
+
+export function ownedProvidersForOptions(options: Pick<GenerateOptions, 'provider'>): string | readonly string[] {
+  const route = requestedRoute(options)
+  return route && route !== options.provider ? [options.provider, route] : options.provider
 }
 
 export function routeFingerprint(
@@ -164,12 +222,152 @@ export function hasCompactionCheckpoint(messages: readonly RequestMessage[]): bo
   return messages.some((message) => messageSourceKind(message) === 'compact-checkpoint')
 }
 
+// [dsh-bundle-antigravity-acp 2026-12-14 -06:00] 现象：DSH `0.2.2-rc.5` 在长会话压力下自动执行阶段 1
+// `dsh-compaction-tool-result-pruner`（将历史长 `tool/result` 中段原地替换为 `\n\n[... tool result middle pruned ...]\n\n`）
+// 与 `dsh-compaction-image-offload`（原地标记 `offloaded: true`）；旧严格全文哈希对比把这类确定性原地缩减当成历史篡改，
+// 步间直接 abort 在途 ACP 回合、跨轮丢弃存活映射并频繁退回 150KB 冷重放，把压缩后冷重放问题在大量长会话中反复放大。
+// 证据：长会话回合边界连续 22 条原地 `tool/result` 裁剪事件、DSH `0.2.2-rc.5` `app.asar` 内
+// `dsh-compaction-tool-result-pruner` / `dsh-compaction-image-offload` 源码核对及上游 `v2.0.2` (`7ce98ed`) 对照。
+// 选择：吸收上游 `7ce98ed` 的确定性裁剪/卸载等价校验（内存态用 `sentMessages` 逐条校验头尾前后缀与单调 offload，
+// 跨进程持久化用 `coreSkeletonHash` 配合真实裁剪/卸载痕迹门禁校验），严禁任何非确定性文本篡改绕过。
+// 验证：临时回归套件覆盖步间续轮、内存/跨进程复用、无标记篡改拒绝及头尾篡改拒绝。
+function stripImageOffloadedBlock(block: ContentBlock): unknown {
+  if (block.type !== 'image') return block
+  const record = block as unknown as Record<string, unknown>
+  if (!('offloaded' in record)) return block
+  const { offloaded: _ignored, ...rest } = record
+  return rest
+}
+
+function stripImageOffloadedContent(content: readonly ContentBlock[]): unknown[] {
+  return content.map(stripImageOffloadedBlock)
+}
+
+function contentBlockMatchesWithOffload(original: ContentBlock, candidate: ContentBlock): boolean {
+  if (stableJson(original) === stableJson(candidate)) return true
+  if (original.type !== 'image' || candidate.type !== 'image') return false
+  const origOffloaded = (original as { readonly offloaded?: unknown }).offloaded === true
+  const candOffloaded = (candidate as { readonly offloaded?: unknown }).offloaded === true
+  if (!candOffloaded || origOffloaded) return false
+  return stableJson(stripImageOffloadedBlock(original)) === stableJson(stripImageOffloadedBlock(candidate))
+}
+
+function hasPrunedToolText(content: readonly ContentBlock[]): boolean {
+  return content.some((block) => block.type === 'text' && block.text.includes(DSH_TOOL_RESULT_PRUNE_MARKER))
+}
+
+function hasOffloadedImageBlock(content: readonly ContentBlock[]): boolean {
+  return content.some((block) => block.type === 'image' && (block as { readonly offloaded?: unknown }).offloaded === true)
+}
+
+/**
+ * 判断消息切片中是否实际出现过 DSH 宿主确定性原地缩减痕迹（工具结果中段裁剪或图片 offload）。
+ * 用于约束跨进程重启后 `coreSkeletonHash` 校验仅对真实宿主缩减生效，防止普通内容篡改绕过。
+ */
+export function hasPrunedOrOffloadedMutation(messages: readonly RequestMessage[]): boolean {
+  return messages.some((message) => (
+    (message.role === 'tool' && (hasPrunedToolText(message.content) || hasOffloadedImageBlock(message.content)))
+    || (message.role === 'user' && hasOffloadedImageBlock(message.content))
+  ))
+}
+
+/**
+ * 精确校验单条历史消息是否与已发送原消息等价，或仅经历了 DSH 宿主确定性原地缩减：
+ * - `system`：仅锚定槽位角色（兼容热重载刷新系统提示）；
+ * - `user`：同 ID 下允许 `image/offload` 单调给图片块置 `offloaded: true`，文本不得篡改；
+ * - `tool`：同 ID、同 `toolCallId`、同 `isError` 下允许 `dsh-compaction-tool-result-pruner`
+ *   将文本中段替换为标准标记（且头尾严格匹配原文本前后缀）以及 `image/offload` 置 `offloaded: true`；
+ * - `assistant` / `developer`：必须严格全等。
+ */
+export function historyMessageMatches(original: RequestMessage, candidate: RequestMessage): boolean {
+  if (original.role === 'system') return candidate.role === 'system'
+  if (original.role !== candidate.role) return false
+  if (messageId(original) !== messageId(candidate)) return false
+  if (stableJson(messageValue(original)) === stableJson(messageValue(candidate))) return true
+
+  if (original.role === 'user' && candidate.role === 'user') {
+    if (original.content.length !== candidate.content.length) return false
+    return original.content.every((block, index) => contentBlockMatchesWithOffload(block, candidate.content[index]!))
+  }
+
+  if (original.role === 'tool' && candidate.role === 'tool') {
+    if (original.toolCallId !== candidate.toolCallId) return false
+    if ((original.isError === true) !== (candidate.isError === true)) return false
+
+    if (
+      original.content.length === candidate.content.length
+      && original.content.every((block, index) => contentBlockMatchesWithOffload(block, candidate.content[index]!))
+    ) {
+      return true
+    }
+
+    const origNonText = original.content.filter((block) => block.type !== 'text')
+    const candNonText = candidate.content.filter((block) => block.type !== 'text')
+    if (origNonText.length !== candNonText.length) return false
+    for (let index = 0; index < origNonText.length; index += 1) {
+      if (!contentBlockMatchesWithOffload(origNonText[index]!, candNonText[index]!)) return false
+    }
+
+    const origText = original.content
+      .filter((block): block is Extract<ContentBlock, { type: 'text' }> => block.type === 'text')
+      .map((block) => block.text)
+      .join('')
+    const candText = candidate.content
+      .filter((block): block is Extract<ContentBlock, { type: 'text' }> => block.type === 'text')
+      .map((block) => block.text)
+      .join('')
+    if (candText.length >= origText.length) return false
+
+    for (
+      let markerIdx = candText.indexOf(DSH_TOOL_RESULT_PRUNE_MARKER);
+      markerIdx >= 0;
+      markerIdx = candText.indexOf(DSH_TOOL_RESULT_PRUNE_MARKER, markerIdx + 1)
+    ) {
+      const head = candText.slice(0, markerIdx)
+      const tail = candText.slice(markerIdx + DSH_TOOL_RESULT_PRUNE_MARKER.length)
+      if (head.length + tail.length < origText.length && origText.startsWith(head) && origText.endsWith(tail)) {
+        return true
+      }
+    }
+    return false
+  }
+
+  return false
+}
+
 export function messageFingerprint(message: RequestMessage): string {
   // DSH 在插件配置变动或热重载时会用 `surfaceOp: replace` 原地替换 `messages` 中的
   // `role === 'system'` 消息（换新 id 与微调段落）。此处仅锚定槽位角色，避免把宿主动态
   // 刷新系统提示误判为前缀改写/上下文压缩，从而触发破坏性的全量冷重放。
   if (message.role === 'system') return stableJson({ role: 'system' })
   return stableJson({ id: messageId(message), value: messageValue(message) })
+}
+
+/**
+ * 耐宿主原地缩减的骨架指纹：
+ * - `tool` 锚定 `id / role / toolCallId / isError`，对 `dsh-compaction-tool-result-pruner`
+ *   中段裁剪与 `image/offload` 保持不变；
+ * - `user` 仅剥离图片块上的 `offloaded` 标记，任何文本改写仍会令指纹失效；
+ * - `system / assistant / developer` 与 `messageFingerprint` 完全一致。
+ */
+export function messageSkeletonFingerprint(message: RequestMessage): string {
+  if (message.role === 'system') return stableJson({ role: 'system' })
+  if (message.role === 'tool') {
+    return stableJson({
+      id: messageId(message),
+      role: 'tool',
+      toolCallId: message.toolCallId,
+      isError: message.isError === true,
+    })
+  }
+  if (message.role === 'user') {
+    return stableJson({
+      id: messageId(message),
+      role: 'user',
+      content: stripImageOffloadedContent(message.content),
+    })
+  }
+  return messageFingerprint(message)
 }
 
 export function prefixHash(messages: readonly RequestMessage[], count: number = messages.length): string {
@@ -194,6 +392,16 @@ export function corePrefixHash(messages: readonly RequestMessage[], count?: numb
   return prefixHash(core, count ?? core.length)
 }
 
+/** 计算对话主干的耐裁剪骨架前缀哈希（供跨进程 resume 识别工具结果裁剪与图片 offload）。 */
+export function coreSkeletonPrefixHash(messages: readonly RequestMessage[], count?: number): string {
+  const core = coreMessages(messages)
+  const hash = createHash('sha256')
+  for (const message of core.slice(0, count ?? core.length)) {
+    hash.update(messageSkeletonFingerprint(message)).update('\0')
+  }
+  return hash.digest('hex')
+}
+
 /** 单条 `developer` 消息的稳定短指纹（128 bit hex），用于检测纯退休 vs 原地改写/中插。 */
 export function developerDigest(message: RequestMessage): string {
   return createHash('sha256').update(messageFingerprint(message)).digest('hex').slice(0, 32)
@@ -208,27 +416,18 @@ export function developerMessageDigests(messages: readonly RequestMessage[]): st
   return digests
 }
 
-/**
- * 尝试在「宿主/插件批量退休历史 `developer` 注入消息（如 `dsh-mnemon` 快照退休）」后原位对齐游标。
- *
- * 只有当以下条件全部满足时才返回对齐后的 `deltaStartIndex`，否则返回 `undefined`：
- * 1. 非 `developer` 主干消息的前 `coreSentCount` 条与 `coreSentHash` 100% 一致；
- * 2. 历史主干区间内的 `developer` 消息是 `sentDeveloperDigests` 的严格有序子序列
- *    （即仅发生了纯退休删除，没有原地改写旧内容，也没有在历史中间插入新内容）；
- * 3. 若历史主干末尾紧邻着上轮已发过且未退休的 `developer` 消息，游标自动越过它们，
- *    精准停在上一轮 assistant 输出（或新增量）之前。
- */
-export function resolveDeveloperRetirementOffset(
+function resolveCoreOffset(
   messages: readonly RequestMessage[],
   record: {
     readonly coreSentCount?: number
-    readonly coreSentHash?: string
+    readonly expectedHash?: string
     readonly sentDeveloperDigests?: readonly string[]
   },
+  hashCore: (core: readonly RequestMessage[], count: number) => string,
 ): number | undefined {
-  const { coreSentCount, coreSentHash, sentDeveloperDigests } = record
+  const { coreSentCount, expectedHash, sentDeveloperDigests } = record
   if (coreSentCount === undefined || !Number.isSafeInteger(coreSentCount) || coreSentCount < 0) return undefined
-  if (coreSentHash === undefined) return undefined
+  if (expectedHash === undefined) return undefined
 
   const currentCore: RequestMessage[] = []
   const coreIndices: number[] = []
@@ -240,7 +439,7 @@ export function resolveDeveloperRetirementOffset(
     }
   }
   if (currentCore.length < coreSentCount) return undefined
-  if (prefixHash(currentCore, coreSentCount) !== coreSentHash) return undefined
+  if (hashCore(currentCore, coreSentCount) !== expectedHash) return undefined
 
   const lastCoreIdx = coreSentCount === 0 ? -1 : coreIndices[coreSentCount - 1]!
   const known = sentDeveloperDigests ?? []
@@ -269,6 +468,128 @@ export function resolveDeveloperRetirementOffset(
   }
 
   return deltaStartIndex
+}
+
+/**
+ * 尝试在「宿主/插件批量退休历史 `developer` 注入消息（如 `dsh-mnemon` 快照退休）」后原位对齐游标。
+ */
+export function resolveDeveloperRetirementOffset(
+  messages: readonly RequestMessage[],
+  record: {
+    readonly coreSentCount?: number
+    readonly coreSentHash?: string
+    readonly sentDeveloperDigests?: readonly string[]
+  },
+): number | undefined {
+  return resolveCoreOffset(
+    messages,
+    {
+      coreSentCount: record.coreSentCount,
+      expectedHash: record.coreSentHash,
+      sentDeveloperDigests: record.sentDeveloperDigests,
+    },
+    (core, count) => prefixHash(core, count),
+  )
+}
+
+/**
+ * 统一解析已发送历史前缀在当前 `messages` 中的对齐游标（兼容 `system` 刷新、`developer` 退休、
+ * `dsh-compaction-tool-result-pruner` 中段裁剪与 `image/offload`）：
+ * 1. 全量哈希完全命中 → 直接返回 `sentCount`；
+ * 2. 内存记录持有 `sentMessages` → 双指针逐条 `historyMessageMatches` 精确校验；
+ * 3. 无裁剪仅 `developer` 退休 → `resolveDeveloperRetirementOffset`；
+ * 4. 跨进程持久化记录持有 `coreSkeletonHash` 且当前前缀存在真实裁剪/offload 痕迹 → 骨架哈希校验。
+ */
+export function resolveAlignedPrefixOffset(
+  messages: readonly RequestMessage[],
+  record: {
+    readonly sentCount: number
+    readonly sentHash: string
+    readonly coreSentCount?: number
+    readonly coreSentHash?: string
+    readonly coreSkeletonHash?: string
+    readonly sentDeveloperDigests?: readonly string[]
+    readonly sentMessages?: readonly RequestMessage[]
+  },
+): { readonly offset: number; readonly adjusted: boolean } | undefined {
+  if (prefixMatches(messages, record.sentCount, record.sentHash)) {
+    return { offset: record.sentCount, adjusted: false }
+  }
+
+  if (record.sentMessages !== undefined) {
+    let sentIdx = 0
+    let msgIdx = 0
+    while (sentIdx < record.sentMessages.length && msgIdx < messages.length) {
+      const sentMsg = record.sentMessages[sentIdx]!
+      const curMsg = messages[msgIdx]!
+      if (historyMessageMatches(sentMsg, curMsg)) {
+        sentIdx += 1
+        msgIdx += 1
+        continue
+      }
+      if (sentMsg.role === 'developer') {
+        sentIdx += 1
+        continue
+      }
+      return undefined
+    }
+    while (sentIdx < record.sentMessages.length && record.sentMessages[sentIdx]!.role === 'developer') {
+      sentIdx += 1
+    }
+    if (sentIdx < record.sentMessages.length) return undefined
+    return { offset: msgIdx, adjusted: msgIdx !== record.sentCount }
+  }
+
+  const exactRetired = resolveDeveloperRetirementOffset(messages, record)
+  if (exactRetired !== undefined) {
+    return { offset: exactRetired, adjusted: exactRetired !== record.sentCount }
+  }
+
+  if (record.coreSkeletonHash !== undefined) {
+    const skeletonOffset = resolveCoreOffset(
+      messages,
+      {
+        coreSentCount: record.coreSentCount,
+        expectedHash: record.coreSkeletonHash,
+        sentDeveloperDigests: record.sentDeveloperDigests,
+      },
+      (core, count) => coreSkeletonPrefixHash(core, count),
+    )
+    if (skeletonOffset !== undefined && hasPrunedOrOffloadedMutation(messages.slice(0, skeletonOffset))) {
+      return { offset: skeletonOffset, adjusted: skeletonOffset !== record.sentCount }
+    }
+  }
+
+  return undefined
+}
+
+/**
+ * 校验 `prefix` 是否是内存已发送历史 `sentMessages` 的严格有序真前缀（允许 `system` 刷新、
+ * `developer` 退休、工具结果中段裁剪与图片 offload）。
+ * 用于阶段 2 压缩保留近期尾巴（截断点可落在多步工具回合中间的 `tool/result` 上）时精确验证归属。
+ */
+export function isVerifiedSentPrefix(
+  prefix: readonly RequestMessage[],
+  sentMessages: readonly RequestMessage[],
+): boolean {
+  if (prefix.length === 0) return false
+  let prefIdx = 0
+  let sentIdx = 0
+  while (prefIdx < prefix.length && sentIdx < sentMessages.length) {
+    const sentMsg = sentMessages[sentIdx]!
+    const curMsg = prefix[prefIdx]!
+    if (historyMessageMatches(sentMsg, curMsg)) {
+      prefIdx += 1
+      sentIdx += 1
+      continue
+    }
+    if (sentMsg.role === 'developer') {
+      sentIdx += 1
+      continue
+    }
+    return false
+  }
+  return prefIdx === prefix.length
 }
 
 /**
@@ -552,6 +873,7 @@ interface HistoryEntry {
   id: string
   role: RequestMessage['role']
   value: string
+  message: RequestMessage
 }
 
 export class ContinuationState {
@@ -574,6 +896,7 @@ export class ContinuationState {
       id: messageId(message),
       role: message.role,
       value: stableJson(messageValue(message)),
+      message,
     }))
     this.#knownIds = new Set(this.#history.map((entry) => entry.id).filter((id) => id !== ''))
   }
@@ -642,9 +965,9 @@ export class ContinuationState {
     if (resultCount <= 0 || batch.toolResults.length !== resultCount) return undefined
     const prefix = options.messages.slice(0, batch.tailStartIndex)
 
-    // 双指针校验前缀：允许宿主在工具等待期间原地刷新 `role === 'system'`，
-    // 以及退休（置空消失）已发送的历史 `role === 'developer'` 注入消息；
-    // 任何非 developer 历史消息缺失/篡改或历史中间新插内容仍严格拒绝。
+    // 双指针校验前缀：允许宿主在工具等待期间原地刷新 `role === 'system'`、
+    // 退休（置空消失）已发送的历史 `role === 'developer'` 注入消息、对历史 `tool/result` 做标准中段裁剪
+    // 以及对历史图片做 `image/offload`；任何非确定性篡改、缺失或历史中间新插内容仍严格拒绝。
     let histIdx = 0
     let prefIdx = 0
     while (histIdx < this.#history.length && prefIdx < prefix.length) {
@@ -652,6 +975,7 @@ export class ContinuationState {
       const message = prefix[prefIdx]!
       const matched = (entry.role === 'system' && message.role === 'system')
         || (messageId(message) === entry.id && stableJson(messageValue(message)) === entry.value)
+        || historyMessageMatches(entry.message, message)
       if (matched) {
         histIdx += 1
         prefIdx += 1

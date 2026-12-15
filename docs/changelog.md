@@ -4,6 +4,12 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.20-team.10 · 2026-12-15
+
+- **修复：DSH 阶段 1 工具结果原地裁剪免冷重放、150 KB 预算下压缩摘要保头保尾节选、异步唤醒事件与远程协作 `<dsh-current-request>` 闭环**（[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/session-reuse.ts](../src/session/session-reuse.ts)、[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/session-store.ts](../src/session/session-store.ts)、[src/session/message-source.ts](../src/session/message-source.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：
+  - 原因：(1) DSH 阶段 1 `dsh-compaction-tool-result-pruner` 原地替换历史长工具结果中段（`[... tool result middle pruned ...]`）及 `image/offload` 会误杀在途/存活 ACP 会话并频繁退回 150 KB 冷重放，且多账号路由（`antigravityRoute`）下阶段 2 压缩误判 `lastAssistantFromOtherProvider` 无法走免重放 `session/fork`；(2) 高上下文开销环境下超剩余预算的 `compact-checkpoint` 会被 `fitMessagesToBudget` 第 4 阶段整条删为 0 字节，导致模型丢失原始目标；(3) 上一轮已结束后由 `subagent-settled`、`tool-jobs`、`plugin:*` 等异步事件唤醒新回合时，冷重放要么返回 `undefined`（历史已压缩）、要么误指向上一轮已答完的旧提问，且 `remote-hub-local-accept`、`remote-hub-collaboration`、`human`、`session-auto-resume` 未纳入任务输入。
+  - 现在：(1) 吸收 DSH 阶段 1 工具结果中段裁剪与图片卸载原位对齐（内存 `sentMessages` 头尾前后缀校验 + 跨进程 `coreSkeletonHash`）及挂起态免重放 `session/fork`（含 `antigravityRoute` 归属识别）；(2) 在 150 KB 预算第 4 阶段整条丢弃前先对纯文本压缩摘要/实质请求做 60% 头部 + 40% 尾部的 Unicode 码点安全节选；(3) 识别闭合 `assistant` 回合后的可行动异步唤醒事件生成专属 `<dsh-current-request>`，在中途压缩续接块中附带尾部交接/角色锚点，同时保留 `1.3.20-team.9` 对已结束纯文本答复、未决工具调用与纯被动宿主上下文返回 `undefined` 的全部负例边界；(4) 将四类协作/自动恢复任务来源纳入 `isUserTaskInput` 并在额度拦截恢复分支放行异步唤醒回合。
+
 ## 1.3.20-team.9 · 2026-12-15
 
 - **修复：同回合中途冷重放不再误发停工提示，且刚完成中途压缩（仅余 `compact-checkpoint`+宿主上下文）及带进行中步骤时统一由 `currentRequestBlock` 输出 `<dsh-current-request>` 续做提示**（[src/session/transcript.ts](../src/session/transcript.ts)）：
