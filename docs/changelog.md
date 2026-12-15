@@ -4,6 +4,12 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.20-team.13 · 2026-12-15
+
+- **修复：150 KB 预算裁剪按 `runtime-context` 快照分区优先级保护 `# 团队规则` 与 `team-continuation-anchor`、先省略本轮陈旧已结算步骤再节选最新快照，并严格保护未结算并行 `tool-call`**（[src/session/transcript.ts](../src/session/transcript.ts)）：
+  - 原因：(1) 实机同回合压缩叠加 150 KB 冷重放时，最新 `runtime-context` 快照（约 132–148 KB）前约 19.4 KB 为交互与浏览器说明、中段约 106.3 KB 为 `team-bootstrap-team-guidance`（`# 团队规则`）、其后为 `team-continuation-anchor`、末尾约 6.6 KB 为跨会话通信与看板说明；旧版第 3 阶段漏掉 `newestSnapshot` 会将其整条丢弃，而对快照直接做 60%/40% 盲字符头尾切片时，一旦遇到单条/并行大体积末步工具输出挤压或第 5/6 阶段缩至 `<= 33 KB`，夹在中后段的 `# 团队规则` 标题与 `team-continuation-anchor` 会被整段切空或截断 JSON，误触发 `AGENTS.md` 注入缺失哨兵；(2) 先将最新快照砍到软上限再省略本轮陈旧步骤，会在 200+ 步长回合中无谓保留最早期的过期步骤而牺牲规则正文，且本轮含未结算并行 `tool-call` 的 `assistant` 若未校验全部调用闭环即省略会拆散工具配对。
+  - 现在：(1) 在阶段 3（`< latestIndex`）与阶段 4（`>= latestIndex`）统一保护 `newestSnapshot`，并新增分区感知的 `excerptRuntimeSnapshotToMaxBytes`（优先读取原始消息 `source.sections`，无结构化分区时按顶层 `# ` 标题与续办锚点前缀回退解析，全程基于原始未裁剪快照重算不嵌套标记）：优先保留紧凑环境头与 `team-continuation-anchor`，先折叠或节选次要交互/浏览器/通信说明，再从 `# 团队规则` 标题起保头保尾节选并附被略 `##` 章节索引，确保在 48 KB、12 KB 及极端紧预算（含热增量 `buildDeltaPrompt`）下 `# 团队规则` 与 `team-continuation-anchor` 始终共同保留；(2) 本轮区间先剥离较早步骤 `reasoning`/超大参数并对超大末批 `tool` 回包做软上限节选，再先省略距 `finalAssistantIndex` 4 步以外的陈旧已结算步骤对、随后软上限节选 `newestSnapshot`（一并保住紧邻当前步的近期 4 步），且全程通过 `collectSettledAssistantTools` 保护未结算并行 `tool-call` 与 `assistant + tool` 原子配对。
+
 ## 1.3.20-team.12 · 2026-12-15
 
 - **修复：最新 ~138 KB `runtime-context` 软上限优先节选、历史/末步超大 `tool-call` 参数压缩、热会话增量续轮（`buildDeltaPrompt`）150 KB 预算保护、超长/多条排队 `<dsh-current-request>` 与压缩后步内交接续做闭环**（[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/session-reuse.ts](../src/session/session-reuse.ts)、[src/session/message-source.ts](../src/session/message-source.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：

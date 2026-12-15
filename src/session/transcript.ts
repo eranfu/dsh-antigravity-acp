@@ -656,36 +656,341 @@ const MIN_EXCERPT_ENCODED_BYTES = 1_024
 const RUNTIME_SNAPSHOT_SOFT_CAP_BYTES = 48_000
 const RUNTIME_SNAPSHOT_MIN_CAP_BYTES = 12_000
 const LATEST_REQUEST_SOFT_CAP_BYTES = 24_000
+const TAIL_TOOLS_SOFT_CAP_BYTES = 40_000
+const RECENT_SETTLED_STEPS_TO_KEEP = 4
+const RUNTIME_REMINDER_STD_PREFIX = [
+  '<system-reminder>',
+  'The following information describes your current session. It replaces earlier versions of this context, including any retained in conversation summaries.',
+  '',
+  '',
+].join('\n')
+const RUNTIME_REMINDER_OPEN = '<system-reminder>\n'
+const RUNTIME_REMINDER_CLOSE = '\n</system-reminder>'
 
-// [dsh-bundle-antigravity-acp 2026-12-14 -06:00] 现象：多个会话在 Turn 1 Step 2 短对话、200+ 步长回合切账号冷重放、
-// 大日志工具回包以及热会话增量续轮（`buildDeltaPrompt`）中反复出现模型回复「这条消息里只有之前对话的重放，没有新的指令」。
-// 证据与触发条件：实机会话轨迹与 `.local/replay-budget-regression.mjs` 复现确认：
-// (1) 装有统一交互与团队规则的会话中，宿主在最新用户消息之后（`index > latestIndex`）注入 `agent-instructions`（~25KB）与
-//     `runtime-context`（~138KB），仅 Turn 1 Step 2 即达 ~181KB、热会话单步 `delta` 亦可达 ~184KB，超过 `agy acp` 单次
-//     `USER_INPUT` ~178KB 静默尾部截断阈值，直接把位于最末尾的 `<dsh-current-request>` 或增量用户指令截断；
-// (2) 200+ 步长回合中，`index > latestIndex` 累积数百条已结算 `assistant`（含长 `reasoning` 与数十 KB `tool-call.arguments`）、
-//     `tool` 与 `time-context` 消息（总计 400–600KB+），旧版 `fitMessagesToBudget` 完全豁免 `>= latestIndex` 的 `assistant`
-//     与最新 `runtime-context` / 超长末步工具输出，导致冷重放必超 178KB 并被上游削去尾部 `<dsh-current-request>`；
-// (3) 中途压缩后若经历一步已闭合 `assistant` 小结并由 `ptc-mode` / `orchestrator-handoff` / `developer` 驱动下一步，
-//     `isCompactionMidTurnContinuation` 因末尾非 `tool` 返回 `false`，导致漏发 `<dsh-current-request>` 并误发停工提示。
+// [dsh-bundle-antigravity-acp 2026-12-14 -06:00] 现象：
+// (1) 多个会话在短对话、200+ 步长回合切账号冷重放、大日志工具回包及热会话增量续轮（`buildDeltaPrompt`）中出现模型误报
+//     「只有之前对话的重放，没有新的指令」：宿主注入 `agent-instructions`（~25–28KB）与 `runtime-context`（~132–148KB）后，
+//     总载荷超过 `agy acp` 单次 `USER_INPUT` ~178KB 尾部静默截断阈值，削去末尾 `<dsh-current-request>`；
+// (2) 实机同回合压缩 + 150KB 冷重放触发 `AGENTS.md` 注入缺失哨兵（保留了最新 `agent-instructions`，却丢失 `systemPrompt.context`
+//     中的 `# 团队规则` 与 `team-continuation-anchor`）：旧版第 3 阶段仅跳过 `newestInstructions` 而漏掉 `newestSnapshot`，且即便第 3 阶段
+//     跳过 `newestSnapshot`，对 `runtime-context` 直接做 60%/40% 盲字符头尾切片时，前 ~19.4KB 被 `Unified interaction` 与
+//     `Portable owned-page browser use` 占满、后 ~6.6KB 被通信与看板说明占满，一旦快照在紧预算（如并行大工具回包或第 5/6 阶段压至 <=33KB）
+//     下被盲切，夹在中后段的 `# 团队规则`（~106KB）与 `team-continuation-anchor` 会被整段切空或劈碎 JSON；同时先砍快照再删本轮陈旧步骤会无谓损失
+//     近期步骤与规则正文，而本轮含未结算并行 `tool-call` 的 `assistant` 若被误删会拆散工具配对。
+// 证据与触发条件：实机同回合压缩 + 150KB 冷重放轨迹（`runtime-context` `source.sections` 实测总计 ~132.4KB，其中前序交互/浏览器说明 ~19.4KB、
+// `team-bootstrap-team-guidance` ~106.3KB、`team-continuation-anchor` 紧随其后、末尾通信/看板 ~6.6KB）及系统临时目录 7 组区分性回归探针复现。
 // 为什么需要与方案选择：
-// - 扩展通用码点安全头尾节选 `excerptMessageTextBlocksToMaxBytes`（精确校核 JSON/信封编码与卸载图片占位字节数）及
-//   `compactAssistantMessage`（剥离历史已结算步骤的 `reasoning` 并对超长 `tool-call.arguments` 生成合法 JSON 摘要预览，保持
-//   `tool-call.id/name` 配对完整）；
-// - 在 `fitMessagesToBudget` 中建立覆盖全区间（含 `>= latestIndex`）的 6 阶段严格 150KB 预算收敛：
-//   1) 丢弃被后续同类块取代的旧 `runtime-context`、`agent-instructions` 与 `time-context`；
+// - 新增按快照分区优先级的 `excerptRuntimeSnapshotToMaxBytes`（优先读取原始消息 `source.sections`，无结构化 `sections` 时按顶层 `# ` 标题与
+//   续办锚点前缀回退解析，始终从原始未裁剪快照重算以避免多轮缩减嵌套标记）：优先完整保留紧凑环境头（工作目录/沙箱/审批）与 `team-continuation-anchor`，
+//   先折叠或节选次要交互/浏览器/通信说明，再从 `# 团队规则` H1 标题起保头保尾节选团队规则并附被略 `##` 章节索引，确保在 48KB、12KB 乃至极端紧预算下
+//   `# 团队规则` 与 `team-continuation-anchor` 始终双双存活；
+// - 在 `fitMessagesToBudget` 覆盖全区间（含 `>= latestIndex`）的 6 阶段 150KB 收敛中：
+//   1) 全区间去重旧 `runtime-context`、旧基线 `agent-instructions`（保留 `baseline: false` 子目录增量）与旧 `time-context`；
 //   2) 将非末批工具结果替换为防重放省略标记；
-//   3) 丢弃 `latestIndex` 之前的非保护中间步骤（保护 `system`、实质任务输入、`compact-checkpoint`、最新指令与最新环境快照）；
-//   4) 对仍超预算的本轮区间（`>= latestIndex`）：先将超大最新 `runtime-context` 头尾节选至软上限（>=48KB），再压缩本轮较早
-//      已结算 `assistant` 的 `reasoning`/大参数，随后按 `assistant + 配对 tool` 成对丢弃本轮最旧已结算步骤（插入专用本轮省略说明，
-//      保护最后一步活跃批次与紧邻近期上下文），并对 >24KB 的超大当前请求原消息做头尾节选；
-//   5) 仍超预算时对 `latestIndex` 之前的受保护消息先头尾节选再兜底省略；
-//   6) 最终硬上限安全网：按当前最大非 `system` 消息优先折半/精确头尾节选（覆盖 140KB 末步工具输出、多路并行大工具回包等），
-//      极端小预算下再按优先级丢弃非核心块或节选超大 `system`，确保任何输入下 `finalBytes <= budget` 且不破坏末步工具配对；
-// - `buildDeltaPrompt` 与 `buildCompactionDeltaPrompt` 同步接入 150KB 字节预算保护（热增量先静默去重同批旧快照/指令/时间块，不插冷重放提示）；
-// - `isCompactionMidTurnContinuation` 放行压缩后已闭合 `assistant` 之后紧跟 `orchestrator-handoff` / `ptc-mode` / 非空 `developer`
-//   步骤引导的中途续接，严格保留压缩后已完成空闲态返回 `undefined` 的负例边界。
-// 验证：`.local/replay-budget-regression.mjs` 覆盖上述全部 5 类复现场景与既有负例边界，`npm run check` 通过（纯 TS/Node ESM，Windows/macOS 通用）。
+//   3) 原子化省略 `< latestIndex` 非保护步骤（严格校验完整 `tool-call <-> tool` 闭环，保护 `system`、实质任务、`compact-checkpoint`、
+//      受保护 `agent-instructions` 与 `index === newestSnapshot`）；
+//   4) 本轮区间先剥离较早步骤 `assistant` 的 `reasoning`/超大参数并软上限节选超大末批 `tool` 回包（>40KB），再先省略距 `finalAssistantIndex`
+//      4 步以外的本轮陈旧已结算步骤对（绝不触碰含未结算 `tool-call` 的步骤），随后对超大 `newestSnapshot` 按分区优先级软上限节选（>=48KB），
+//      仍超预算时再省略剩余本轮已结算步骤并节选 >24KB 当前请求原消息；
+//   5) & 6) 按最大可缩减消息公平收敛（`newestSnapshot` 全程走 `excerptRuntimeSnapshotToMaxBytes`），极端小预算兜底严格保持 `assistant + tool`
+//      成对原子性，绝不产生孤立 `tool`；`buildDeltaPrompt` 与 `buildCompactionDeltaPrompt` 复用同一预算收敛。
+// 验证：系统临时目录 7 组区分性回归（Stage 3 直接保护、同回合压缩+150KB 冷重放结构化与纯文本双形态、4x42KB 并行末步挤压、220 步长回合保近期步骤、
+// 未结算并行 `tool-call` 与 6KB 极端预算配对不变量、`baseline: false` 子目录增量与 270KB 热增量 `buildDeltaPrompt`）全部通过，`npm run check` 通过（纯 TS/Node ESM，Windows/macOS 通用）。
+interface ParsedRuntimeSection {
+  readonly kind: 'header' | 'continuation' | 'team-guidance' | 'secondary'
+  readonly name: string
+  readonly text: string
+}
+
+function isContinuationAnchorSection(name: string | undefined, text: string): boolean {
+  if (name === 'team-continuation-anchor') return true
+  const trimmed = text.trimStart()
+  return (
+    trimmed.startsWith('Before acting, separate (1) actual user decisions, (2) applicable project hard constraints')
+    || trimmed.startsWith('The source still owns active or queued work.')
+    || trimmed.startsWith('The source was not safe to import automatically.')
+    || trimmed.startsWith('This profile can share conversations.')
+  )
+}
+
+function isTeamGuidanceSection(name: string | undefined, text: string): boolean {
+  if (name === 'team-bootstrap-team-guidance') return true
+  return /^#\s*团队规则(?:\s|$)/m.test(text)
+}
+
+function parseRuntimeSnapshotEnvelope(fullText: string): {
+  prefix: string
+  suffix: string
+  body: string
+} {
+  if (fullText.startsWith(RUNTIME_REMINDER_STD_PREFIX) && fullText.endsWith(RUNTIME_REMINDER_CLOSE)) {
+    return {
+      prefix: RUNTIME_REMINDER_STD_PREFIX,
+      suffix: RUNTIME_REMINDER_CLOSE,
+      body: fullText.slice(RUNTIME_REMINDER_STD_PREFIX.length, fullText.length - RUNTIME_REMINDER_CLOSE.length),
+    }
+  }
+  if (fullText.startsWith(RUNTIME_REMINDER_OPEN) && fullText.endsWith(RUNTIME_REMINDER_CLOSE)) {
+    return {
+      prefix: RUNTIME_REMINDER_OPEN,
+      suffix: RUNTIME_REMINDER_CLOSE,
+      body: fullText.slice(RUNTIME_REMINDER_OPEN.length, fullText.length - RUNTIME_REMINDER_CLOSE.length),
+    }
+  }
+  return { prefix: '', suffix: '', body: fullText }
+}
+
+function extractRuntimeSnapshotSections(message: RequestMessage, body: string): ParsedRuntimeSection[] {
+  const source = message.source as { readonly sections?: unknown } | undefined
+  const rawSections = Array.isArray(source?.sections) ? source.sections : undefined
+  const pairs: { name?: string; text: string }[] = []
+
+  if (
+    rawSections
+    && rawSections.length > 0
+    && rawSections.every((item) => item && typeof (item as { text?: unknown }).text === 'string')
+  ) {
+    for (const item of rawSections as readonly { readonly name?: unknown; readonly text: string }[]) {
+      if (item.text.trim().length === 0) continue
+      pairs.push({
+        name: typeof item.name === 'string' ? item.name : undefined,
+        text: item.text,
+      })
+    }
+  } else {
+    const paragraphs = body.split('\n\n').filter((p) => p.trim().length > 0)
+    let currentParagraphs: string[] = []
+    let currentIsContinuation = false
+    let inInitialHeaders = true
+
+    const flush = (): void => {
+      if (currentParagraphs.length === 0) return
+      pairs.push({ text: currentParagraphs.join('\n\n') })
+      currentParagraphs = []
+      currentIsContinuation = false
+    }
+
+    for (const para of paragraphs) {
+      const trimmed = para.trimStart()
+      const startsTopHeading = /^#\s+\S/.test(trimmed)
+      const startsContinuation = isContinuationAnchorSection(undefined, trimmed)
+      if (startsTopHeading || startsContinuation) {
+        flush()
+        inInitialHeaders = false
+        currentParagraphs.push(para)
+        currentIsContinuation = startsContinuation
+        continue
+      }
+      if (currentIsContinuation) {
+        if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+          currentParagraphs.push(para)
+          flush()
+          continue
+        }
+        flush()
+      }
+      if (inInitialHeaders) {
+        if (utf8Bytes(para) <= 800) {
+          flush()
+          pairs.push({ text: para })
+          continue
+        }
+        inInitialHeaders = false
+      }
+      currentParagraphs.push(para)
+    }
+    flush()
+  }
+
+  let seenLargeOrAnchor = false
+  return pairs.map((pair, idx) => {
+    const name = pair.name ?? `section-${idx}`
+    if (isContinuationAnchorSection(pair.name, pair.text)) {
+      seenLargeOrAnchor = true
+      return { kind: 'continuation', name, text: pair.text }
+    }
+    if (isTeamGuidanceSection(pair.name, pair.text)) {
+      seenLargeOrAnchor = true
+      return { kind: 'team-guidance', name, text: pair.text }
+    }
+    const namedCompactHeader = typeof pair.name === 'string'
+      && /^(?:working-directory|sandbox|approval|subagent|harness|app):/.test(pair.name)
+      && utf8Bytes(pair.text) <= 1_200
+    const positionalCompactHeader = !seenLargeOrAnchor
+      && utf8Bytes(pair.text) <= 800
+      && !/^#\s+\S/.test(pair.text.trimStart())
+    if (namedCompactHeader || positionalCompactHeader) {
+      return { kind: 'header', name, text: pair.text }
+    }
+    seenLargeOrAnchor = true
+    return { kind: 'secondary', name, text: pair.text }
+  })
+}
+
+function excerptTeamGuidanceTextByUtf8(text: string, maxBytes: number): string {
+  if (utf8Bytes(text) <= maxBytes) return text
+  if (maxBytes < 384) return clampUtf8Text(text, Math.max(64, maxBytes))
+
+  const cps = Array.from(text)
+  let marker = GENERIC_EXCERPT_MARKER
+  if (maxBytes >= 2_400) {
+    const probeAvail = Math.max(256, maxBytes - 480)
+    const probeHead = sliceHeadCodePointsByUtf8(cps, Math.floor(probeAvail * 0.6))
+    const probeTail = sliceTailCodePointsByUtf8(cps, probeAvail - Math.floor(probeAvail * 0.6), probeHead.endIndex)
+    const tailCpsLen = Array.from(probeTail).length
+    const middleText = cps.slice(probeHead.endIndex, Math.max(probeHead.endIndex, cps.length - tailCpsLen)).join('')
+    const omittedHeadings: string[] = []
+    for (const line of middleText.split('\n')) {
+      const m = /^#{2,3}\s+(.+)$/.exec(line.trim())
+      if (m && m[1]) omittedHeadings.push(m[1].trim())
+    }
+    if (omittedHeadings.length > 0) {
+      const summary = clampUtf8Text(omittedHeadings.join(' / '), 300)
+      marker = `\n\n[... DSH 冷重放字节预算：# 团队规则 中段已节选（已略章节：${summary}），完整保留首尾核心规则 ...]\n\n`
+    }
+  }
+
+  return excerptPlainTextByUtf8(text, maxBytes, marker)
+}
+
+function excerptRuntimeSnapshotToMaxBytes(
+  originalMessage: RequestMessage,
+  targetMaxBytes: number,
+): RequestMessage | undefined {
+  if (targetMaxBytes < MIN_EXCERPT_ENCODED_BYTES) return undefined
+  if (encodedMessageTextBytes(originalMessage) <= targetMaxBytes) return originalMessage
+
+  const textBlocks: Extract<DshContentBlock, { type: 'text' }>[] = []
+  const nonTextBlocks: DshContentBlock[] = []
+  for (const block of originalMessage.content) {
+    if (block.type === 'text') textBlocks.push(block)
+    else nonTextBlocks.push(block)
+  }
+  if (textBlocks.length === 0) return undefined
+
+  const fullText = textBlocks.map((b) => b.text).join('\n\n')
+  const { prefix, suffix, body } = parseRuntimeSnapshotEnvelope(fullText)
+  const sections = extractRuntimeSnapshotSections(originalMessage, body)
+  const hasTeamGuidance = sections.some((s) => s.kind === 'team-guidance')
+  const hasContinuation = sections.some((s) => s.kind === 'continuation')
+
+  if (sections.length <= 1 && !hasTeamGuidance && !hasContinuation) {
+    return excerptMessageTextBlocksToMaxBytes(originalMessage, targetMaxBytes, GENERIC_EXCERPT_MARKER)
+  }
+
+  const shellCandidate = {
+    ...originalMessage,
+    content: [...nonTextBlocks, { type: 'text', text: `${prefix}${suffix}` }],
+  } as RequestMessage
+  let avail = targetMaxBytes - encodedMessageTextBytes(shellCandidate) - Math.max(0, sections.length - 1) * 4
+  if (avail < 256) {
+    return excerptMessageTextBlocksToMaxBytes(originalMessage, targetMaxBytes, GENERIC_EXCERPT_MARKER)
+  }
+
+  const headerIndices = sections.map((s, i) => (s.kind === 'header' ? i : -1)).filter((i) => i >= 0)
+  const contIndices = sections.map((s, i) => (s.kind === 'continuation' ? i : -1)).filter((i) => i >= 0)
+  const guidanceIndices = sections.map((s, i) => (s.kind === 'team-guidance' ? i : -1)).filter((i) => i >= 0)
+  const secondaryIndices = sections.map((s, i) => (s.kind === 'secondary' ? i : -1)).filter((i) => i >= 0)
+
+  const sumBytes = (indices: readonly number[]): number => (
+    indices.reduce((sum, idx) => sum + utf8Bytes(sections[idx]!.text), 0)
+  )
+  const headerTotal = sumBytes(headerIndices)
+  const contTotal = sumBytes(contIndices)
+  const guidanceTotal = sumBytes(guidanceIndices)
+  const secondaryTotal = sumBytes(secondaryIndices)
+
+  for (let attempt = 0; attempt < 10 && avail >= 192; attempt += 1) {
+    const renderedByIdx = new Array<string | undefined>(sections.length)
+
+    // 1) Compact environment headers (~725B)
+    const headerCap = Math.min(headerTotal, Math.max(220, Math.floor(avail * 0.18)))
+    let usedHeader = 0
+    if (headerIndices.length > 0 && headerCap > 0) {
+      for (const idx of headerIndices) {
+        const raw = sections[idx]!.text
+        const share = headerTotal > 0
+          ? Math.max(48, Math.floor((utf8Bytes(raw) / headerTotal) * headerCap))
+          : Math.floor(headerCap / headerIndices.length)
+        const text = clampUtf8Text(raw, share)
+        renderedByIdx[idx] = text
+        usedHeader += utf8Bytes(text)
+      }
+    }
+
+    // 2) team-continuation-anchor (preserved verbatim whenever <=45% of remaining snapshot budget, else head/tail excerpted)
+    const remAfterHeader = Math.max(0, avail - usedHeader)
+    let usedCont = 0
+    if (contIndices.length > 0 && remAfterHeader > 0) {
+      const maxContShare = hasTeamGuidance
+        ? Math.min(Math.floor(remAfterHeader * 0.55), Math.max(480, Math.floor(remAfterHeader * 0.45)))
+        : Math.floor(remAfterHeader * 0.78)
+      const contCap = Math.min(contTotal, maxContShare)
+      for (const idx of contIndices) {
+        const raw = sections[idx]!.text
+        const share = contTotal > 0
+          ? Math.max(240, Math.floor((utf8Bytes(raw) / contTotal) * contCap))
+          : Math.floor(contCap / contIndices.length)
+        const text = utf8Bytes(raw) <= share
+          ? raw
+          : excerptPlainTextByUtf8(raw, share, GENERIC_EXCERPT_MARKER)
+        renderedByIdx[idx] = text
+        usedCont += utf8Bytes(text)
+      }
+    }
+
+    // 3) team-bootstrap-team-guidance (# 团队规则) prioritized ahead of verbose secondary prose
+    const rem = Math.max(0, remAfterHeader - usedCont)
+    if (guidanceIndices.length > 0) {
+      let usedSecondary = 0
+      if (secondaryIndices.length > 0 && rem >= 8_000) {
+        const minGuidanceReserve = Math.min(guidanceTotal, Math.floor(rem * 0.80))
+        const secCap = Math.min(secondaryTotal, Math.max(0, rem - minGuidanceReserve))
+        if (secCap >= secondaryIndices.length * 96) {
+          for (const idx of secondaryIndices) {
+            const raw = sections[idx]!.text
+            const share = secondaryTotal > 0
+              ? Math.max(96, Math.floor((utf8Bytes(raw) / secondaryTotal) * secCap))
+              : Math.floor(secCap / secondaryIndices.length)
+            const text = share >= 640
+              ? excerptPlainTextByUtf8(raw, share, GENERIC_EXCERPT_MARKER)
+              : clampUtf8Text(raw.split('\n')[0] ?? raw, share)
+            renderedByIdx[idx] = text
+            usedSecondary += utf8Bytes(text)
+          }
+        }
+      }
+      const guidanceCap = Math.max(128, rem - usedSecondary)
+      for (const idx of guidanceIndices) {
+        const raw = sections[idx]!.text
+        const share = guidanceTotal > 0
+          ? Math.max(128, Math.floor((utf8Bytes(raw) / guidanceTotal) * guidanceCap))
+          : Math.floor(guidanceCap / guidanceIndices.length)
+        renderedByIdx[idx] = excerptTeamGuidanceTextByUtf8(raw, share)
+      }
+    } else if (secondaryIndices.length > 0 && rem > 0) {
+      for (const idx of secondaryIndices) {
+        const raw = sections[idx]!.text
+        const share = secondaryTotal > 0
+          ? Math.max(128, Math.floor((utf8Bytes(raw) / secondaryTotal) * rem))
+          : Math.floor(rem / secondaryIndices.length)
+        renderedByIdx[idx] = excerptPlainTextByUtf8(raw, share, GENERIC_EXCERPT_MARKER)
+      }
+    }
+
+    const joined = renderedByIdx.filter((t): t is string => typeof t === 'string' && t.length > 0).join('\n\n')
+    const candidate = {
+      ...originalMessage,
+      content: [...nonTextBlocks, { type: 'text', text: `${prefix}${joined}${suffix}` }],
+    } as RequestMessage
+    const encodedSize = encodedMessageTextBytes(candidate)
+    if (encodedSize <= targetMaxBytes) return candidate
+    const overshoot = encodedSize - targetMaxBytes
+    avail -= Math.max(overshoot + 64, Math.ceil(avail * 0.12))
+  }
+
+  return excerptMessageTextBlocksToMaxBytes(originalMessage, targetMaxBytes, GENERIC_EXCERPT_MARKER)
+}
 function excerptMessageTextBlocksToMaxBytes(
   message: RequestMessage,
   targetMaxBytes: number,
@@ -897,45 +1202,81 @@ export function fitMessagesToBudget(
   for (let index = 0; index < latestIndex && overBudget(); index += 1) elide(index)
   for (let index = latestIndex + 1; index < lastAssistant && overBudget(); index += 1) elide(index)
 
-  // Stage 3: 原子化省略 latestIndex 之前的非保护中间消息（assistant 与其配对 tool 一同省略，不留孤立 tool）。
-  if (overBudget() && latestIndex > 0) {
-    const preToolsByCallId = new Map<string, number[]>()
-    for (let index = 0; index < latestIndex; index += 1) {
+  const buildToolMap = (startInclusive = 0, endExclusive = working.length): Map<string, number[]> => {
+    const map = new Map<string, number[]>()
+    for (let index = startInclusive; index < endExclusive; index += 1) {
       const candidate = working[index]
-      if (candidate?.role === 'tool' && typeof candidate.toolCallId === 'string' && candidate.toolCallId !== '') {
-        const list = preToolsByCallId.get(candidate.toolCallId)
+      if (candidate?.role === 'tool' && typeof candidate.toolCallId === 'string' && candidate.toolCallId.trim() !== '') {
+        const list = map.get(candidate.toolCallId)
         if (list) list.push(index)
-        else preToolsByCallId.set(candidate.toolCallId, [index])
+        else map.set(candidate.toolCallId, [index])
       }
     }
-    const pairedPreTools = new Set<number>()
+    return map
+  }
+
+  const collectSettledAssistantTools = (
+    assistantIndex: number,
+    upperBoundExclusive: number,
+    toolMap: ReadonlyMap<string, readonly number[]>,
+  ): number[] | undefined => {
+    const msg = working[assistantIndex]
+    if (!msg || msg.role !== 'assistant') return undefined
+    const toolCalls = msg.content.filter(
+      (block): block is Extract<DshContentBlock, { type: 'tool-call' }> => block.type === 'tool-call',
+    )
+    if (toolCalls.length === 0) return []
+    const seenIds = new Set<string>()
+    const matched: number[] = []
+    for (const call of toolCalls) {
+      if (typeof call.id !== 'string' || call.id.trim() === '' || seenIds.has(call.id)) return undefined
+      seenIds.add(call.id)
+      const matches = toolMap.get(call.id)
+      if (!matches || matches.length !== 1) return undefined
+      const toolIdx = matches[0]!
+      if (toolIdx <= assistantIndex || toolIdx >= upperBoundExclusive || working[toolIdx] === undefined) {
+        return undefined
+      }
+      matched.push(toolIdx)
+    }
+    return matched
+  }
+
+  const isProtectedAnchor = (index: number): boolean => {
+    const message = working[index]
+    if (!message) return false
+    return (
+      message.role === 'system'
+      || index === newestSnapshot
+      || protectedInstructionIndices.has(index)
+      || isCompactionSummary(message)
+      || isSubstantiveTaskInput(message)
+    )
+  }
+
+  // Stage 3: 原子化省略 latestIndex 之前的非保护中间消息（严格校验完整 tool-call <-> tool 闭环，保护最新 runtime-context 快照）。
+  if (overBudget() && latestIndex > 0) {
+    const fullToolsByCallId = buildToolMap(0, working.length)
+    const pairedPreToolIndices = new Set<number>()
     for (let index = 0; index < latestIndex; index += 1) {
       const candidate = working[index]
       if (candidate?.role !== 'assistant') continue
       for (const block of candidate.content) {
         if (block.type === 'tool-call' && typeof block.id === 'string') {
-          for (const toolIdx of preToolsByCallId.get(block.id) ?? []) pairedPreTools.add(toolIdx)
+          for (const toolIdx of fullToolsByCallId.get(block.id) ?? []) {
+            if (toolIdx < latestIndex) pairedPreToolIndices.add(toolIdx)
+          }
         }
       }
     }
+
     for (let index = 0; index < latestIndex && overBudget(); index += 1) {
       const message = working[index]
-      if (
-        !message
-        || message.role === 'system'
-        || isSubstantiveTaskInput(message)
-        || isCompactionSummary(message)
-        || protectedInstructionIndices.has(index)
-        || index === newestSnapshot
-      ) continue
-      if (message.role === 'tool' && pairedPreTools.has(index)) continue
+      if (!message || isProtectedAnchor(index)) continue
+      if (message.role === 'tool' && pairedPreToolIndices.has(index)) continue
       if (message.role === 'assistant') {
-        const linked: number[] = []
-        for (const block of message.content) {
-          if (block.type === 'tool-call' && typeof block.id === 'string') {
-            for (const toolIdx of preToolsByCallId.get(block.id) ?? []) linked.push(toolIdx)
-          }
-        }
+        const linked = collectSettledAssistantTools(index, latestIndex, fullToolsByCallId)
+        if (linked === undefined) continue
         drop(index)
         for (const toolIdx of linked) drop(toolIdx)
         continue
@@ -944,17 +1285,7 @@ export function fitMessagesToBudget(
     }
   }
 
-  // Stage 4a: 若最新 runtime-context 快照超大（如 ~138KB），先做 60%/40% 头尾节选至软上限（>=48KB），保留首部工作目录与尾部通信规则。
-  if (overBudget() && newestSnapshot >= 0 && working[newestSnapshot]) {
-    const curSize = workingSizes[newestSnapshot] ?? 0
-    if (curSize > RUNTIME_SNAPSHOT_SOFT_CAP_BYTES) {
-      const target = Math.max(RUNTIME_SNAPSHOT_SOFT_CAP_BYTES, curSize - neededBytes())
-      const excerpted = excerptMessageTextBlocksToMaxBytes(working[newestSnapshot]!, target, GENERIC_EXCERPT_MARKER)
-      if (excerpted) replace(newestSnapshot, excerpted)
-    }
-  }
-
-  // Stage 4b: 压缩本轮较早步骤（latestIndex < index < finalAssistantIndex）已结算 assistant 的 reasoning 与超大工具参数；
+  // Stage 4a: 先无损步骤结构地压缩本轮较早步骤（latestIndex < index < finalAssistantIndex）已结算 assistant 的 reasoning 与超大工具参数；
   // 优先保留紧邻最后一步的前一步（finalAssistantIndex - 1）原貌，仅当仍超预算时再一并压缩。
   if (overBudget() && finalAssistantIndex > latestIndex + 1) {
     for (let index = latestIndex + 1; index < finalAssistantIndex - 1 && overBudget(); index += 1) {
@@ -971,96 +1302,151 @@ export function fitMessagesToBudget(
     }
   }
 
-  // Stage 4c: 仍超预算（如 200+ 步长回合）时，从本轮最旧步骤起将已结算的 assistant 与其配对 tool 结果成对省略，绝不留下孤立 tool 结果。
-  if (overBudget() && finalAssistantIndex > latestIndex + 1) {
-    const midTurnToolsByCallId = new Map<string, number[]>()
-    for (let index = latestIndex + 1; index < finalAssistantIndex; index += 1) {
-      const candidate = working[index]
-      if (candidate?.role === 'tool' && typeof candidate.toolCallId === 'string' && candidate.toolCallId !== '') {
-        const list = midTurnToolsByCallId.get(candidate.toolCallId)
-        if (list) list.push(index)
-        else midTurnToolsByCallId.set(candidate.toolCallId, [index])
+  // Stage 4b: 若末批工具回包（index > finalAssistantIndex）本身超大（如单条 90KB 或 4x42KB 并行输出），先按比例头尾节选至软上限（>=40KB 总量），
+  // 避免单次超大工具输出反过来把压缩摘要、AGENTS.md 或团队规则挤压到极小体积。
+  if (overBudget() && finalAssistantIndex >= 0) {
+    const tailToolIndices: number[] = []
+    let tailToolTotal = 0
+    for (let index = finalAssistantIndex + 1; index < working.length; index += 1) {
+      const msg = working[index]
+      if (msg?.role === 'tool') {
+        tailToolIndices.push(index)
+        tailToolTotal += workingSizes[index] ?? 0
       }
     }
-    const pairedToolIndices = new Set<number>()
-    for (let index = latestIndex + 1; index < finalAssistantIndex; index += 1) {
-      const candidate = working[index]
-      if (candidate?.role !== 'assistant') continue
-      for (const block of candidate.content) {
-        if (block.type === 'tool-call' && typeof block.id === 'string') {
-          for (const toolIdx of midTurnToolsByCallId.get(block.id) ?? []) {
-            pairedToolIndices.add(toolIdx)
+    if (tailToolIndices.length > 0 && tailToolTotal > TAIL_TOOLS_SOFT_CAP_BYTES) {
+      const targetGroupTotal = Math.max(TAIL_TOOLS_SOFT_CAP_BYTES, tailToolTotal - neededBytes())
+      if (targetGroupTotal < tailToolTotal) {
+        const perToolFloor = Math.max(2_048, Math.floor(16_384 / tailToolIndices.length))
+        for (const idx of tailToolIndices) {
+          if (!overBudget()) break
+          const curSize = workingSizes[idx] ?? 0
+          const share = Math.max(perToolFloor, Math.floor((curSize / tailToolTotal) * targetGroupTotal))
+          if (share < curSize) {
+            const excerpted = excerptMessageTextBlocksToMaxBytes(messages[idx]!, share, TOOL_OUTPUT_EXCERPT_MARKER)
+            if (excerpted) replace(idx, excerpted)
           }
         }
       }
     }
+  }
 
-    for (let index = latestIndex + 1; index < finalAssistantIndex && overBudget(); index += 1) {
+  // Stage 4c–4e: 在本轮区间（latestIndex < index < finalAssistantIndex）提取已完整闭环的步骤组（绝不触碰或拆散含未结算 tool-call 的步骤）：
+  // 1) 先省略距 finalAssistantIndex 4 步以外的陈旧步骤组；
+  // 2) 若仍超预算（例如最新 runtime-context 快照本身 ~135KB），按快照分区优先级将 newestSnapshot 软上限节选（>=48KB，保住 # 团队规则 与 continuation-anchor），
+  //    从而在长回合中一并保住紧邻当前步的近期 4 步上下文；
+  // 3) 若软上限节选后仍超预算，再继续省略剩余的本轮已结算近期步骤组。
+  const settledMidTurnGroups: number[][] = []
+  if (overBudget() && finalAssistantIndex > latestIndex + 1) {
+    const fullToolsByCallId = buildToolMap(0, working.length)
+    let pendingContext: number[] = []
+
+    for (let index = latestIndex + 1; index < finalAssistantIndex; index += 1) {
       const message = working[index]
       if (!message) continue
-      if (
-        message.role === 'system'
-        || index === newestSnapshot
-        || protectedInstructionIndices.has(index)
-        || isCompactionSummary(message)
-        || isSubstantiveTaskInput(message)
-      ) continue
-      if (message.role === 'tool' && pairedToolIndices.has(index)) continue
-      if (message.role === 'assistant') {
-        const linkedTools: number[] = []
-        for (const block of message.content) {
-          if (block.type === 'tool-call' && typeof block.id === 'string') {
-            for (const toolIdx of midTurnToolsByCallId.get(block.id) ?? []) {
-              linkedTools.push(toolIdx)
-            }
-          }
-        }
-        drop(index)
-        for (const toolIdx of linkedTools) drop(toolIdx)
+      if (isProtectedAnchor(index)) continue
+      if (message.role === 'user' || message.role === 'developer') {
+        pendingContext.push(index)
         continue
       }
-      drop(index)
+      if (message.role === 'tool') {
+        pendingContext = []
+        continue
+      }
+      if (message.role === 'assistant') {
+        const matchedTools = collectSettledAssistantTools(index, finalAssistantIndex, fullToolsByCallId)
+        if (matchedTools === undefined) {
+          pendingContext = []
+          continue
+        }
+        if (matchedTools.length === 0) {
+          settledMidTurnGroups.push([...pendingContext, index])
+          pendingContext = []
+          continue
+        }
+        const matchedSet = new Set(matchedTools)
+        const maxToolIdx = Math.max(...matchedTools)
+        let contiguous = true
+        for (let innerIdx = index + 1; innerIdx <= maxToolIdx; innerIdx += 1) {
+          const inner = working[innerIdx]
+          if (!inner) continue
+          if (inner.role === 'assistant' || (inner.role === 'tool' && !matchedSet.has(innerIdx))) {
+            contiguous = false
+            break
+          }
+        }
+        if (!contiguous) {
+          pendingContext = []
+          continue
+        }
+        const group = [...pendingContext, index]
+        for (let innerIdx = index + 1; innerIdx <= maxToolIdx; innerIdx += 1) {
+          if (working[innerIdx] && !isProtectedAnchor(innerIdx)) group.push(innerIdx)
+        }
+        settledMidTurnGroups.push(group)
+        pendingContext = []
+        index = maxToolIdx
+      }
+    }
+    if (pendingContext.length > 0) {
+      settledMidTurnGroups.push(pendingContext)
+    }
+
+    const staleCutoff = Math.max(0, settledMidTurnGroups.length - RECENT_SETTLED_STEPS_TO_KEEP)
+    for (let g = 0; g < staleCutoff && overBudget(); g += 1) {
+      for (const idx of settledMidTurnGroups[g]!) drop(idx)
     }
   }
 
-  // Stage 4d: 若当前请求消息自身超大（如用户单条粘贴 110KB 日志），在误伤前序轮次用户需求/压缩摘要前先将其头尾节选至软上限（>=24KB）。
-  if (overBudget() && working[latestIndex] && working[latestIndex]!.role !== 'system') {
-    const curSize = workingSizes[latestIndex] ?? 0
-    if (curSize > LATEST_REQUEST_SOFT_CAP_BYTES) {
-      const target = Math.max(LATEST_REQUEST_SOFT_CAP_BYTES, curSize - neededBytes())
-      const excerpted = excerptMessageTextBlocksToMaxBytes(working[latestIndex]!, target, SUMMARY_EXCERPT_MARKER)
-      if (excerpted) replace(latestIndex, excerpted)
-    }
-  }
-
-  // Stage 5: 对 latestIndex 之前仍超预算的受保护消息优先做头尾节选；压缩摘要/最新指令/最新快照至少保留可读节选，留待 Stage 6 公平收敛。
-  for (let index = 0; index < latestIndex && overBudget(); index += 1) {
-    const message = working[index]
-    if (!message || message.role === 'system') continue
-    const curSize = workingSizes[index] ?? 0
-    const highPriorityAnchor = isCompactionSummary(message) || protectedInstructionIndices.has(index) || index === newestSnapshot
-    const rawTarget = curSize - neededBytes()
-    const target = highPriorityAnchor && rawTarget < MIN_EXCERPT_ENCODED_BYTES
-      ? Math.min(curSize - 1, Math.max(MIN_EXCERPT_ENCODED_BYTES, 8_192))
-      : rawTarget
-    const marker = isCompactionSummary(message) || isSubstantiveTaskInput(message)
-      ? SUMMARY_EXCERPT_MARKER
-      : GENERIC_EXCERPT_MARKER
-    const excerpted = excerptMessageTextBlocksToMaxBytes(message, target, marker)
-    if (excerpted && replace(index, excerpted)) continue
-    if (!highPriorityAnchor) drop(index)
-  }
-
-  // Stage 6: 最终硬上限安全网（覆盖 140KB 末步工具回包、末步超大写入参数、多路并行大回包或极端小预算）。
+  // Stage 4d: 按快照分区优先级对超大最新 runtime-context 做软上限节选（>=48KB），完整保住 continuation-anchor 与 # 团队规则 核心章节。
   if (overBudget() && newestSnapshot >= 0 && working[newestSnapshot]) {
     const curSize = workingSizes[newestSnapshot] ?? 0
-    if (curSize > RUNTIME_SNAPSHOT_MIN_CAP_BYTES) {
-      const target = Math.max(RUNTIME_SNAPSHOT_MIN_CAP_BYTES, curSize - neededBytes())
-      const excerpted = excerptMessageTextBlocksToMaxBytes(working[newestSnapshot]!, target, GENERIC_EXCERPT_MARKER)
+    if (curSize > RUNTIME_SNAPSHOT_SOFT_CAP_BYTES) {
+      const target = Math.max(RUNTIME_SNAPSHOT_SOFT_CAP_BYTES, curSize - neededBytes())
+      const excerpted = excerptRuntimeSnapshotToMaxBytes(messages[newestSnapshot]!, target)
       if (excerpted) replace(newestSnapshot, excerpted)
     }
   }
 
+  // Stage 4e: 若软上限节选后仍超预算，省略保留窗口内的剩余已结算步骤组。
+  if (overBudget() && settledMidTurnGroups.length > 0) {
+    const staleCutoff = Math.max(0, settledMidTurnGroups.length - RECENT_SETTLED_STEPS_TO_KEEP)
+    for (let g = staleCutoff; g < settledMidTurnGroups.length && overBudget(); g += 1) {
+      for (const idx of settledMidTurnGroups[g]!) drop(idx)
+    }
+  }
+
+  // Stage 4f: 若当前请求消息自身超大（如用户单条粘贴 110KB 日志），在挤压压缩摘要/团队规则前先将其头尾节选至软上限（>=24KB）。
+  if (overBudget() && latestIndex >= 0 && working[latestIndex] && working[latestIndex]!.role !== 'system') {
+    const curSize = workingSizes[latestIndex] ?? 0
+    if (curSize > LATEST_REQUEST_SOFT_CAP_BYTES) {
+      const target = Math.max(
+        LATEST_REQUEST_SOFT_CAP_BYTES,
+        curSize - neededBytes(),
+      )
+      const excerpted = isRuntimeSnapshot(messages[latestIndex]!)
+        ? excerptRuntimeSnapshotToMaxBytes(messages[latestIndex]!, target)
+        : excerptMessageTextBlocksToMaxBytes(messages[latestIndex]!, target, SUMMARY_EXCERPT_MARKER)
+      if (excerpted) replace(latestIndex, excerpted)
+    }
+  }
+
+  // Stage 5: 对 latestIndex 之前的较早历史用户任务先做头尾节选再按需省略；高优先级锚点（压缩摘要 / AGENTS.md / 最新 runtime-context 快照）留交 Stage 6 公平比例收敛。
+  for (let index = 0; index < latestIndex && overBudget(); index += 1) {
+    const message = working[index]
+    if (!message || message.role === 'system') continue
+    const highPriorityAnchor = isCompactionSummary(message) || protectedInstructionIndices.has(index) || index === newestSnapshot
+    if (highPriorityAnchor) continue
+    if (message.role === 'assistant' || message.role === 'tool') continue
+    const curSize = workingSizes[index] ?? 0
+    const target = Math.max(MIN_EXCERPT_ENCODED_BYTES, curSize - neededBytes())
+    const marker = isSubstantiveTaskInput(message) ? SUMMARY_EXCERPT_MARKER : GENERIC_EXCERPT_MARKER
+    const excerpted = excerptMessageTextBlocksToMaxBytes(messages[index]!, target, marker)
+    if (excerpted && replace(index, excerpted)) continue
+    drop(index)
+  }
+
+  // Stage 6a: 压缩最后一步 assistant 的超大参数与长文本块。
   if (overBudget() && finalAssistantIndex >= 0 && working[finalAssistantIndex]?.role === 'assistant') {
     const finalSettled = finalAssistantIndex < messages.length - 1
     replace(
@@ -1069,8 +1455,9 @@ export function fitMessagesToBudget(
     )
   }
 
+  // Stage 6b: 按当前最大非 system 消息公平逐步收敛（newestSnapshot 全程使用分区感知的 excerptRuntimeSnapshotToMaxBytes，优先守住 >=12KB 地板直至其它大块同步收敛）。
   const unshrinkable = new Set<number>()
-  const maxShrinkPasses = working.length * 8 + 16
+  const maxShrinkPasses = working.length * 10 + 20
   for (let pass = 0; pass < maxShrinkPasses && overBudget(); pass += 1) {
     let largestIdx = -1
     let largestSize = MIN_EXCERPT_ENCODED_BYTES
@@ -1086,48 +1473,102 @@ export function fitMessagesToBudget(
     if (largestIdx < 0) break
 
     const targetMsg = working[largestIdx]!
+    const origMsg = messages[largestIdx]!
     const curSize = workingSizes[largestIdx] ?? 0
+    const isSnap = largestIdx === newestSnapshot || isRuntimeSnapshot(origMsg)
+    const floorBytes = isSnap && curSize > RUNTIME_SNAPSHOT_MIN_CAP_BYTES + 512
+      ? RUNTIME_SNAPSHOT_MIN_CAP_BYTES
+      : MIN_EXCERPT_ENCODED_BYTES
     const targetBytes = Math.max(
-      MIN_EXCERPT_ENCODED_BYTES,
-      Math.max(Math.floor(curSize * 0.5), curSize - neededBytes()),
+      floorBytes,
+      Math.max(Math.floor(curSize * 0.55), curSize - neededBytes()),
     )
     let shrunk = false
     if (targetMsg.role === 'assistant') {
       shrunk = replace(
         largestIdx,
-        compactAssistantMessage(targetMsg, Math.max(160, Math.floor(targetBytes * 0.25)), Math.max(512, Math.floor(targetBytes * 0.6))),
+        compactAssistantMessage(targetMsg, Math.max(128, Math.floor(targetBytes * 0.25)), Math.max(384, Math.floor(targetBytes * 0.6))),
       )
+    } else if (isSnap) {
+      const excerpted = excerptRuntimeSnapshotToMaxBytes(origMsg, targetBytes)
+      if (excerpted) shrunk = replace(largestIdx, excerpted)
     } else {
       const marker = targetMsg.role === 'tool'
         ? TOOL_OUTPUT_EXCERPT_MARKER
-        : (isCompactionSummary(targetMsg) || isSubstantiveTaskInput(targetMsg) ? SUMMARY_EXCERPT_MARKER : GENERIC_EXCERPT_MARKER)
-      const excerpted = excerptMessageTextBlocksToMaxBytes(targetMsg, targetBytes, marker)
+        : (isCompactionSummary(origMsg) || isSubstantiveTaskInput(origMsg) ? SUMMARY_EXCERPT_MARKER : GENERIC_EXCERPT_MARKER)
+      const excerpted = excerptMessageTextBlocksToMaxBytes(origMsg, targetBytes, marker)
       if (excerpted) shrunk = replace(largestIdx, excerpted)
       if (!shrunk && targetMsg.role === 'tool' && targetBytes <= MIN_EXCERPT_ENCODED_BYTES + 512) {
         shrunk = replace(largestIdx, elidedToolMessage(targetMsg, sizes[largestIdx] ?? curSize))
         if (shrunk) report.elidedToolResults += 1
       }
     }
-    if (!shrunk) unshrinkable.add(largestIdx)
+    if (!shrunk) {
+      if (isSnap && floorBytes > MIN_EXCERPT_ENCODED_BYTES) {
+        const tighter = excerptRuntimeSnapshotToMaxBytes(
+          origMsg,
+          Math.max(MIN_EXCERPT_ENCODED_BYTES, Math.max(Math.floor(curSize * 0.55), curSize - neededBytes())),
+        )
+        if (tighter && replace(largestIdx, tighter)) continue
+      }
+      unshrinkable.add(largestIdx)
+    }
   }
 
-  // Stage 6c: 极端预算兜底（当所有可节选正文均已缩至最小但消息总数或超大 system 仍超预算时）。
-  for (let index = 0; index < latestIndex && overBudget(); index += 1) {
-    const message = working[index]
-    if (message && message.role !== 'system') drop(index)
+  // Stage 6c: 极端小预算硬上限兜底（严格保持 assistant + tool 成对不变量，绝不拆散配对或产生孤立 tool）。
+  if (overBudget()) {
+    for (let index = 0; index < working.length && overBudget(); index += 1) {
+      const msg = working[index]
+      if (!msg) continue
+      if (msg.role === 'assistant') {
+        replace(index, compactAssistantMessage(msg, 96, 192))
+      } else if (msg.role === 'tool') {
+        if (replace(index, elidedToolMessage(msg, sizes[index] ?? workingSizes[index] ?? 0))) {
+          report.elidedToolResults += 1
+        }
+      }
+    }
   }
-  for (let index = latestIndex + 1; index < working.length && overBudget(); index += 1) {
-    if (index === finalAssistantIndex) continue
-    const message = working[index]
-    if (!message || message.role === 'system' || message.role === 'tool') continue
-    drop(index)
+  if (overBudget()) {
+    for (let index = 0; index < working.length && overBudget(); index += 1) {
+      if (index === latestIndex || index === newestSnapshot || protectedInstructionIndices.has(index)) continue
+      const msg = working[index]
+      if (!msg || msg.role === 'system' || msg.role === 'assistant' || msg.role === 'tool' || isCompactionSummary(msg)) continue
+      drop(index)
+    }
+  }
+  if (overBudget()) {
+    const finalToolMap = buildToolMap(0, working.length)
+    for (let index = 0; index < working.length && overBudget(); index += 1) {
+      if (index === finalAssistantIndex) continue
+      const msg = working[index]
+      if (msg?.role !== 'assistant') continue
+      const linked = collectSettledAssistantTools(index, working.length, finalToolMap)
+      if (linked === undefined) continue
+      drop(index)
+      for (const toolIdx of linked) drop(toolIdx)
+    }
+  }
+  if (overBudget()) {
+    const fallbackAnchorOrder: number[] = []
+    for (let index = 0; index < working.length; index += 1) {
+      const msg = working[index]
+      if (!msg || msg.role === 'system' || msg.role === 'assistant' || msg.role === 'tool') continue
+      if (index === newestSnapshot) continue
+      fallbackAnchorOrder.push(index)
+    }
+    if (newestSnapshot >= 0 && working[newestSnapshot]) fallbackAnchorOrder.push(newestSnapshot)
+    for (const idx of fallbackAnchorOrder) {
+      if (!overBudget()) break
+      drop(idx)
+    }
   }
   for (let index = 0; index < working.length && overBudget(); index += 1) {
     const message = working[index]
     if (!message || message.role !== 'system') continue
     const curSize = workingSizes[index] ?? 0
     const target = Math.max(MIN_EXCERPT_ENCODED_BYTES, curSize - neededBytes())
-    const excerpted = excerptMessageTextBlocksToMaxBytes(message, target, GENERIC_EXCERPT_MARKER)
+    const excerpted = excerptMessageTextBlocksToMaxBytes(messages[index]!, target, GENERIC_EXCERPT_MARKER)
     if (excerpted) replace(index, excerpted)
   }
 
