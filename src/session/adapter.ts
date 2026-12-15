@@ -167,6 +167,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   #idleTimer: ReturnType<typeof setTimeout> | undefined
   #activeStreams = 0
   #disposed = false
+  #retiredHooks: { onActivity?: () => void; onIdle?: () => void } | undefined
 
   constructor(options: AntigravityAdapterOptions) {
     super()
@@ -216,6 +217,14 @@ export class AntigravityAcpAdapter extends LlmAdapter {
 
   get busy(): boolean {
     return this.#activeStreams > 0 || this.#registry.hasActiveOrCancelling
+  }
+
+  get hasActiveStreams(): boolean {
+    return this.#activeStreams > 0
+  }
+
+  setRetiredHooks(hooks: { onActivity?: () => void; onIdle?: () => void } | undefined): void {
+    this.#retiredHooks = hooks
   }
 
   /** 确保本地 loopback 桥已监听并返回 OTel `/v1/traces` 接收配置（供启动 `agy acp` 注入环境变量）。 */
@@ -439,17 +448,48 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       await this.#lifecycle.closeSessionQuietly(link, sessionId)
     } finally {
       this.#activeStreams -= 1
+      if (!this.busy) this.#retiredHooks?.onIdle?.()
     }
   }
 
   async *#trackStream(stream: () => AsyncIterable<StreamChunk>): AsyncGenerator<StreamChunk> {
     this.#activeStreams += 1
-    try { yield* stream() } finally { this.#activeStreams -= 1 }
+    this.#retiredHooks?.onActivity?.()
+    try {
+      yield* stream()
+    } finally {
+      this.#activeStreams -= 1
+      this.#retiredHooks?.onActivity?.()
+      if (!this.busy) this.#retiredHooks?.onIdle?.()
+    }
   }
 
   async finishConversation(sessionId: string): Promise<void> {
     await this.#registry.finishConversation(sessionId)
     if (this.#options.reload?.swapping) await this.#options.reload.swapping
+  }
+
+  /**
+   * [dsh-bundle-antigravity-acp 2026-12-15 -06:00] 现象：退休实例监听到 `turn/end` / `session/disposed`
+   * 时仅调用 `finishConversation()` 干等 120s，从不释放已结束回合遗留的挂起工具（`awaitingToolResults`），
+   * 也从不在排空后调用 `old.close()`，导致旧 fiber 与 `agy acp` 进程泄漏整整 30 分钟直至撞上固定死线。
+   * 选择：对已结束回合/已销毁会话的退休实例，若无活跃流且仅剩挂起工具则立即安全取消并释放（`resetFresh: false`
+   * 保留磁盘映射供新实例 `session/resume`），否则等当前流收敛，最后触发空闲检查即时回收。
+   * 验证：`.local/agy-hotreload-regression-261215.mjs`。
+   */
+  async drainRetiredConversation(sessionId: string): Promise<void> {
+    const key = `${sessionId}::chat`
+    const active = this.#registry.getByKey(key)
+    if (!active) {
+      if (!this.busy) this.#retiredHooks?.onIdle?.()
+      return
+    }
+    if (active.turn.awaitingToolResults && !active.turn.promptSettled && !active.turn.terminated && this.#activeStreams === 0) {
+      await this.#abortRetiredAndRelease(key, active, false, undefined).catch(() => undefined)
+    } else {
+      await this.finishConversation(sessionId)
+    }
+    if (!this.busy) this.#retiredHooks?.onIdle?.()
   }
 
   retire(_reason?: string): boolean {
@@ -553,11 +593,19 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     this.#spillCache.deleteSession(dshSessionId)
     this.#options.onReleaseSpillCache?.(dshSessionId)
     const key = `${dshSessionId}::chat`
+    const active = this.#registry.getByKey(key)
+    if (active) {
+      if (!active.turn.terminated && !active.turn.promptSettled) {
+        active.turn.failUnload('Antigravity ACP adapter 已卸载')
+      }
+      this.#registry.cleanupActive(key, active)
+    }
     const live = this.#coordinator.drop(key, options?.deletePersisted === true)
     this.#bridge.releaseScope(key)
     if (live) {
       void this.#lifecycle.closeSessionQuietly(live.link, live.sessionId)
     }
+    if (!this.busy) this.#retiredHooks?.onIdle?.()
   }
 
   async *#continueWithResults(active: ActiveConversation, options: GenerateOptions, images: ImageContentOptions): AsyncGenerator<StreamChunk> {
@@ -571,7 +619,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     }
     const midTurnHostMessages = active.continuation.collectMidTurnHostMessages(options, tail.length)
     rotateContinuation(active, options)
-    yield* this.#runContinuation(key, active, options, tail, midTurnHostMessages, images)
+    yield* this.#trackStream(() => this.#runContinuation(key, active, options, tail, midTurnHostMessages, images))
   }
 
   override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
@@ -1305,7 +1353,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     try {
       if (live) await withAbort(this.#coordinator.markInFlightBeforePrompt(live), options.signal)
       if (this.#disposed) {
-        turn.abort('adapter 已卸载')
+        turn.failUnload('Antigravity ACP adapter 已卸载')
         throw new LlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
       }
 

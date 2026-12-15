@@ -256,7 +256,7 @@ export class TurnRegistry {
       pending.resolve?.()
     }
     for (const active of [...this.#turnsBySession.values()]) {
-      active.turn.abort('adapter 已卸载')
+      active.turn.failUnload('Antigravity ACP adapter 已卸载')
       active.unsubBridge()
     }
     this.#turnsBySession.clear()

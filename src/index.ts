@@ -30,7 +30,7 @@ import { AntigravityAcpAdapter, AGY_PROVIDER_ID } from './session/adapter.js'
 import { CatalogStore } from './session/catalog-store.js'
 import { createFileSessionStore } from './session/session-store.js'
 import { createColdReplaySpillCache } from './session/transcript.js'
-import { clearReloadState, currentManagedUpgrade, reloadState } from './session/reload-handoff.js'
+import { clearReloadState, currentUpgrade, reloadState } from './session/reload-handoff.js'
 import type { RetiredAdapter } from './session/reload-handoff.js'
 import { liveHostConfig } from './settings.js'
 import type { AntigravityPluginConfig } from './settings.js'
@@ -124,6 +124,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
 
   const reloadRoot = ctx.root ?? ctx
   const reload = reloadState(reloadRoot, (warn) => createFileSessionStore(cacheDir, warn))
+  reload.attachHostEvents(reloadRoot)
   const warnStore = (message: string) => log.warn(message)
   reload.warn = warnStore
   const sessionStore = reload.store
@@ -414,7 +415,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   // Release the registration immediately. Cordis awaits the disposer before mounting
   // its replacement, so waiting here for a parked tool round would deadlock HMR.
   ctx.effect(() => () => {
-    const upgrade = currentManagedUpgrade()
+    const upgrade = currentUpgrade(reload)
     if (upgrade) reload.beginSwap(upgrade.done)
     unregisterAdapter()
     const clearWarnIfCurrent = () => {
@@ -440,14 +441,59 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     let offRoot: (() => Promise<void> | void) | undefined
     let deadline: ReturnType<typeof setTimeout> | undefined
     let closing: Promise<void> | undefined
+    let inFlightHandoffs = 0
+    // [dsh-bundle-antigravity-acp 2026-12-15 -06:00] 现象：热更新后退休实例启动了一颗固定 30 分钟
+    // 死线且永不随活跃续轮刷新，排空后也从不主动回收；多步长回合（Turn 155 Step 466，09:12:36Z+30m=09:42:36Z）
+    // 在途请求期间撞上死线被 `old.close() → adapter.dispose()` 硬切。选择：按活跃续轮刷新空闲死线，
+    // 在途流期间（`hasActiveStreams`）绝不强切而是延后重排，并在 `!adapter.busy` 时立即回收释放旧 fiber 与子进程。
+    // 验证：`.local/agy-hotreload-regression-261215.mjs`。
+    const idleTimeoutMs = () => config.promptTimeoutMs ?? 1_800_000
+    const drainIfIdle = () => {
+      if (!closing && inFlightHandoffs === 0 && !adapter.busy) {
+        void old.close()
+      }
+    }
+    const touchDeadline = () => {
+      if (closing) return
+      if (deadline !== undefined) clearTimeout(deadline)
+      deadline = setTimeout(() => {
+        deadline = undefined
+        if (closing) return
+        if (adapter.hasActiveStreams || inFlightHandoffs > 0) {
+          touchDeadline()
+          return
+        }
+        void old.close()
+      }, idleTimeoutMs())
+      deadline.unref?.()
+    }
     const old: RetiredAdapter = {
-      continueParked: adapter.continueParked.bind(adapter),
-      handoffParked: adapter.handoffParked.bind(adapter),
-      finishConversation: adapter.finishConversation.bind(adapter),
+      continueParked: (...args) => {
+        touchDeadline()
+        return adapter.continueParked(...args)
+      },
+      handoffParked: async (...args) => {
+        inFlightHandoffs += 1
+        touchDeadline()
+        try {
+          return await adapter.handoffParked(...args)
+        } finally {
+          inFlightHandoffs -= 1
+          touchDeadline()
+          drainIfIdle()
+        }
+      },
+      finishConversation: (sessionId) => {
+        void adapter.drainRetiredConversation(sessionId).finally(drainIfIdle)
+      },
       close: (fromRoot = false) => {
         closing ??= Promise.resolve().then(async () => {
+          adapter.setRetiredHooks(undefined)
           reload.retired.delete(old)
-          if (deadline !== undefined) clearTimeout(deadline)
+          if (deadline !== undefined) {
+            clearTimeout(deadline)
+            deadline = undefined
+          }
           offEnd?.()
           offDisposed?.()
           await dispose()
@@ -463,9 +509,11 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
         on(event: 'session/disposed', listener: (session: { id: string }) => void, opts?: { global?: boolean }): () => void
       }
       offEnd = events.on('session/event', (session, event) => {
-        if (event.type === 'turn/end') adapter.finishConversation(String(session.id))
+        if (event.type === 'turn/end') void adapter.drainRetiredConversation(String(session.id)).finally(drainIfIdle)
       }, { global: true })
-      offDisposed = events.on('session/disposed', session => adapter.finishConversation(String(session.id)), { global: true })
+      offDisposed = events.on('session/disposed', session => {
+        void adapter.drainRetiredConversation(String(session.id)).finally(drainIfIdle)
+      }, { global: true })
       offRoot = root.effect(() => () => old.close(true), 'antigravity-acp: retired drain')
     } catch (error) {
       offEnd?.()
@@ -473,11 +521,11 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       log.warn('antigravity-acp: 根作用域不可用，退回立即清理', error)
       return disposeNow(true)
     }
-    // A failed or non-compatible replacement must not keep the retired fiber alive forever.
-    deadline = setTimeout(() => { void old.close() }, config.promptTimeoutMs ?? 1_800_000)
-    deadline.unref?.()
+    adapter.setRetiredHooks({ onActivity: touchDeadline, onIdle: drainIfIdle })
+    touchDeadline()
     retiredForDrain = true
     reload.retired.add(old)
     adapter.retire('插件受管升级，旧实例进入挂起回合移交')
+    drainIfIdle()
   }, 'antigravity-acp: lifecycle teardown')
 }

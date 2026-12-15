@@ -380,6 +380,19 @@ export class PromptTurn {
     this.#fail({ code: AGY_TURN_ERROR.ABORTED, message: reason })
   }
 
+  /**
+   * [dsh-bundle-antigravity-acp 2026-12-15 -06:00] 现象：旧 adapter 卸载时调用 `turn.abort('adapter 已卸载')`
+   * 会把 `#aborted` 置为 true 并输出 `reason: { kind: 'aborted', failure: { code: 'AGY_ABORTED' } }`，
+   * 即使调用方 `AbortSignal` 并未取消，仍使上游编排器/重试层跳过 pre-output 错误恢复并把活跃 Goal 置为 disarmed。
+   * 证据：Turn 155 Step 466 在 `09:42:36.447Z` 以 `AGY_ABORTED` / `adapter 已卸载`（`modelReason: "aborted"`）
+   * 失败。选择：新增 `failUnload`，仅在未收到用户取消时以 `kind: 'error'` + `AGY_LINK_CLOSED` 结束，与真正用户取消解耦。
+   * 验证：`.local/agy-hotreload-regression-261215.mjs`。
+   */
+  failUnload(reason = 'Antigravity ACP adapter 已卸载'): void {
+    if (this.#terminated) return
+    this.#fail({ code: 'AGY_LINK_CLOSED', message: reason })
+  }
+
   async nextChunk(): Promise<StreamChunk | undefined> {
     for (;;) {
       const chunk = this.#queue.shift()
