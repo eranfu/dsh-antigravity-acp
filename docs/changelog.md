@@ -4,6 +4,12 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.20-team.12 · 2026-12-15
+
+- **修复：最新 ~138 KB `runtime-context` 软上限优先节选、历史/末步超大 `tool-call` 参数压缩、热会话增量续轮（`buildDeltaPrompt`）150 KB 预算保护、超长/多条排队 `<dsh-current-request>` 与压缩后步内交接续做闭环**（[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/session-reuse.ts](../src/session/session-reuse.ts)、[src/session/message-source.ts](../src/session/message-source.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：
+  - 原因：(1) 当最新 `runtime-context` 快照自身高达 ~138 KB、叠加 `agent-instructions`（~25 KB）与固定头即超过 150 KB 时，若先丢弃本轮早期步骤、压扁末步工具输出与压缩摘要再缩减 `runtime-context`，会在本轮长回合冷重放中清空全部前序步骤并将末步输出与摘要压至极小地板；同时仅含 `[reasoning, tool-call]` 且携带数十至上百 KB 参数的 `assistant` 消息无法通过纯文本截断瘦身；(2) 热会话复用路径（`buildDeltaPrompt`）与免重放压缩增量（`buildCompactionDeltaPrompt`）未受 150 KB 预算约束，单次增量同时刷新 ~138 KB `runtime-context`、`agent-instructions` 与用户消息（~184 KB）时仍撞上 `agy acp` ~178 KB `USER_INPUT` 尾部截断，切掉末尾用户指令并导致模型回复「只有之前对话/上下文，没有新的指令」；(3) 用户单条粘贴 >100 KB 日志会使 `<dsh-current-request>` 单独占满 `fixedBytes`，上一条 `assistant` 之后连续排队多条补充任务输入时仅提取最后一条，压缩后经历一步已闭合 `assistant` 并由 `ptc-mode` / `orchestrator-handoff` / `developer` 续推下一步时 `isCompactionMidTurnContinuation` 返回 `false`，以及 `tool-registry` 与 `form: 'context'` 未纳入被动宿主上下文排除集。
+  - 现在：(1) 在保留 `1.3.20-team.11` 全前缀去重、`baseline: false` 子目录增量指令保护与原子配对省略的基础上，先将超大最新 `runtime-context` 头尾节选至软上限（`>= 48 KB`），再剥离较早步骤 `assistant` 的内部 `reasoning` 并对超长 `tool-call.arguments` 生成合法 JSON 摘要预览，从而保住本轮近期步骤、末步工具输出与压缩摘要，并精确计入卸载图片占位文本字节；(2) `buildDeltaPrompt`（先静默去重同批旧快照/旧基线指令/旧时间块）与 `buildCompactionDeltaPrompt` 统一纳入 150 KB 预算保护；(3) `currentRequestBlock` 合并最后一条 `assistant` 之后的全部排队任务输入并对 >16 KB 正文做 UTF-8 码点安全头尾节选，放行压缩后由 `ptc-mode` / `orchestrator-handoff` / `developer` 驱动的中途续接（严格保留空闲完成态、未决调用与孤立工具回包返回 `undefined` 的负例边界）；(4) 将 `tool-registry` 与 `form: 'context'` 并入被动上下文排除集。
+
 ## 1.3.20-team.11 · 2026-12-15
 
 - **修复：单轮多步冷重放冲破 150 KB 预算撞上 `agy acp` 尾部静默截断、阶段 1 快照/指令去重区间受限及末批多条大体积工具输出兜底**（[src/session/transcript.ts](../src/session/transcript.ts)）：

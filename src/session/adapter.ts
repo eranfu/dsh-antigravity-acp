@@ -1227,7 +1227,15 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         const baseOffset = deltaStartIndex ?? live.sentCount
         const skipToolResults = shouldSkipToolResultsForRecord(options.messages, baseOffset, live.cancelled, live.outputHash)
         const delta = incrementalMessages(options.messages, baseOffset, { skipToolResults })
-        promptContent = await buildDeltaPrompt(delta, imageOpts)
+        promptContent = await buildDeltaPrompt(delta, {
+          ...imageOpts,
+          onBudget: (report) => {
+            this.#options.log?.warn(
+              `antigravity-acp: 增量续轮超出字节预算 ${report.originalBytes}B → ${report.finalBytes}B，`
+              + `省略工具结果 ${report.elidedToolResults} 条、冗余消息 ${report.droppedMessages} 条`,
+            )
+          },
+        })
       } else if (ephemeralForked) {
         promptContent = await buildCompactionDeltaPrompt(options.messages, {
           ...imageOpts,

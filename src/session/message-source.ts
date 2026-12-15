@@ -16,9 +16,20 @@ const DIRECT_REQUEST_SOURCE_KINDS = new Set([
   'remote-hub-local-accept',
 ])
 
+const NON_DIRECT_REQUEST_FORMS = new Set([
+  'instructions',
+  'catalog',
+  'snapshot',
+  'notice',
+  'recall',
+  'context',
+])
+
 /** 真实请求（含 `/goal` 自动续轮、自动恢复、协作建房与定时/IM/Webhook 请求）开启新轮次；宿主上下文通知不改变当前请求归属。 */
 export function isDirectUserRequest(message: RequestMessage): boolean {
   if (message.role !== 'user') return false
-  const source = (message as { readonly source?: { readonly kind?: unknown } }).source
-  return source === undefined || (typeof source.kind === 'string' && DIRECT_REQUEST_SOURCE_KINDS.has(source.kind))
+  const source = (message as { readonly source?: { readonly kind?: unknown; readonly form?: unknown } }).source
+  if (source === undefined) return true
+  if (typeof source.form === 'string' && NON_DIRECT_REQUEST_FORMS.has(source.form)) return false
+  return typeof source.kind === 'string' && DIRECT_REQUEST_SOURCE_KINDS.has(source.kind)
 }

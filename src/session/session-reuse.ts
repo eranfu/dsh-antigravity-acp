@@ -77,8 +77,17 @@ const HOST_CONTEXT_FORMS = new Set<string>([
   'snapshot',
   'notice',
   'recall',
+  'context',
 ])
 
+// [dsh-bundle-antigravity-acp 2026-12-14 -06:00] 现象：工具目录变更注入（`tool-registry`）与
+// `agent-message` 被动上下文形态（`form: 'context'`，区别于真实派工 `form: 'relay'`）若落入已闭合
+// `assistant` 消息之后，会被误判为可唤醒新一轮的驱动事件或真实任务输入，进而伪造 `<dsh-current-request>`。
+// 证据与触发条件：对照 `@deepseek-ai/dsh-llm` `MessageSourceMap` 全部 `form` 枚举与宿主 `createUserMessage`
+// 生产方。为什么需要/选择：将 `context` 并入 `HOST_CONTEXT_FORMS` 与 `PASSIVE_CONTEXT_FORMS`，并将
+// `tool-registry` 并入 `PASSIVE_CONTEXT_SOURCE_KINDS`，确保被动上下文绝不触发新一轮请求块，同时保留
+// `form: 'relay'` 派工与 `form: 'notice'` 异步完成事件（`subagent-settled`、`tool-jobs`、`webhook` 等）的原语义。
+// 验证：临时 `.local` 回归探针覆盖 `tool-registry`、`agent-message(context/relay)` 与异步唤醒集合。
 const PASSIVE_CONTEXT_SOURCE_KINDS = new Set<string>([
   'compact-checkpoint',
   'compaction/summary',
@@ -89,6 +98,7 @@ const PASSIVE_CONTEXT_SOURCE_KINDS = new Set<string>([
   'user-approval',
   'working-directory',
   'repeat-tool-reminder',
+  'tool-registry',
 ])
 
 const PASSIVE_CONTEXT_FORMS = new Set<string>([
@@ -96,6 +106,7 @@ const PASSIVE_CONTEXT_FORMS = new Set<string>([
   'catalog',
   'snapshot',
   'recall',
+  'context',
 ])
 
 /**
