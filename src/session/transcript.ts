@@ -1227,6 +1227,8 @@ const SUMMARY_EXCERPT_MARKER = '\n\n[... DSH 冷重放字节预算：摘要/请�
 const GENERIC_EXCERPT_MARKER = '\n\n[... DSH 冷重放字节预算：长上下文中段已节选，保留头尾关键约束与状态 ...]\n\n'
 const TOOL_OUTPUT_EXCERPT_MARKER = '\n\n[... DSH 冷重放字节预算：工具输出中段已节选，保留头尾关键输出；切勿借此重放已完成或带副作用的操作 ...]\n\n'
 const MIN_EXCERPT_ENCODED_BYTES = 1_024
+const SYSTEM_MESSAGE_SOFT_CAP_BYTES = 48_000
+const SYSTEM_MESSAGE_MIN_CAP_BYTES = 16_000
 const RUNTIME_SNAPSHOT_SOFT_CAP_BYTES = 48_000
 const RUNTIME_SNAPSHOT_MIN_CAP_BYTES = 12_000
 const LATEST_REQUEST_SOFT_CAP_BYTES = 24_000
@@ -1675,10 +1677,10 @@ function compactAssistantMessage(
  * 1. 优先省略已被后续同类块替换的旧运行环境快照、旧 `agent-instructions` 与旧 `time-context`；
  * 2. 将当前请求之前及本轮较早批次的工具结果替换为防重放省略标记；
  * 3. 省略当前请求之前的非保护中间步骤（保留 `system`、实质任务输入、`compact-checkpoint`、最新指令与最新环境快照）；
- * 4. 压缩本轮区间（`>= latestIndex`）超预算中间负载：头尾节选超大最新 `runtime-context`、剥离较早步骤 `assistant` 的
- *    `reasoning`/超大工具参数、成对省略本轮最旧已结算 `assistant + tool` 步骤（保护最新活跃批次），并节选超大当前请求原消息；
- * 5. 仍超出则对当前请求之前的受保护消息先头尾节选、再按最旧回退省略；
- * 6. 最终硬上限安全网：按当前最大非 `system` 消息优先头尾节选（含超大末步工具输出），极端超限下兜底收敛至 `<= budget`。
+ * 4. 压缩本轮区间（`>= latestIndex`）与超大 `system`（如 PTC 全量 SDK 类型声明）：剥离较早步骤 `assistant` 的 `reasoning`/超大工具参数、
+ *    软上限节选超大末步工具回包、成对省略本轮陈旧已结算 `assistant + tool` 步骤，并对超大 `system` 与最新 `runtime-context` 做软上限头尾/分区节选；
+ * 5. 仍超出则对当前请求之前的受保护历史任务消息先头尾节选、再按最旧回退省略；
+ * 6. 最终硬上限安全网：含 `system` 在内按当前最大消息公平比例收敛（守住 `# 团队规则`、`AGENTS.md`、压缩摘要与末步活跃工具输出地板），极端超限下兜底收敛至 `<= budget`。
  */
 interface BudgetCoreOutcome {
   readonly fitted: { messages: RequestMessage[]; report: FullPromptBudgetReport }
@@ -2084,7 +2086,21 @@ function fitMessagesToBudgetCore(
     }
   }
 
-  // Stage 4d: 按快照分区优先级对超大最新 runtime-context 做软上限节选（>=48KB），完整保住 continuation-anchor 与 # 团队规则 核心章节。
+  // Stage 4d: 先对超大 system 消息（如 PTC 模式 >130KB–180KB 的全量 SDK 类型声明）做头尾软上限节选（>=48KB，完整保留首尾核心系统与格式指令），
+  // 防止超大 system 独占 150KB 预算并在后续阶段把 # 团队规则（newestSnapshot）、AGENTS.md、压缩摘要及末步活跃工具输出全部挤空；
+  // 随后按快照分区优先级对超大最新 runtime-context 做软上限节选（>=48KB），完整保住 continuation-anchor 与 # 团队规则 核心章节。
+  if (overBudget()) {
+    for (let index = 0; index < working.length && overBudget(); index += 1) {
+      const message = working[index]
+      if (!message || message.role !== 'system') continue
+      const curSize = workingSizes[index] ?? 0
+      if (curSize > SYSTEM_MESSAGE_SOFT_CAP_BYTES) {
+        const target = Math.max(SYSTEM_MESSAGE_SOFT_CAP_BYTES, curSize - neededBytes())
+        const excerpted = excerptMessageTextBlocksToMaxBytes(messages[index]!, target, GENERIC_EXCERPT_MARKER)
+        if (excerpted) replace(index, excerpted)
+      }
+    }
+  }
   if (overBudget() && newestSnapshot >= 0 && working[newestSnapshot]) {
     const curSize = workingSizes[newestSnapshot] ?? 0
     if (curSize > RUNTIME_SNAPSHOT_SOFT_CAP_BYTES) {
@@ -2151,7 +2167,8 @@ function fitMessagesToBudgetCore(
     )
   }
 
-  // Stage 6b: 按当前最大非 system 消息公平逐步收敛（newestSnapshot 全程使用分区感知的 excerptRuntimeSnapshotToMaxBytes，优先守住 >=12KB 地板直至其它大块同步收敛）。
+  // Stage 6b: 按当前最大消息（含超大 system）公平逐步收敛（system 优先守住 >=16KB 地板、newestSnapshot 全程使用分区感知的
+  // excerptRuntimeSnapshotToMaxBytes 优先守住 >=12KB 地板，直至其它大块同步收敛）。
   const unshrinkable = new Set<number>()
   const maxShrinkPasses = working.length * 10 + 20
   for (let pass = 0; pass < maxShrinkPasses && overBudget(); pass += 1) {
@@ -2159,7 +2176,7 @@ function fitMessagesToBudgetCore(
     let largestSize = MIN_EXCERPT_ENCODED_BYTES
     for (let index = 0; index < working.length; index += 1) {
       const candidate = working[index]
-      if (!candidate || candidate.role === 'system' || unshrinkable.has(index)) continue
+      if (!candidate || unshrinkable.has(index)) continue
       const size = workingSizes[index] ?? 0
       if (size > largestSize) {
         largestSize = size
@@ -2172,9 +2189,12 @@ function fitMessagesToBudgetCore(
     const origMsg = messages[largestIdx]!
     const curSize = workingSizes[largestIdx] ?? 0
     const isSnap = largestIdx === newestSnapshot || isRuntimeSnapshot(origMsg)
+    const isSys = targetMsg.role === 'system'
     const floorBytes = isSnap && curSize > RUNTIME_SNAPSHOT_MIN_CAP_BYTES + 512
       ? RUNTIME_SNAPSHOT_MIN_CAP_BYTES
-      : MIN_EXCERPT_ENCODED_BYTES
+      : isSys && curSize > SYSTEM_MESSAGE_MIN_CAP_BYTES + 512
+        ? SYSTEM_MESSAGE_MIN_CAP_BYTES
+        : MIN_EXCERPT_ENCODED_BYTES
     const targetBytes = Math.max(
       floorBytes,
       Math.max(Math.floor(curSize * 0.55), curSize - neededBytes()),
@@ -2188,6 +2208,9 @@ function fitMessagesToBudgetCore(
     } else if (isSnap) {
       const excerpted = excerptRuntimeSnapshotToMaxBytes(origMsg, targetBytes)
       if (excerpted) shrunk = replace(largestIdx, excerpted)
+    } else if (isSys) {
+      const excerpted = excerptMessageTextBlocksToMaxBytes(origMsg, targetBytes, GENERIC_EXCERPT_MARKER)
+      if (excerpted) shrunk = replace(largestIdx, excerpted)
     } else {
       const baseMarker = targetMsg.role === 'tool'
         ? TOOL_OUTPUT_EXCERPT_MARKER
@@ -2198,7 +2221,7 @@ function fitMessagesToBudgetCore(
         shrunk = replace(largestIdx, excerpted)
         if (shrunk) excerptedSpecs.set(largestIdx, { targetMaxBytes: targetBytes, baseMarker })
       }
-      if (!shrunk && targetMsg.role === 'tool' && targetBytes <= MIN_EXCERPT_ENCODED_BYTES + 512) {
+      if (!shrunk && targetMsg.role === 'tool' && (finalAssistantIndex < 0 || largestIdx < finalAssistantIndex) && targetBytes <= MIN_EXCERPT_ENCODED_BYTES + 512) {
         shrunk = replace(largestIdx, elidedToolMessage(largestIdx, origMsg, sizes[largestIdx] ?? curSize, toolCallMeta, spillCtx))
         if (shrunk) {
           excerptedSpecs.delete(largestIdx)
@@ -2216,14 +2239,22 @@ function fitMessagesToBudgetCore(
           Math.max(MIN_EXCERPT_ENCODED_BYTES, Math.max(Math.floor(curSize * 0.55), curSize - neededBytes())),
         )
         if (tighter && replace(largestIdx, tighter)) continue
+      } else if (isSys && floorBytes > MIN_EXCERPT_ENCODED_BYTES) {
+        const tighter = excerptMessageTextBlocksToMaxBytes(
+          origMsg,
+          Math.max(MIN_EXCERPT_ENCODED_BYTES, Math.max(Math.floor(curSize * 0.55), curSize - neededBytes())),
+          GENERIC_EXCERPT_MARKER,
+        )
+        if (tighter && replace(largestIdx, tighter)) continue
       }
       unshrinkable.add(largestIdx)
     }
   }
 
-  // Stage 6c: 极端小预算硬上限兜底（严格保持 assistant + tool 成对不变量，绝不拆散配对或产生孤立 tool）。
+  // Stage 6c: 极端小预算硬上限兜底（先收紧较早步骤与 system，最后才触碰末步活跃工具输出与受保护锚点；严格保持 assistant + tool 成对不变量）。
   if (overBudget()) {
     for (let index = 0; index < working.length && overBudget(); index += 1) {
+      if (finalAssistantIndex >= 0 && index >= finalAssistantIndex) continue
       const msg = working[index]
       if (!msg) continue
       if (msg.role === 'assistant') {
@@ -2260,6 +2291,32 @@ function fitMessagesToBudgetCore(
       for (const toolIdx of linked) drop(toolIdx)
     }
   }
+  for (let index = 0; index < working.length && overBudget(); index += 1) {
+    const message = working[index]
+    if (!message || message.role !== 'system') continue
+    const curSize = workingSizes[index] ?? 0
+    const target = Math.max(MIN_EXCERPT_ENCODED_BYTES, curSize - neededBytes())
+    const excerpted = excerptMessageTextBlocksToMaxBytes(messages[index]!, target, GENERIC_EXCERPT_MARKER)
+    if (excerpted) replace(index, excerpted)
+  }
+  if (overBudget() && finalAssistantIndex >= 0) {
+    for (let index = finalAssistantIndex; index < working.length && overBudget(); index += 1) {
+      const msg = working[index]
+      if (!msg) continue
+      if (msg.role === 'assistant') {
+        replace(index, compactAssistantMessage(msg, 96, 192))
+      } else if (msg.role === 'tool') {
+        const origMsg = messages[index]!
+        if (replace(index, elidedToolMessage(index, origMsg, sizes[index] ?? workingSizes[index] ?? 0, toolCallMeta, spillCtx))) {
+          excerptedSpecs.delete(index)
+          if (!elidedIndices.has(index)) {
+            elidedIndices.add(index)
+            report.elidedToolResults += 1
+          }
+        }
+      }
+    }
+  }
   if (overBudget()) {
     const fallbackAnchorOrder: number[] = []
     for (let index = 0; index < working.length; index += 1) {
@@ -2273,14 +2330,6 @@ function fitMessagesToBudgetCore(
       if (!overBudget()) break
       drop(idx)
     }
-  }
-  for (let index = 0; index < working.length && overBudget(); index += 1) {
-    const message = working[index]
-    if (!message || message.role !== 'system') continue
-    const curSize = workingSizes[index] ?? 0
-    const target = Math.max(MIN_EXCERPT_ENCODED_BYTES, curSize - neededBytes())
-    const excerpted = excerptMessageTextBlocksToMaxBytes(messages[index]!, target, GENERIC_EXCERPT_MARKER)
-    if (excerpted) replace(index, excerpted)
   }
 
   const droppedBeforeIndices = [...droppedBeforeSet].sort((a, b) => a - b)
@@ -2451,7 +2500,7 @@ async function fitMessagesWithOptionalSpill(
     const cur = estimateOutcome.working[idx]
     if (cur === orig) continue
     if (estimateOutcome.supersededIndices.has(idx)) continue
-    if (idx === estimateOutcome.newestSnapshot || isRuntimeSnapshot(orig)) continue
+    if (orig.role === 'system' || idx === estimateOutcome.newestSnapshot || isRuntimeSnapshot(orig)) continue
     if (orig.role === 'tool' && extractMessageSpillInfo(orig) !== undefined) continue
     if (orig.role === 'assistant' && cur !== undefined && !assistantLostSubstantiveContent(orig, cur)) continue
     spillIndices.push(idx)
