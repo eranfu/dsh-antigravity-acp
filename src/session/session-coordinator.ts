@@ -128,6 +128,7 @@ export interface EvaluatedRecord {
   turnMessageIds?: Record<string, string>
   cancelled?: boolean
   inFlight?: boolean
+  resetPending?: boolean
 }
 
 const MAX_TURN_MESSAGE_IDS = 64
@@ -179,6 +180,9 @@ export function evaluateRecordContinuity(
       return { ok: false, kind: 'unrecoverable', reason: '新增工具结果未与上一轮已交付输出中的调用一一匹配' }
     }
     return { ok: false, kind: 'reset-fresh', reason: '上一轮在途时进程中断或未正常收尾，按新会话继续（历史保留）' }
+  }
+  if (record.resetPending === true) {
+    return { ok: false, kind: 'reset-fresh', reason: '会话已标记待重建（上一轮重建未完成或远端会话已失效），按新会话继续（历史保留）' }
   }
   if (record.cwd !== cwd) {
     return { ok: false, kind: 'reset-fresh', reason: '会话工作目录已变化，按新会话继续（历史保留）' }
@@ -359,6 +363,9 @@ export function evaluateCompactionForkSource(
 ):
   | { ok: true; source: CompactionForkSource }
   | { ok: false; reason: string } {
+  if (record.resetPending === true) {
+    return { ok: false, reason: '源会话已标记待重建，跳过压缩分叉' }
+  }
   if (record.inFlight === true) {
     return { ok: false, reason: '源会话仍在途，跳过压缩分叉' }
   }
@@ -532,6 +539,39 @@ export class SessionCoordinator {
   }
 
   /**
+   * 丢弃内存句柄并将磁盘映射标记为 `resetPending: true`（不删除条目），
+   * 避免 `openNew()` 瞬态失败或 `-32002` 后发生进程重启 / 插件重载导致永久锁死（Issue #23）。
+   */
+  markResetPending(
+    key: string,
+    options?: {
+      live?: LiveSession
+      entry?: SessionMapEntry
+      allowFreshRetry?: boolean
+    },
+  ): void {
+    const live = options?.live ?? this.#live.get(key)
+    this.#live.delete(key)
+    this.#compactionPendingReset.delete(key)
+    if (options?.allowFreshRetry === true) this.#recoverableFreshResets.add(key)
+    else this.#recoverableFreshResets.delete(key)
+    if (!this.#store) return
+    const existing = options?.entry ?? this.#store.peek(key)
+    const base = existing ?? (live ? this.snapshotEntry(live) : undefined)
+    if (!base) return
+    this.#store.set(key, {
+      ...base,
+      resetPending: true,
+      updatedAt: Math.max(Date.now(), base.updatedAt),
+    })
+  }
+
+  /** 等待队列中的持久化写入落盘（供关键状态转换确保跨崩溃/重启不丢失）。 */
+  async flushStore(): Promise<void> {
+    await this.#store?.flush()
+  }
+
+  /**
    * 决定本轮聊天对指定 `key` 应走哪条路径。
    */
   async decide(input: {
@@ -577,16 +617,18 @@ export class SessionCoordinator {
         && live.accountRevision !== undefined
         && live.accountRevision !== currentAccountRevision
       ) {
-        this.drop(key, false)
+        this.markResetPending(key, { live })
+        await this.#store?.flush()
         return { kind: 'reset-fresh', reason: '当前账号已重新登录，按新会话继续（历史保留）' }
       }
       const check = evaluateRecordContinuity(live, options, this.#cwd, currentAccountId)
       if (!check.ok) {
-        // [antigravity-acp team 2026-12-09 -06:00] 只丢内存句柄、保留磁盘映射：reset-fresh 会在随后重建新
-        // ACP 会话，若重建失败（真实观测：`session/new` 超时），删掉的映射无法重建，该对话从此只能
-        // 报 `AGY_SESSION_UNRECOVERABLE（没有可用的会话映射）`。
-        // 证据与取舍见下面「缺少会话映射，按新会话重建」的注释。
-        if (check.kind === 'reset-fresh') this.drop(key, false)
+        // [antigravity-acp team 2026-12-09 -06:00] 仅 reset-fresh 放弃旧句柄并写盘标记待重建（保留占位而非删空，
+        // 防止重建失败叠加重启后锁死）；unrecoverable 仅拒绝本次异常请求，绝不顺手清空原本有效的会话映射。
+        if (check.kind === 'reset-fresh') {
+          this.markResetPending(key, { live })
+          await this.#store?.flush()
+        }
         return { kind: check.kind, reason: check.reason }
       }
       const linkAlive = !live.link.closed
@@ -696,11 +738,12 @@ export class SessionCoordinator {
     }
     const check = evaluateRecordContinuity(entry, options, this.#cwd, currentAccountId)
     if (!check.ok) {
-      // [antigravity-acp team 2026-12-09 -06:00] 现象/证据/动机同下面对内存句柄的处理：reset-fresh 的每个
-      // 触发条件（inFlight、异常中断、cwd/账号/系统提示变化、指纹升级、压缩点）都是**黏性**的，重建成功前
-      // 每次重算都会再次得到同一个 reset-fresh；所以保留映射不会让错误决策变久，却能在重建失败后重来。
-      // 选择：这里只保留映射、不删除；映射真正被替换是新会话登记并落盘那一刻（markInFlightBeforePrompt /
-      // advance → persist）。
+      // [antigravity-acp team 2026-12-09 -06:00] 保留磁盘映射并按上游 #23 标记 resetPending: true，
+      // 既不提前删盘导致重启后无映射锁死，也让下次重建直接走 reset-fresh 自愈。
+      if (check.kind === 'reset-fresh' && entry.resetPending !== true) {
+        this.markResetPending(key, { entry })
+        await this.#store?.flush()
+      }
       return { kind: check.kind, reason: check.reason }
     }
     if (check.deltaStartIndex !== undefined) {

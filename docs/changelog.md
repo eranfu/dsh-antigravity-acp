@@ -4,6 +4,10 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.23-team.1 · 2026-12-15
+
+- **真实合并上游 `1.3.21`–`1.3.23`（DSH `0.2.x` 兼容线最高版）**：合入上游 `agy 1.5.30` CLI 设置隔离（`--cli_dir_name dsh-bridge`）、`resetPending: true` 跨重启防死锁占位（#23）、512K 上下文窗口封顶（#22）、`showComposerQuota` 热更新开关（PR #24）及 `classifyUpstreamErrorNotice` 补充额度/过载分类（#21）；同时保留团队全量改动（含 `1.3.20-team.16` 及之前冷重放 `spillStore` 与 PTC 系统消息软上限、无常驻测试、移除 `usesTools` 双稳定 MCP 入口、与 `@local/dsh-codex-accounts` 协同的 `AGY_UPSTREAM_ERROR_NOTICE` 额度横幅透传，以及 `inFlight` 伪造工具结果校验优先于 `resetPending`）。
+
 ## 1.3.20-team.15 · 2026-12-15
 
 - **修复：冷重放原落盘路径剥离含 `offset/limit` 斜杠的检索尾句，并修正 `cold-replay-history.txt` 1-based 行号目录首尾偏移**（[src/session/transcript.ts](../src/session/transcript.ts)）：
@@ -98,6 +102,35 @@
 
 - 合并上游 #19 的挂起回合清理。保留团队账号隔离及工具调用 ID 校验：正常迟到的结果可续接，提前结束的回合按新会话恢复。
 - 修正未显式指定账号修订号时，把同一账号误判为切换的问题。已交付的工具结果交回原回合；后续自动恢复不能再派发宿主工具。
+
+## 1.3.23 · 2026-12-13（适配 `agy 1.5.30` 权限设置隔离、修复 #23 跨重启 `AGY_SESSION_UNRECOVERABLE` 锁死并合入 PR #24）
+
+- **安全与兼容（`agy 1.5.30`）：通过 `--cli_dir_name dsh-bridge` 隔离 CLI 设置，阻断 `permissions` / `toolPermission` 绕过桥工具权限闸门**（[src/runtime/isolated-cli-settings.ts](../src/runtime/isolated-cli-settings.ts)、[src/runtime/binary.ts](../src/runtime/binary.ts)、[src/runtime/acp-runtime.ts](../src/runtime/acp-runtime.ts)）：
+  - 真机实测确认 `agy 1.5.30` 修复 `agy acp` 忽略 `settings.json` 的 `permissions` 规则后，用户 `permissions.allow`（如 `mcp(...)`）与 `toolPermission: "always-proceed"` 均可跳过 `session/request_permission` 绕过插件桥工具闸门，`permissions.deny` 则静默拦截桥工具；
+  - 新增 `ensureIsolatedCliSettings()`：以只读方式读取用户 `settings.json`，剔除 `permissions` 与 `toolPermission` 并保留其余字段（`trustedWorkspaces`、`customModels`、`auth` 等），原子写入 `<appDataDir>/dsh-bridge/settings.json`（不修改用户原文件）；启动时下发 `--cli_dir_name dsh-bridge`（遵循隔离账号 `--gemini-dir`/`--app-data-dir` 后者胜出语义），写入失败即 fail-closed 阻断启动；登记 [docs/claims.md](../docs/claims.md) #64。
+- **修复：为全部 `reset-fresh` 与 `-32002` 路径落盘 `resetPending: true` 占位，消除瞬态失败叠加重启后的永久 `AGY_SESSION_UNRECOVERABLE` 死锁（#23）**（[src/session/session-store.ts](../src/session/session-store.ts)、[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/session-lifecycle.ts](../src/session/session-lifecycle.ts)）：
+  - `SessionMapEntry` 新增向后兼容可选字段 `resetPending?: boolean`（维持 `format: 3`），`SessionCoordinator` 新增 `markResetPending()` 与 `flushStore()`，替换 `decide()`、`set_config_option(-32002)`、`onTerminate(-32002)`、`buildFullPrompt()` 失败及 `session/resume(-32002)` 等全部 8 处提前删盘路径；
+  - `evaluateRecordContinuity()` 命中 `resetPending: true` 直接走 `reset-fresh` 自愈，`evaluateCompactionForkSource()` 与分叉父会话检查自动跳过该标记，直至后续 `openNew()` 成功并推进回合后覆写清除。
+- **新增（PR #24，感谢 `@Rutarosha`）：`showComposerQuota` 热更新开关与防竞态加固**（[src/settings.ts](../src/settings.ts)、[src/client/quota-view.tsx](../src/client/quota-view.tsx)、[src/client/remote.ts](../src/client/remote.ts)、[src/client/settings/AdvancedTab.tsx](../src/client/settings/AdvancedTab.tsx)、[src/client/settings/SettingsCard.tsx](../src/client/settings/SettingsCard.tsx)、[docs/configuration.md](../docs/configuration.md)）：
+  - 新增 `showComposerQuota`（默认 `true`，加入 `LIVE_SETTING_KEYS`），关闭后隐藏对话输入框右侧额度药丸并停止其 5 分钟后台轮询，不影响设置页账号卡片与外部插件读取额度；
+  - 为 `AgYQuotaPill` 的 `syncFromSettings()` 补齐递增 `syncSeq` 保护，防止乱序返回的老 `settings.describe()` 响应回写覆盖更新的开关状态。
+- **验证**：[tests/runtime-proxy-env.test.ts](../tests/runtime-proxy-env.test.ts)、[tests/session-core.test.ts](../tests/session-core.test.ts)、[tests/client-bundle.test.ts](../tests/client-bundle.test.ts) 与 [tests/settings-and-shared.test.ts](../tests/settings-and-shared.test.ts) 补齐全部回归单测；`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 226/226）、`agy 1.5.30` 真机 E2E 矩阵与 `real-restart-resume` 全绿通过。
+
+## 1.3.22 · 2026-12-12（修复 #22：对外上报上下文窗口对齐 `agy acp` 实测 512K 红线）
+
+- **优化：将上报给 DSH 的模型上下文窗口按 `agy acp` 实际 `512,000` 上限封顶（#22）**（[src/session/catalog-store.ts](../src/session/catalog-store.ts)）：
+  - 鉴于 `agy acp`（实测至 `1.5.29`）对标称 1M 的 Gemini 内部固定在 `512,000` 触发静默 `CORTEX_STEP_TYPE_CHECKPOINT` 重置且不认 `AGY_CLI_AUTO_COMPACT_OVERRIDE`，在 `CatalogStore.resolveModel()` 对外上报 `context.contextWindow` 时直接按 `AGY_ACP_EFFECTIVE_MAX_CONTEXT_WINDOW = 512_000` 封顶（同步更新 Gemini 兜底默认值为 `512_000`）；
+  - 不影响 Claude 200K / 128K 等较小窗口模型，同时 `catalog.json` 仍保留上游原始观测值以便未来上游放开 1M 限制时一键恢复；零额外配置负担，使 DSH 上下文水位与自动压缩（含 `session/fork` 压缩路径）开箱即对齐真实 512K 红线。
+- **验证**：更新 [docs/claims.md](../docs/claims.md) #46 与 [tests/session-core.test.ts](../tests/session-core.test.ts) 回归单测；`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 219/219）全绿通过。
+
+## 1.3.21 · 2026-12-12（修复 #21：全面拦截 `Individual quota reached` 等额度耗尽通告返回标准 `QUOTA` 码并补齐 DSH `/goal` 来源适配）
+
+- **修复：全面拦截 `agy acp` 额度耗尽/过载通告并对齐 DSH 标准 `QUOTA` 错误码（#21）**（[src/session/turn-runner.ts](../src/session/turn-runner.ts)）：
+  - 反汇编 `agy 1.5.29` 的 `cli/acp/server.(*Server).sendStepUpdatesForGen` 确认其将所有可见 `ERROR_MESSAGE` step 格式化为 `\n⚠ %s\n` 普通文本并以 `stopReason: "end_turn"` 结束；此前插件仅匹配 `5-hour usage limit reached`，漏判 `Individual quota reached` 导致返回 `finish.reason.kind === 'stop'`，致使 DSH `/goal` 在额度耗尽后无法触发 `agent/error` 停机、在数分钟内高频空转近 200 次触发上游反滥用风控；
+  - 新增 `classifyUpstreamErrorNotice()`，统一识别 `Individual quota reached`、`5-hour (third-party) usage limit reached`、`Quota/Usage limit reached`、`You have exhausted your quota`、`Out of AI credits`、`Organization prepaid AI credits`、`RESOURCE_EXHAUSTED (code 429): quota` 及泛化单行 `⚠` 额度/积分耗尽通告，统一失败并返回 DSH 标准 `QUOTA` 码（不在 `DEFAULT_RETRYABLE_CODES` 中，既不盲目重试又立即经 `agent/error` disarm `/goal`）；同步拦截高流量过载单行 `⚠` 通告，保留多行回复与含工具调用步骤防误伤守卫。
+- **适配：将 DSH `/goal` 续轮来源纳入 `DIRECT_REQUEST_SOURCE_KINDS`（#21）**（[src/session/message-source.ts](../src/session/message-source.ts)）：
+  - 将 `'goal'` 加入 `DIRECT_REQUEST_SOURCE_KINDS`，使 `source.kind === 'goal'` 的续轮消息在 `ContinuationState.isHostContext()`、`incrementalMessages()`、`latestUserRequest()`、`fitMessagesToBudget()` 与 `hasMatchingLateToolResults()` 中与 `user`/`schedule`/`im`/`webhook` 一致处理。
+- **台账与验证**：登记 [docs/claims.md](../docs/claims.md) #63（`sendStepUpdatesForGen` `\n⚠ %s\n` 与 `agy` 内部实验性 `GoalStopHook` 反汇编实证）；[tests/tool-schema-and-refusal.test.ts](../tests/tool-schema-and-refusal.test.ts) 与 [tests/session-core.test.ts](../tests/session-core.test.ts) 补齐全部回归单测；`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 219/219）全绿通过。
 
 ## 1.3.20 · 2026-12-11（全仓深度回溯审计 P1/P2/P3 全量加固与适配 `antigravity-cli 1.5.29`）
 
