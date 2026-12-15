@@ -567,58 +567,192 @@ function isAgentInstructions(message: RequestMessage): boolean {
   return source.form === 'instructions' && source.kind !== 'skill-invocation'
 }
 
-const SUMMARY_EXCERPT_MARKER = '\n\n[... DSH 冷重放字节预算：摘要/请求中段已节选，保留头尾关键目标与最新进展 ...]\n\n'
-const MIN_EXCERPT_ENCODED_BYTES = 1_024
+function isBaselineAgentInstructions(message: RequestMessage): boolean {
+  if (!isAgentInstructions(message)) return false
+  const source = (message as { readonly source?: { readonly baseline?: unknown } }).source
+  return source?.baseline !== false
+}
 
-// [dsh-bundle-antigravity-acp 2026-12-14 -06:00] 现象：在装有团队规则与统一交互上下文的机器上，冷重放固定头 +
-// `system` + `agent-instructions` + `runtime-context` 已占约 134–137KB（剩余预算仅 13–16KB）；当 `compact-checkpoint`
-// 摘要约 20–30KB 时，`fitMessagesToBudget` 第 4 阶段直接 `drop(index)` 将整条压缩摘要删成 0 字节（模型报
-// “也可以先告诉我原始目标的上下文，那部分已被省略”）。
-// 选择：在第 4 阶段整条丢弃前，若剩余空间 `>= 1KB`，先按完整 Unicode 码点对纯文本 `compact-checkpoint` / 实质任务输入做
-// 60% 头部（Primary Request / 约束）+ 40% 尾部（最新进展 / 下一步）节选并精确校核 JSON 编码字节数；仅当剩余预算不足 1KB
-// 或该条之后仍需为更近消息腾空间时才整条省略，严格守住 150KB 硬上限。验证：临时回归覆盖 135KB 固定上下文 + 24KB 压缩摘要与极端超限兜底。
-function excerptTextMessageToMaxBytes(message: RequestMessage, targetMaxBytes: number): RequestMessage | undefined {
-  if (message.role !== 'user' || targetMaxBytes < MIN_EXCERPT_ENCODED_BYTES) return undefined
-  if (!isCompactionSummary(message) && !isSubstantiveTaskInput(message)) return undefined
-  if (message.content.length === 0 || !message.content.every((block) => block.type === 'text')) return undefined
+function buildMidTurnOmissionMarker(stepCount: number, messageCount: number): RequestMessage {
+  const text = stepCount > 0
+    ? `[DSH 冷重放字节预算：此处已省略本轮较早的 ${stepCount} 个已完成步骤（共 ${messageCount} 条消息），仅保留本轮近期步骤与最新工具结果。切勿重复执行已完成或带副作用的操作；如仅需核对较早步骤输出，请使用只读会话历史或只读查看工具确认。]`
+    : `[DSH 冷重放字节预算：此处已省略本轮 ${messageCount} 条已被后续最新快照或指令取代的较早环境上下文消息。]`
+  return {
+    role: 'user',
+    content: [{ type: 'text', text }],
+  } as unknown as RequestMessage
+}
+
+const MIN_TRUNCATED_ENCODED_BYTES = 640
+
+// [dsh-bundle-antigravity-acp 2026-12-14 -06:00] 现象：
+// 1) 单轮多步长回合（例如单轮执行 128–368 步后切号冷重放）在固定头 + 团队规则快照（`runtime-context` `snapshot`
+//    约 85KB）+ `AGENTS.md`（`agent-instructions` 约 28KB）已占约 135–145KB 时，`fitMessagesToBudget` 此前仅整条删除
+//    `< latestIndex` 的历史消息，对 `(latestIndex, finalAssistantIndex)` 只把 `tool` 缩写为 ~250B 而从不省略本轮早期已结算步骤，
+//    导致单轮百步即膨胀至 250–350KB 冲破 150KB 预算，直接撞上 `agy acp` 约 178KB 尾部静默截断（切掉末尾最新工具结果与
+//    `<dsh-current-request>`）；且因 `overBudget()` 恒为 `true`，末尾 `< latestIndex` 兜底循环误将受保护的 `compact-checkpoint`
+//    压缩摘要、实质用户任务、团队规则 `runtime-context` 快照与最新 `agent-instructions` 全部删光后总字节数仍远超 178KB。
+// 2) 阶段 1 去重旧 `runtime-context` 快照与旧 `agent-instructions` 被 `Math.min(..., lastAssistant)` 截断，当最新快照或指令位于
+//    `lastAssistant` 之后时无法清掉前序旧块；且子目录增量 `agent-instructions`（`source.baseline === false`）会被误当成根基线取代
+//    `baseline: true` 的完整 `AGENTS.md`，同时承载 `team-guidance.md` 的最新 `runtime-context` `snapshot` 未纳入阶段 3 受保护锚点。
+// 3) `finalAssistantIndex..end` 末批多条大体积工具输出（如并发 4 条 45KB 输出共 180KB）或单条超大历史/上下文载荷无头尾截断兜底，仍会冲破 150KB。
+// 证据与触发条件：真实长回合（300+ 步）切号冷重放与本机多步冷重放事件轨迹（实测事件中 `team-guidance.md` 位于 `runtime-context`
+// `snapshot` 而非 `agent-instructions`，且增量指令带 `baseline: false`），配合系统临时目录 8 组区分性回归探针在 1.3.20-team.10 基线 0/8 复现。
+// 为什么需要与方案选择：
+// - 阶段 1 去重覆盖 `< newestSnapshot` 与 `< protectedInstructionsIndex` 全前缀，区分 `baseline !== false` 完整基线与子目录增量指令；
+// - 阶段 3 保护 `system`、压缩摘要、实质任务、最新 `runtime-context` 快照（团队规则）与受保护 `agent-instructions`；先原子化删除
+//   `< turnStartIndex` 已结算非受保护步骤（杜绝预算边界落在多工具步骤中间产生孤立 `tool`），再在牺牲任何受保护锚点之前，于
+//   `(turnStartIndex, finalAssistantIndex)` 按从旧到新整组省略已完整闭环的步骤组（前序非受保护宿主增量 + `assistant` + 对应 `tool` +
+//   步间增量，绝不触碰或拆散任何含未结算 `tool-call` 的步骤），插入本轮早期步骤省略标记并尽量保留靠近 `finalAssistantIndex` 的最近步骤；
+// - 阶段 4 仍超预算时，按分层比例水填充对末批超大 `tool` 输出、超大历史请求与超大锚点做完整 Unicode 码点头尾截断并附原始/截断字节提示，
+//   确保常规请求总 UTF-8 字节严格 `<= 150_000` 并完整保住末尾 `<dsh-current-request>`。
+// 验证：系统临时目录 8 组区分性回归（145KB 固定块+单轮 350 步、高固定块+摘要保头保尾、阶段 1 全区间去重与 `baseline: false` 保护、
+// 未结算单/半并行 `tool-call` 完整性、末批 4x45KB 工具输出头尾截断、165KB 单条历史/快照截断、压缩后无新用户输入 350 步续轮、`< latestIndex`
+// 多工具原子配对）全部通过，并跑通 `npm run check`（Windows/macOS 共用纯 TS/Node 路径）。
+function truncateMessagePayloadToMaxBytes(
+  message: RequestMessage,
+  originalBytes: number,
+  targetMaxBytes: number,
+  minFloorBytes = MIN_TRUNCATED_ENCODED_BYTES,
+): RequestMessage | undefined {
+  if (targetMaxBytes < minFloorBytes) {
+    if (message.role === 'tool' && message.content.every((block) => block.type === 'text')) {
+      const elided = elidedToolMessage(message, originalBytes)
+      return utf8Bytes(encodeMessage(elided)) <= targetMaxBytes ? elided : undefined
+    }
+    return undefined
+  }
+
+  if (message.role === 'assistant') {
+    const reasoningBlocks = message.content.filter(
+      (block): block is Extract<DshContentBlock, { type: 'reasoning' }> => block.type === 'reasoning',
+    )
+    const textBlocks = message.content.filter(
+      (block): block is Extract<DshContentBlock, { type: 'text' }> => block.type === 'text',
+    )
+    if (reasoningBlocks.length === 0 && textBlocks.length === 0) return undefined
+    const otherBlocks = message.content.filter((block) => block.type !== 'reasoning' && block.type !== 'text')
+
+    const tryFitAssistant = (
+      kind: 'reasoning' | 'text',
+      sourceText: string,
+      preservedBlocks: readonly DshContentBlock[],
+    ): RequestMessage | undefined => {
+      const fullTextBytes = utf8Bytes(sourceText)
+      if (fullTextBytes < 256) return undefined
+      const label = kind === 'reasoning' ? '助手推理' : '助手文本'
+      const buildMarker = (omittedBytes: number): string => (
+        `\n\n[... DSH 冷重放字节预算：${label}原约 ${originalBytes} 字节，中段已截断约 ${omittedBytes} 字节，保留头尾内容 ...]\n\n`
+      )
+      const shellCandidate = {
+        ...message,
+        content: [{ type: kind, text: buildMarker(fullTextBytes) } as DshContentBlock, ...preservedBlocks],
+      } as RequestMessage
+      let avail = targetMaxBytes - utf8Bytes(encodeMessage(shellCandidate))
+      if (avail < 128) return undefined
+      const cps = Array.from(sourceText)
+      for (let attempt = 0; attempt < 8 && avail >= 96; attempt += 1) {
+        const headBudget = Math.floor(avail * 0.5)
+        const tailBudget = avail - headBudget
+        const head = sliceHeadCodePointsByUtf8(cps, headBudget)
+        const tail = sliceTailCodePointsByUtf8(cps, tailBudget, head.endIndex)
+        const omittedBytes = Math.max(1, fullTextBytes - utf8Bytes(head.text) - utf8Bytes(tail))
+        const candidate = {
+          ...message,
+          content: [
+            { type: kind, text: `${head.text}${buildMarker(omittedBytes)}${tail}` } as DshContentBlock,
+            ...preservedBlocks,
+          ],
+        } as RequestMessage
+        const encodedSize = utf8Bytes(encodeMessage(candidate))
+        if (encodedSize <= targetMaxBytes) return candidate
+        const overshoot = encodedSize - targetMaxBytes
+        avail -= Math.max(overshoot + 64, Math.ceil(avail * 0.12))
+      }
+      return undefined
+    }
+
+    if (reasoningBlocks.length > 0) {
+      const reasoningText = reasoningBlocks.map((block) => block.text).join('\n\n')
+      const kept = [...textBlocks, ...otherBlocks]
+      const fittedReasoning = tryFitAssistant('reasoning', reasoningText, kept)
+      if (fittedReasoning) return fittedReasoning
+      if (textBlocks.length > 0) {
+        const droppedReasoning = { ...message, content: kept } as RequestMessage
+        if (utf8Bytes(encodeMessage(droppedReasoning)) <= targetMaxBytes) return droppedReasoning
+      }
+    }
+    if (textBlocks.length > 0) {
+      const assistantText = textBlocks.map((block) => block.text).join('\n\n')
+      return tryFitAssistant('text', assistantText, otherBlocks)
+    }
+    return undefined
+  }
+
+  if (message.role !== 'tool' && message.role !== 'user' && message.role !== 'developer') return undefined
+  const textBlocks = message.content.filter((block): block is Extract<DshContentBlock, { type: 'text' }> => block.type === 'text')
+  if (textBlocks.length === 0) return undefined
+  const nonTextBlocks = message.content.filter((block) => block.type !== 'text')
+
+  const fullText = textBlocks.map((block) => block.text).join('\n\n')
+  const fullTextBytes = utf8Bytes(fullText)
+  if (fullTextBytes < 128) return undefined
+
+  const headRatio = message.role === 'tool' ? 0.5 : 0.6
+  const buildMarker = (omittedBytes: number): string => {
+    if (message.role === 'tool') {
+      return `\n\n[... DSH 冷重放字节预算：该工具结果原约 ${originalBytes} 字节，中段已截断约 ${omittedBytes} 字节，仅保留头尾关键输出；切勿借此重放已完成或带副作用的操作 ...]\n\n`
+    }
+    if (isCompactionSummary(message) || isSubstantiveTaskInput(message)) {
+      return `\n\n[... DSH 冷重放字节预算：摘要/请求中段已节选（原约 ${originalBytes} 字节，中段已截断约 ${omittedBytes} 字节），保留头尾关键目标与最新进展 ...]\n\n`
+    }
+    return `\n\n[... DSH 冷重放字节预算：上下文/消息中段已节选（原约 ${originalBytes} 字节，中段已截断约 ${omittedBytes} 字节），保留头尾关键内容 ...]\n\n`
+  }
 
   const shellCandidate = {
     ...message,
-    content: [{ type: 'text', text: SUMMARY_EXCERPT_MARKER }],
+    content: [{ type: 'text', text: buildMarker(fullTextBytes) }, ...nonTextBlocks],
   } as RequestMessage
-  const shellBytes = utf8Bytes(encodeMessage(shellCandidate))
-  let avail = targetMaxBytes - shellBytes
-  if (avail < 512) return undefined
+  let avail = targetMaxBytes - utf8Bytes(encodeMessage(shellCandidate))
+  if (avail < 128) {
+    if (message.role === 'tool' && nonTextBlocks.length === 0) {
+      const elided = elidedToolMessage(message, originalBytes)
+      return utf8Bytes(encodeMessage(elided)) <= targetMaxBytes ? elided : undefined
+    }
+    return undefined
+  }
 
-  const fullText = message.content
-    .map((block) => (block as { readonly type: 'text'; readonly text: string }).text)
-    .join('\n\n')
   const cps = Array.from(fullText)
-
-  for (let attempt = 0; attempt < 8 && avail >= 256; attempt += 1) {
-    const headBudget = Math.floor(avail * 0.6)
+  for (let attempt = 0; attempt < 8 && avail >= 96; attempt += 1) {
+    const headBudget = Math.floor(avail * headRatio)
     const tailBudget = avail - headBudget
     const head = sliceHeadCodePointsByUtf8(cps, headBudget)
     const tail = sliceTailCodePointsByUtf8(cps, tailBudget, head.endIndex)
+    const omittedBytes = Math.max(1, fullTextBytes - utf8Bytes(head.text) - utf8Bytes(tail))
     const candidate = {
       ...message,
-      content: [{ type: 'text', text: `${head.text}${SUMMARY_EXCERPT_MARKER}${tail}` }],
+      content: [{ type: 'text', text: `${head.text}${buildMarker(omittedBytes)}${tail}` }, ...nonTextBlocks],
     } as RequestMessage
     const encodedSize = utf8Bytes(encodeMessage(candidate))
     if (encodedSize <= targetMaxBytes) return candidate
     const overshoot = encodedSize - targetMaxBytes
-    avail -= Math.max(overshoot + 64, Math.ceil(avail * 0.1))
+    avail -= Math.max(overshoot + 64, Math.ceil(avail * 0.12))
+  }
+
+  if (message.role === 'tool' && nonTextBlocks.length === 0) {
+    const elided = elidedToolMessage(message, originalBytes)
+    if (utf8Bytes(encodeMessage(elided)) <= targetMaxBytes) return elided
   }
   return undefined
 }
 
 /**
  * 在字节预算内挑选要重放的消息：
- * 1. 优先省略已被后续同类块替换的旧运行环境快照与旧 `agent-instructions`，再按需缩短当前请求之前及本轮较早批次的工具结果；
- * 2. 仍超出则优先省略当前请求之前的中间步骤，保留实质任务、压缩摘要与最新 `agent-instructions`；
- * 3. 仍超出再从最旧回退省略当前请求之前的非 system 消息，并插入一条省略说明。
- * 系统消息、最新任务及其后的 assistant 消息和最后一条 assistant 之后的整批工具结果（含穿插的宿主通知）
- * 即使超预算也保留；短对话原样返回。
+ * 1. 全前缀省略已被后续最新块取代的旧 `runtime-context` 快照与旧基线 `agent-instructions`（保留 `baseline: false` 子目录增量不误杀根基线）；
+ * 2. 缩写当前回合之前及本轮 `finalAssistantIndex` 之前批次的工具结果为短占位；
+ * 3. 先原子化省略 `< turnStartIndex` 的非受保护历史步骤（保护 `system`、实质任务、压缩摘要、最新 `runtime-context` 快照与最新 `agent-instructions`），
+ *    仍超预算则先于牺牲任何受保护锚点，在 `(turnStartIndex, finalAssistantIndex)` 按从旧到新整组省略已完整结算的步骤组（绝不拆未结算 `tool-call` 或留孤立 `tool`）；
+ * 4. 若末批多条大体积 `tool` 输出或超大历史/锚点载荷仍超预算，按分层比例做完整 Unicode 码点头尾截断并附字节提示，守住 150KB 上限并保住 `<dsh-current-request>`。
  */
 export function fitMessagesToBudget(
   messages: readonly RequestMessage[],
@@ -632,115 +766,418 @@ export function fitMessagesToBudget(
 
   const latest = latestUserRequest(messages)
   const finalAssistantIndex = messages.findLastIndex((message) => message.role === 'assistant')
-  let latestIndex = latest ? messages.lastIndexOf(latest) : -1
-  if (latestIndex < 0) {
-    const wakeupStart = findPostAssistantWakeupStart(messages)
-    if (wakeupStart >= 0) {
-      latestIndex = wakeupStart
-    } else {
-      // 会话无显式直接用户请求（例如仅含子智能体/宿主事件驱动的消息）时，回退锚定到最后一条 user 或 assistant，
-      // 绝不令 latestIndex = messages.length 导致整段对话被清空。
-      for (let index = messages.length - 1; index >= 0; index -= 1) {
-        const role = messages[index]?.role
-        if (role === 'user' || role === 'assistant') {
-          latestIndex = index
-          break
-        }
-      }
-      if (latestIndex < 0) latestIndex = 0
-      // 宿主通知可能穿插在最新工具批次中；回退锚定不能切开该批次。
-      if (finalAssistantIndex >= 0 && finalAssistantIndex < latestIndex
-        && messages.slice(finalAssistantIndex + 1).some((message) => message.role === 'tool')) {
-        latestIndex = finalAssistantIndex
+  const latestTaskIdx = latest ? messages.lastIndexOf(latest) : -1
+  const latestCompactionIdx = messages.findLastIndex(isCompactionSummary)
+  const wakeupStart = findPostAssistantWakeupStart(messages)
+
+  let turnStartIndex = -1
+  if (wakeupStart >= 0) {
+    turnStartIndex = wakeupStart
+  } else if (latestCompactionIdx >= 0 && latestCompactionIdx > latestTaskIdx && isCompactionMidTurnContinuation(messages)) {
+    turnStartIndex = latestCompactionIdx
+  } else if (latestTaskIdx >= 0) {
+    turnStartIndex = latestTaskIdx
+  } else {
+    // 会话无显式直接用户请求（例如仅含子智能体/宿主事件驱动的消息）时，回退锚定到最后一条 user 或 assistant，
+    // 绝不令 turnStartIndex = messages.length 导致整段对话被清空。
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const role = messages[index]?.role
+      if (role === 'user' || role === 'assistant') {
+        turnStartIndex = index
+        break
       }
     }
+    if (turnStartIndex < 0) turnStartIndex = 0
+    // 宿主通知可能穿插在最新工具批次中；回退锚定不能切开该批次。
+    if (
+      finalAssistantIndex >= 0
+      && finalAssistantIndex < turnStartIndex
+      && messages.slice(finalAssistantIndex + 1).some((message) => message.role === 'tool')
+    ) {
+      turnStartIndex = finalAssistantIndex
+    }
   }
+
   const working: (RequestMessage | undefined)[] = [...messages]
   const workingSizes = [...sizes]
+  const elidedIndices = new Set<number>()
   let total = originalBytes
-  let dropped = 0
+  let preTurnDropped = 0
+  let midTurnDroppedMessages = 0
+  let midTurnDroppedSteps = 0
+
   const drop = (index: number): void => {
+    if (working[index] === undefined) return
     total -= workingSizes[index] ?? 0
     working[index] = undefined
-    dropped += 1
+    workingSizes[index] = 0
+    if (index <= turnStartIndex) preTurnDropped += 1
+    else midTurnDroppedMessages += 1
   }
-  const markerBytes = (): number => dropped ? utf8Bytes(encodeMessage(droppedMarker(dropped))) : 0
-  const overBudget = (): boolean => total + markerBytes() > budget
+  const markersBytes = (): number => {
+    let bytes = 0
+    if (preTurnDropped > 0) bytes += utf8Bytes(encodeMessage(droppedMarker(preTurnDropped)))
+    if (midTurnDroppedMessages > 0) {
+      bytes += utf8Bytes(encodeMessage(buildMidTurnOmissionMarker(midTurnDroppedSteps, midTurnDroppedMessages)))
+    }
+    return bytes
+  }
+  const overBudget = (): boolean => total + markersBytes() > budget
 
-  const lastAssistant = Math.max(latestIndex, finalAssistantIndex)
-
+  // 阶段 1：全区间去重旧 runtime-context 快照与已被更新基线取代的旧 agent-instructions。
   const newestSnapshot = messages.findLastIndex(isRuntimeSnapshot)
-  for (let i = 0; i < Math.min(newestSnapshot, lastAssistant) && overBudget(); i += 1) {
+  for (let i = 0; i < newestSnapshot && overBudget(); i += 1) {
     const message = working[i]
     if (message && isRuntimeSnapshot(message)) drop(i)
   }
 
-  const newestInstructions = messages.findLastIndex(isAgentInstructions)
-  for (let i = 0; i < Math.min(newestInstructions, lastAssistant) && overBudget(); i += 1) {
+  const newestBaselineInstructions = messages.findLastIndex(isBaselineAgentInstructions)
+  const newestAnyInstructions = messages.findLastIndex(isAgentInstructions)
+  const primaryInstructionsIndex = newestBaselineInstructions >= 0 ? newestBaselineInstructions : newestAnyInstructions
+  for (let i = 0; i < primaryInstructionsIndex && overBudget(); i += 1) {
     const message = working[i]
     if (message && isAgentInstructions(message)) drop(i)
   }
 
+  const protectedInstructionIndices = new Set<number>()
+  if (primaryInstructionsIndex >= 0) protectedInstructionIndices.add(primaryInstructionsIndex)
+  if (primaryInstructionsIndex >= 0) {
+    const lastSeenByPayload = new Map<string, number>()
+    for (let i = primaryInstructionsIndex + 1; i < working.length; i += 1) {
+      const msg = working[i]
+      if (msg && isAgentInstructions(msg)) lastSeenByPayload.set(encodeMessage(msg), i)
+    }
+    for (let i = primaryInstructionsIndex + 1; i < working.length; i += 1) {
+      const msg = working[i]
+      if (!msg || !isAgentInstructions(msg)) continue
+      const latestDup = lastSeenByPayload.get(encodeMessage(msg))
+      if (latestDup !== undefined && latestDup > i && overBudget()) {
+        drop(i)
+      } else {
+        protectedInstructionIndices.add(i)
+      }
+    }
+  }
+
+  const lastAssistant = Math.max(turnStartIndex, finalAssistantIndex)
+
+  // 阶段 2：缩短当前回合之前及本轮 finalAssistantIndex 之前较早批次的工具结果。
   const elide = (index: number): void => {
     const message = working[index]
     if (!message || message.role !== 'tool') return
-    const replaced = elidedToolMessage(message, workingSizes[index] ?? 0)
+    const replaced = elidedToolMessage(message, sizes[index] ?? workingSizes[index] ?? 0)
     const size = utf8Bytes(encodeMessage(replaced))
     if (size >= (workingSizes[index] ?? 0)) return
     total -= (workingSizes[index] ?? 0) - size
     working[index] = replaced
     workingSizes[index] = size
-    report.elidedToolResults += 1
+    if (!elidedIndices.has(index)) {
+      elidedIndices.add(index)
+      report.elidedToolResults += 1
+    }
   }
 
-  for (let index = 0; index < latestIndex && overBudget(); index += 1) elide(index)
+  for (let index = 0; index < turnStartIndex && overBudget(); index += 1) elide(index)
+  for (let index = turnStartIndex + 1; index < lastAssistant && overBudget(); index += 1) elide(index)
 
-  for (let index = latestIndex + 1; index < lastAssistant && overBudget(); index += 1) elide(index)
-
-  for (let index = 0; index < latestIndex && overBudget(); index += 1) {
-    const message = working[index]
-    if (
-      !message
-      || message.role === 'system'
-      || isSubstantiveTaskInput(message)
-      || isCompactionSummary(message)
-      || index === newestInstructions
-    ) continue
-    drop(index)
-  }
-
-  for (let index = 0; index < latestIndex && overBudget(); index += 1) {
-    const message = working[index]
-    if (!message || message.role === 'system') continue
-    const curSize = workingSizes[index] ?? 0
-    const neededReduction = total + markerBytes() - budget
-    const excerpted = excerptTextMessageToMaxBytes(message, curSize - neededReduction)
-    if (excerpted) {
-      const excerptSize = utf8Bytes(encodeMessage(excerpted))
-      if (excerptSize < curSize) {
-        total -= curSize - excerptSize
-        working[index] = excerpted
-        workingSizes[index] = excerptSize
-        continue
+  // 预建全量 toolCallId -> tool 消息下标索引，供阶段 3a/3b 严格校验配对闭环，杜绝孤立 tool 或拆开未结算 tool-call。
+  const buildToolMap = (): Map<string, number[]> => {
+    const map = new Map<string, number[]>()
+    for (let i = 0; i < working.length; i += 1) {
+      const msg = working[i]
+      if (!msg || msg.role !== 'tool') continue
+      if (typeof msg.toolCallId === 'string' && msg.toolCallId.trim() !== '') {
+        const list = map.get(msg.toolCallId)
+        if (list) list.push(i)
+        else map.set(msg.toolCallId, [i])
       }
     }
-    drop(index)
+    return map
   }
-  total += markerBytes()
+
+  const isProtectedAnchor = (index: number): boolean => {
+    const msg = working[index]
+    if (!msg) return false
+    return (
+      msg.role === 'system'
+      || index === turnStartIndex
+      || index === newestSnapshot
+      || protectedInstructionIndices.has(index)
+      || isCompactionSummary(msg)
+      || isSubstantiveTaskInput(msg)
+    )
+  }
+
+  const collectSettledAssistantTools = (
+    assistantIndex: number,
+    upperBoundExclusive: number,
+    toolMap: ReadonlyMap<string, readonly number[]>,
+  ): number[] | undefined => {
+    const msg = working[assistantIndex]
+    if (!msg || msg.role !== 'assistant') return undefined
+    const toolCalls = msg.content.filter(
+      (block): block is Extract<DshContentBlock, { type: 'tool-call' }> => block.type === 'tool-call',
+    )
+    if (toolCalls.length === 0) return []
+    const seenIds = new Set<string>()
+    const matchedToolIndices: number[] = []
+    for (const call of toolCalls) {
+      if (typeof call.id !== 'string' || call.id.trim() === '' || seenIds.has(call.id)) return undefined
+      seenIds.add(call.id)
+      const matches = toolMap.get(call.id)
+      if (!matches || matches.length !== 1) return undefined
+      const tIdx = matches[0]!
+      if (tIdx <= assistantIndex || tIdx >= upperBoundExclusive || working[tIdx] === undefined) return undefined
+      matchedToolIndices.push(tIdx)
+    }
+    return matchedToolIndices
+  }
+
+  // 阶段 3a：在 < turnStartIndex 原子化省略非受保护的较早步骤（绝不拆开 assistant + tool 配对）。
+  if (overBudget()) {
+    const toolMap = buildToolMap()
+    const survivingAssistantCalls = new Set<string>()
+    for (let index = 0; index < turnStartIndex && overBudget(); index += 1) {
+      const message = working[index]
+      if (!message || isProtectedAnchor(index)) continue
+      if (message.role === 'assistant') {
+        const matchedTools = collectSettledAssistantTools(index, turnStartIndex, toolMap)
+        if (matchedTools === undefined) {
+          for (const block of message.content) {
+            if (block.type === 'tool-call' && typeof block.id === 'string') survivingAssistantCalls.add(block.id)
+          }
+          continue
+        }
+        drop(index)
+        for (const tIdx of matchedTools) drop(tIdx)
+        continue
+      }
+      if (message.role === 'tool') {
+        if (typeof message.toolCallId === 'string' && survivingAssistantCalls.has(message.toolCallId)) continue
+        drop(index)
+        continue
+      }
+      drop(index)
+    }
+  }
+
+  // 阶段 3b：先于牺牲任何受保护锚点，在 (turnStartIndex, finalAssistantIndex) 按从旧到新整组省略已完整结算的步骤组。
+  if (overBudget() && finalAssistantIndex > turnStartIndex + 1) {
+    const toolMap = buildToolMap()
+    const settledGroups: number[][] = []
+    let pendingContext: number[] = []
+
+    for (let i = turnStartIndex + 1; i < finalAssistantIndex; i += 1) {
+      const message = working[i]
+      if (!message || isProtectedAnchor(i)) continue
+      if (message.role === 'user' || message.role === 'developer') {
+        pendingContext.push(i)
+        continue
+      }
+      if (message.role === 'tool') {
+        pendingContext = []
+        continue
+      }
+      if (message.role === 'assistant') {
+        const matchedTools = collectSettledAssistantTools(i, finalAssistantIndex, toolMap)
+        if (matchedTools === undefined) {
+          pendingContext = []
+          continue
+        }
+        if (matchedTools.length === 0) {
+          settledGroups.push([...pendingContext, i])
+          pendingContext = []
+          continue
+        }
+        const matchedSet = new Set(matchedTools)
+        const maxToolIdx = Math.max(...matchedTools)
+        let contiguousSettled = true
+        for (let k = i + 1; k <= maxToolIdx; k += 1) {
+          const inner = working[k]
+          if (!inner) continue
+          if (inner.role === 'assistant' || (inner.role === 'tool' && !matchedSet.has(k))) {
+            contiguousSettled = false
+            break
+          }
+        }
+        if (!contiguousSettled) {
+          pendingContext = []
+          continue
+        }
+        const groupIndices = [...pendingContext, i]
+        for (let k = i + 1; k <= maxToolIdx; k += 1) {
+          if (working[k] && !isProtectedAnchor(k)) groupIndices.push(k)
+        }
+        settledGroups.push(groupIndices)
+        pendingContext = []
+        i = maxToolIdx
+      }
+    }
+
+    for (const group of settledGroups) {
+      if (!overBudget()) break
+      for (const idx of group) drop(idx)
+      midTurnDroppedSteps += 1
+    }
+  }
+
+  // 阶段 4：末批大体积工具输出与超大单条历史/上下文锚点的分层比例头尾截断兜底（附字节提示）。
+  if (overBudget()) {
+    const applyTruncate = (index: number, targetMaxBytes: number, minFloorBytes = MIN_TRUNCATED_ENCODED_BYTES): boolean => {
+      const message = working[index]
+      const curSize = workingSizes[index] ?? 0
+      if (!message || targetMaxBytes >= curSize) return false
+      const origSize = sizes[index] ?? curSize
+      const truncated = truncateMessagePayloadToMaxBytes(message, origSize, targetMaxBytes, minFloorBytes)
+      if (!truncated) return false
+      const newSize = utf8Bytes(encodeMessage(truncated))
+      if (newSize >= curSize) return false
+      if (message.role === 'tool' && !elidedIndices.has(index)) {
+        elidedIndices.add(index)
+        report.elidedToolResults += 1
+      }
+      total -= curSize - newSize
+      working[index] = truncated
+      workingSizes[index] = newSize
+      return true
+    }
+
+    const shrinkGroupToBudget = (
+      indices: readonly number[],
+      floorBytes: number,
+      minFloorBytes = MIN_TRUNCATED_ENCODED_BYTES,
+    ): void => {
+      for (let pass = 0; pass < 3 && overBudget(); pass += 1) {
+        const active = indices.filter((idx) => working[idx] !== undefined && (workingSizes[idx] ?? 0) > floorBytes)
+        if (active.length === 0) break
+        const needed = total + markersBytes() - budget
+        if (needed <= 0) break
+        const reducible = active.reduce((sum, idx) => sum + Math.max(0, (workingSizes[idx] ?? 0) - floorBytes), 0)
+        if (reducible <= 0) break
+        let progressed = false
+        for (const idx of active) {
+          if (!overBudget()) break
+          const curSize = workingSizes[idx] ?? 0
+          const room = curSize - floorBytes
+          if (room <= 0) continue
+          const target = reducible <= needed
+            ? floorBytes
+            : Math.max(floorBytes, curSize - Math.ceil((needed * room) / reducible))
+          if (applyTruncate(idx, target, minFloorBytes)) progressed = true
+        }
+        if (!progressed) break
+      }
+    }
+
+    const tailStart = finalAssistantIndex >= 0 ? finalAssistantIndex + 1 : turnStartIndex + 1
+    const tailPayloadIndices: number[] = []
+    for (let i = Math.max(0, tailStart); i < working.length; i += 1) {
+      if (working[i] && i !== newestSnapshot && !protectedInstructionIndices.has(i)) tailPayloadIndices.push(i)
+    }
+
+    const midSurvivingPayloadIndices: number[] = []
+    for (let i = turnStartIndex + 1; i < Math.min(working.length, Math.max(turnStartIndex + 1, finalAssistantIndex + 1)); i += 1) {
+      if (working[i] && !isProtectedAnchor(i)) midSurvivingPayloadIndices.push(i)
+    }
+
+    const historicalTaskIndices: number[] = []
+    for (let i = 0; i < turnStartIndex; i += 1) {
+      const msg = working[i]
+      if (msg && msg.role !== 'system' && !isCompactionSummary(msg) && i !== newestSnapshot && !protectedInstructionIndices.has(i)) {
+        historicalTaskIndices.push(i)
+      }
+    }
+    if (
+      turnStartIndex >= 0
+      && working[turnStartIndex]
+      && isUserTaskInput(working[turnStartIndex]!)
+      && turnStartIndex !== newestSnapshot
+      && !protectedInstructionIndices.has(turnStartIndex)
+    ) {
+      historicalTaskIndices.push(turnStartIndex)
+    }
+
+    const summaryAndAssistantIndices: number[] = []
+    for (let i = 0; i < working.length; i += 1) {
+      const msg = working[i]
+      if (msg && (isCompactionSummary(msg) || msg.role === 'assistant')) summaryAndAssistantIndices.push(i)
+    }
+
+    const snapshotAndInstructionIndices: number[] = []
+    if (newestSnapshot >= 0 && working[newestSnapshot]) snapshotAndInstructionIndices.push(newestSnapshot)
+    for (const idx of protectedInstructionIndices) {
+      if (working[idx]) snapshotAndInstructionIndices.push(idx)
+    }
+
+    // 4.1 优先按比例头尾截断末批超大 tool 输出与在途非锚点大载荷（保底 2KB 头尾上下文）
+    shrinkGroupToBudget(tailPayloadIndices, 2_048)
+    shrinkGroupToBudget(midSurvivingPayloadIndices, 2_048)
+    // 4.2 再按比例头尾截断超大历史用户请求及当前请求在历史区的重复副本（末尾 <dsh-current-request> 已保有完整请求）
+    shrinkGroupToBudget(historicalTaskIndices, 2_048)
+    // 4.3 仍超出则节选超大压缩摘要与超大助手文本/推理块（摘要优先保留 >=4KB 头尾目标与进展）
+    shrinkGroupToBudget(summaryAndAssistantIndices, 4_096)
+    // 4.4 仍超出则节选超大运行环境快照与指令块（优先保留 >=8KB，再放宽至 >=2KB，避免整条删成 0 字节）
+    shrinkGroupToBudget(snapshotAndInstructionIndices, 8_192)
+    shrinkGroupToBudget(summaryAndAssistantIndices, 1_536)
+    shrinkGroupToBudget(snapshotAndInstructionIndices, 2_048)
+
+    // 4.5 极端小预算硬上限兜底：将所有非 system 可截断载荷压至最小头尾地板，最后才从 < turnStartIndex 原子化回退丢弃。
+    if (overBudget()) {
+      const allNonSystemIndices: number[] = []
+      for (let i = 0; i < working.length; i += 1) {
+        if (working[i] && working[i]!.role !== 'system') allNonSystemIndices.push(i)
+      }
+      shrinkGroupToBudget(allNonSystemIndices, MIN_TRUNCATED_ENCODED_BYTES, 256)
+    }
+
+    if (overBudget()) {
+      const toolMap = buildToolMap()
+      const survivingAssistantCalls = new Set<string>()
+      for (let index = 0; index < turnStartIndex && overBudget(); index += 1) {
+        const message = working[index]
+        if (!message || message.role === 'system') continue
+        if (message.role === 'assistant') {
+          const matchedTools = collectSettledAssistantTools(index, turnStartIndex, toolMap)
+          if (matchedTools === undefined) {
+            for (const block of message.content) {
+              if (block.type === 'tool-call' && typeof block.id === 'string') survivingAssistantCalls.add(block.id)
+            }
+            continue
+          }
+          drop(index)
+          for (const tIdx of matchedTools) drop(tIdx)
+          continue
+        }
+        if (message.role === 'tool' && typeof message.toolCallId === 'string' && survivingAssistantCalls.has(message.toolCallId)) {
+          continue
+        }
+        drop(index)
+      }
+    }
+  }
+
+  total += markersBytes()
 
   const result: RequestMessage[] = []
-  let markerInserted = false
-  for (const message of working) {
+  let preMarkerInserted = false
+  let midMarkerInserted = false
+  for (let i = 0; i < working.length; i += 1) {
+    const message = working[i]
     if (message === undefined) {
-      if (!markerInserted && dropped > 0) {
-        result.push(droppedMarker(dropped))
-        markerInserted = true
+      if (i <= turnStartIndex) {
+        if (!preMarkerInserted && preTurnDropped > 0) {
+          result.push(droppedMarker(preTurnDropped))
+          preMarkerInserted = true
+        }
+      } else if (!midMarkerInserted && midTurnDroppedMessages > 0) {
+        result.push(buildMidTurnOmissionMarker(midTurnDroppedSteps, midTurnDroppedMessages))
+        midMarkerInserted = true
       }
       continue
     }
     result.push(message)
   }
-  report.droppedMessages = dropped
+  report.droppedMessages = preTurnDropped + midTurnDroppedMessages
   report.finalBytes = total
   return { messages: result, report }
 }
@@ -804,7 +1241,13 @@ export async function buildFullPrompt(
   const fixedBytes = [...content, ...(current ? [current] : [])]
     .reduce((sum, block) => sum + (block.type === 'text' ? utf8Bytes(block.text) : 0), 0)
   const fitted = fitMessagesToBudget(messages, fixedBytes, options.byteBudget ?? FULL_PROMPT_BYTE_BUDGET)
-  if (fitted.report.elidedToolResults > 0 || fitted.report.droppedMessages > 0) options.onBudget?.(fitted.report)
+  if (
+    fitted.report.elidedToolResults > 0
+    || fitted.report.droppedMessages > 0
+    || fitted.report.finalBytes < fitted.report.originalBytes
+  ) {
+    options.onBudget?.(fitted.report)
+  }
   await appendMessageContent(content, fitted.messages, options)
   if (current) content.push(current)
   return content

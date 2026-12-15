@@ -4,6 +4,12 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.20-team.11 · 2026-12-15
+
+- **修复：单轮多步冷重放冲破 150 KB 预算撞上 `agy acp` 尾部静默截断、阶段 1 快照/指令去重区间受限及末批多条大体积工具输出兜底**（[src/session/transcript.ts](../src/session/transcript.ts)）：
+  - 原因：(1) 固定头与团队规则运行环境快照（`runtime-context` `snapshot`）及 `agent-instructions` 已占约 135–145 KB 时，单轮执行百步以上切线冷重放中，`fitMessagesToBudget` 此前仅把 `(latestIndex, finalAssistantIndex)` 内的 `tool` 结果缩写为短占位而从不省略本轮早期已结算步骤，导致总体积达 250–350 KB 冲破 150 KB 预算并撞上 `agy acp` 约 178 KB 尾部静默截断（切掉末尾最新步骤与 `<dsh-current-request>`），且因 `overBudget()` 恒为真导致历史兜底循环误将受保护的压缩摘要、实质用户任务、运行环境快照与最新指令删空后仍超限；(2) 阶段 1 去重旧快照与旧 `agent-instructions` 受 `lastAssistant` 上界限制，且未区分 `baseline: false` 的子目录增量指令与根基线指令，同时承载团队规则的最新 `runtime-context` `snapshot` 未纳入阶段 3 受保护锚点；(3) 末批并发多条大体积工具输出（如 4×45 KB）或超大单条载荷缺乏分层头尾截断兜底。
+  - 现在：(1) 阶段 1 去重覆盖最新快照与受保护基线指令之前的全区间，并保留 `baseline: false` 子目录增量不误替根基线；(2) 阶段 3 同时保护 `system`、压缩摘要、实质任务、最新 `runtime-context` 快照与受保护 `agent-instructions`，对 `< turnStartIndex` 采用 `assistant + tool` 原子配对省略，并在牺牲任何受保护锚点之前，于 `(turnStartIndex, finalAssistantIndex)` 按从旧到新整组省略已完整闭环的步骤组（前序非受保护宿主增量 + `assistant` + 对应 `tool` + 步间增量，绝不拆散未结算 `tool-call` 或留下孤立 `tool`），插入本轮早期步骤省略标记并尽量保留靠近 `finalAssistantIndex` 的最近步骤；(3) 阶段 4 按分层比例对末批超大 `tool` 输出、超大历史请求与超大上下文锚点做完整 Unicode 码点头尾截断并附原始/截断字节提示，确保常规请求总 UTF-8 字节严格 `<= 150_000` 并完整保住末尾 `<dsh-current-request>`。
+
 ## 1.3.20-team.10 · 2026-12-15
 
 - **修复：DSH 阶段 1 工具结果原地裁剪免冷重放、150 KB 预算下压缩摘要保头保尾节选、异步唤醒事件与远程协作 `<dsh-current-request>` 闭环**（[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/session-reuse.ts](../src/session/session-reuse.ts)、[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/session-store.ts](../src/session/session-store.ts)、[src/session/message-source.ts](../src/session/message-source.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：
