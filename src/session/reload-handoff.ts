@@ -1,6 +1,6 @@
 import type { AsyncLocalStorage } from 'node:async_hooks'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
-import type { SessionStore } from './session-store.js'
+import type { SessionMapEntry, SessionStore } from './session-store.js'
 import type { ImageContentOptions } from './transcript.js'
 
 /**
@@ -78,7 +78,11 @@ function reloadMap(): WeakMap<object, ReloadCore> {
   return (globals[reloadKey] ??= new WeakMap<object, ReloadState>()) as WeakMap<object, ReloadCore>
 }
 
-export function reloadState(root: object, createStore: (warn: () => void) => SessionStore): ReloadState {
+export function reloadState(
+  root: object,
+  createStore: (warn: () => void) => SessionStore,
+  warmLegacyEntries?: () => Promise<Record<string, SessionMapEntry>>,
+): ReloadState {
   const roots = reloadMap()
   let state = roots.get(root)
   if (!state) {
@@ -120,14 +124,76 @@ export function reloadState(root: object, createStore: (warn: () => void) => Ses
     }
     roots.set(root, state)
   }
-  return upgradeHostState(state)
+  return upgradeHostState(state, warmLegacyEntries)
+}
+
+// [dsh-bundle-antigravity-acp 2026-12-15 -06:00] 现象：从 1.3.20-team.17 在线热升级到 1.3.23-team.2
+// 后，live 会话因系统提示变化或 -32002 进入 `markResetPending` 抛出 `this[#store].peek is not a function`。
+// 证据与触发条件：跨热更新复用的 `reload-state.v1.store` 仍是 .17 旧代 `SessionStore` 实例（仅含 get/set/delete/flush/close，
+// 无 `peek`），且 .2 已在 `state` 上补齐 `attachHostEvents`/`detachHostEvents` 导致早退。
+// 为什么需要与选择：在 `upgradeHostState` 入口无条件检查并原地升级缺失 `peek` 的 `state.store`，保留同一对象引用以维持
+// 退休适配器与新适配器的共享写队列与锁一致，通过包装 `get`/`set`/`delete` 维护内存镜像并可选只读预热磁盘映射，不直接调用
+// `store.backend.load()` 避免扰动文件签名缓存。验证：`.local/agy-store-peek-probe-261215.mjs` 与 `npm run check`。
+function upgradeLegacyStore(
+  store: SessionStore | undefined,
+  warmLegacyEntries?: () => Promise<Record<string, SessionMapEntry>>,
+): void {
+  if (!store || typeof (store as { peek?: unknown }).peek === 'function') return
+  const mutable = store as SessionStore & {
+    get(key: string): Promise<SessionMapEntry | undefined>
+    set(key: string, entry: SessionMapEntry): void
+    delete(key: string): void
+    peek(key: string): SessionMapEntry | undefined
+  }
+  const mirrored = new Map<string, SessionMapEntry>()
+  const deletedKeys = new Set<string>()
+  const origGet = mutable.get.bind(mutable)
+  const origSet = mutable.set.bind(mutable)
+  const origDelete = mutable.delete.bind(mutable)
+  mutable.get = async (key: string): Promise<SessionMapEntry | undefined> => {
+    const entry = await origGet(key)
+    if (entry) {
+      deletedKeys.delete(key)
+      mirrored.set(key, { ...entry })
+      return { ...entry }
+    }
+    mirrored.delete(key)
+    return undefined
+  }
+  mutable.set = (key: string, entry: SessionMapEntry): void => {
+    deletedKeys.delete(key)
+    mirrored.set(key, { ...entry })
+    origSet(key, entry)
+  }
+  mutable.delete = (key: string): void => {
+    deletedKeys.add(key)
+    mirrored.delete(key)
+    origDelete(key)
+  }
+  mutable.peek = (key: string): SessionMapEntry | undefined => {
+    const entry = mirrored.get(key)
+    return entry ? { ...entry } : undefined
+  }
+  if (warmLegacyEntries) {
+    void warmLegacyEntries().then((entries) => {
+      for (const [key, entry] of Object.entries(entries)) {
+        if (!mirrored.has(key) && !deletedKeys.has(key)) {
+          mirrored.set(key, { ...entry })
+        }
+      }
+    }).catch(() => undefined)
+  }
 }
 
 // [dsh-bundle-antigravity-acp 2026-12-15 -06:00] The installed .17 stored a
 // v1 object without attachHostEvents, and the successor crashed inside apply.
 // Extend that object in place: old holders still need its store, locks,
 // retired adapters and live swap promise. Verified with .17 and production apply.
-function upgradeHostState(state: ReloadCore): ReloadState {
+function upgradeHostState(
+  state: ReloadCore,
+  warmLegacyEntries?: () => Promise<Record<string, SessionMapEntry>>,
+): ReloadState {
+  upgradeLegacyStore(state.store, warmLegacyEntries)
   if ('attachHostEvents' in state && 'detachHostEvents' in state) return state as ReloadState
   const legacy = state as Omit<ReloadState, 'detachHostEvents'> & { _detachHostEvents?: () => void }
   if (typeof legacy.attachHostEvents === 'function' && typeof legacy._detachHostEvents === 'function') {

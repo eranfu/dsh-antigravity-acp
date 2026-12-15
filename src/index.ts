@@ -28,7 +28,7 @@ import type { ProxySettings } from './runtime/proxy.js'
 import { redactSensitiveText } from './runtime/redact.js'
 import { AntigravityAcpAdapter, AGY_PROVIDER_ID } from './session/adapter.js'
 import { CatalogStore } from './session/catalog-store.js'
-import { createFileSessionStore } from './session/session-store.js'
+import { createFileSessionStore, readSessionMap } from './session/session-store.js'
 import { createColdReplaySpillCache } from './session/transcript.js'
 import { clearReloadState, currentUpgrade, reloadState } from './session/reload-handoff.js'
 import type { RetiredAdapter } from './session/reload-handoff.js'
@@ -123,7 +123,11 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   })
 
   const reloadRoot = ctx.root ?? ctx
-  const reload = reloadState(reloadRoot, (warn) => createFileSessionStore(cacheDir, warn))
+  const reload = reloadState(
+    reloadRoot,
+    (warn) => createFileSessionStore(cacheDir, warn),
+    () => readSessionMap(cacheDir),
+  )
   reload.attachHostEvents(reloadRoot)
   const warnStore = (message: string) => log.warn(message)
   reload.warn = warnStore

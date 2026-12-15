@@ -556,7 +556,16 @@ export class SessionCoordinator {
     if (options?.allowFreshRetry === true) this.#recoverableFreshResets.add(key)
     else this.#recoverableFreshResets.delete(key)
     if (!this.#store) return
-    const existing = options?.entry ?? this.#store.peek(key)
+    // [dsh-bundle-antigravity-acp 2026-12-15 -06:00] 现象：从 1.3.20-team.17 在线热升级至 1.3.23-team.2
+    // 后，系统提示变更触发 live 会话 markResetPending(key, { live }) 抛出 `this[#store].peek is not a function`。
+    // 证据与触发条件：跨热更新共享的 `reload-state.v1.store` 仍是无 `peek` 的旧代 `SessionStore` 实例。
+    // 为什么需要与选择：除在 `reload-handoff.ts` 原地补齐旧代 `store.peek` 外，此处对绕过 `reloadState`
+    // 传入的精简/旧代 store 防御性检查 `typeof this.#store.peek === 'function'`，缺失时回退 `snapshotEntry(live)`。
+    // 验证：`.local/agy-store-peek-probe-261215.mjs` 与 `npm run check`。
+    const existing = options?.entry
+      ?? (typeof (this.#store as { peek?: unknown }).peek === 'function'
+        ? this.#store.peek(key)
+        : undefined)
     const base = existing ?? (live ? this.snapshotEntry(live) : undefined)
     if (!base) return
     this.#store.set(key, {
