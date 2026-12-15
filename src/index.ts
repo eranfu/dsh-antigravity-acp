@@ -514,7 +514,8 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       offDisposed = events.on('session/disposed', session => {
         void adapter.drainRetiredConversation(String(session.id)).finally(drainIfIdle)
       }, { global: true })
-      offRoot = root.effect(() => () => old.close(true), 'antigravity-acp: retired drain')
+      // Manual retirement already owns closing; unregistering this effect must not await itself.
+      offRoot = root.effect(() => () => closing ? undefined : old.close(true), 'antigravity-acp: retired drain')
     } catch (error) {
       offEnd?.()
       offDisposed?.()

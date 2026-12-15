@@ -56,7 +56,7 @@ export interface RetiredAdapter {
   close(fromRoot?: boolean): Promise<void>
 }
 
-export interface ReloadState {
+interface ReloadCore {
   readonly store: SessionStore
   readonly locks: Map<string, Promise<void>>
   readonly retired: Set<RetiredAdapter>
@@ -65,13 +65,17 @@ export interface ReloadState {
   readonly swapping: Promise<void> | undefined
   beginSwap(settled?: Promise<void>, timeoutMs?: number): void
   finishSwap(): void
+}
+
+export interface ReloadState extends ReloadCore {
+  detachHostEvents(): void
   noteHostOperation(op: HostPluginManagerOperation | undefined): void
   currentHostUpgrade(): ManagedInstallContext | undefined
   attachHostEvents(root: object): void
 }
 
-function reloadMap(): WeakMap<object, ReloadState> {
-  return (globals[reloadKey] ??= new WeakMap<object, ReloadState>()) as WeakMap<object, ReloadState>
+function reloadMap(): WeakMap<object, ReloadCore> {
+  return (globals[reloadKey] ??= new WeakMap<object, ReloadState>()) as WeakMap<object, ReloadCore>
 }
 
 export function reloadState(root: object, createStore: (warn: () => void) => SessionStore): ReloadState {
@@ -81,26 +85,6 @@ export function reloadState(root: object, createStore: (warn: () => void) => Ses
     let swapPromise: Promise<void> | undefined
     let swapResolve: (() => void) | undefined
     let swapTimer: ReturnType<typeof setTimeout> | undefined
-    let hostUpgrade: {
-      id?: string
-      active: boolean
-      done: Promise<void>
-      resolve: () => void
-      timer?: ReturnType<typeof setTimeout>
-    } | undefined
-    let offHostOp: (() => void) | undefined
-    let hostEventsAttached = false
-    const finishHostUpgrade = (): void => {
-      if (!hostUpgrade) return
-      const current = hostUpgrade
-      hostUpgrade = undefined
-      current.active = false
-      if (current.timer !== undefined) {
-        clearTimeout(current.timer)
-        current.timer = undefined
-      }
-      current.resolve()
-    }
     const finishSwap = (): void => {
       if (swapTimer !== undefined) {
         clearTimeout(swapTimer)
@@ -122,53 +106,6 @@ export function reloadState(root: object, createStore: (warn: () => void) => Ses
         void settled.then(finishSwap, finishSwap)
       }
     }
-    // [dsh-bundle-antigravity-acp 2026-12-15 -06:00] Symptom: direct Plugin Manager reloads
-    // or HMR fiber teardowns running outside team-bootstrap's AsyncLocalStorage saw
-    // `currentManagedUpgrade() === undefined` and immediately disposed active/parked turns.
-    // Choice: also observe `plugin-manager/operation` on the Cordis root for non-removal
-    // `dsh-bundle-antigravity-acp` operations; intentional disable/remove clears it so
-    // teardown still disposes immediately. Verified by `.local/agy-hotreload-regression-261215.mjs`.
-    const noteHostOperation = (op: HostPluginManagerOperation | undefined): void => {
-      if (!op || op.target !== 'dsh-bundle-antigravity-acp') return
-      if (op.phase === 'started') {
-        if (op.stage === 'remove' || op.enabled === false) {
-          finishHostUpgrade()
-          return
-        }
-        if (op.reason === 'install' || op.enabled === true) {
-          finishHostUpgrade()
-          let resolve!: () => void
-          const done = new Promise<void>((res) => { resolve = res })
-          const timer = setTimeout(finishHostUpgrade, DEFAULT_SWAP_TIMEOUT_MS)
-          timer.unref?.()
-          hostUpgrade = { id: op.id, active: true, done, resolve, timer }
-        }
-        return
-      }
-      if (op.phase === 'settled' || op.phase === 'unknown') {
-        if (hostUpgrade && (!op.id || !hostUpgrade.id || hostUpgrade.id === op.id)) {
-          finishHostUpgrade()
-        }
-      }
-    }
-    const currentHostUpgrade = (): ManagedInstallContext | undefined => (
-      hostUpgrade?.active === true
-        ? { target: 'dsh-bundle-antigravity-acp', active: true, done: hostUpgrade.done }
-        : undefined
-    )
-    const attachHostEvents = (targetRoot: object): void => {
-      if (hostEventsAttached) return
-      const events = targetRoot as {
-        on?: (event: 'plugin-manager/operation', listener: (op: HostPluginManagerOperation) => void, opts?: { global?: boolean }) => () => void
-      }
-      if (typeof events.on !== 'function') return
-      hostEventsAttached = true
-      try {
-        offHostOp = events.on('plugin-manager/operation', (op) => noteHostOperation(op), { global: true })
-      } catch {
-        hostEventsAttached = false
-      }
-    }
     const warnRef: { warn: (message: string) => void } = { warn: () => {} }
     state = {
       store: createStore(() => warnRef.warn('antigravity-acp: 会话映射读写失败（恢复能力已降级）')),
@@ -180,19 +117,96 @@ export function reloadState(root: object, createStore: (warn: () => void) => Ses
       get swapping() { return swapPromise },
       beginSwap,
       finishSwap,
-      noteHostOperation,
-      currentHostUpgrade,
-      attachHostEvents,
-    }
-    ;(state as ReloadState & { _detachHostEvents?: () => void })._detachHostEvents = () => {
-      finishHostUpgrade()
-      offHostOp?.()
-      offHostOp = undefined
-      hostEventsAttached = false
     }
     roots.set(root, state)
   }
-  return state
+  return upgradeHostState(state)
+}
+
+// [dsh-bundle-antigravity-acp 2026-12-15 -06:00] The installed .17 stored a
+// v1 object without attachHostEvents, and the successor crashed inside apply.
+// Extend that object in place: old holders still need its store, locks,
+// retired adapters and live swap promise. Verified with .17 and production apply.
+function upgradeHostState(state: ReloadCore): ReloadState {
+  if ('attachHostEvents' in state && 'detachHostEvents' in state) return state as ReloadState
+  const legacy = state as Omit<ReloadState, 'detachHostEvents'> & { _detachHostEvents?: () => void }
+  if (typeof legacy.attachHostEvents === 'function' && typeof legacy._detachHostEvents === 'function') {
+    return Object.assign(legacy, { detachHostEvents: legacy._detachHostEvents })
+  }
+  let hostUpgrade: {
+    id?: string
+    active: boolean
+    done: Promise<void>
+    resolve: () => void
+    timer?: ReturnType<typeof setTimeout>
+  } | undefined
+  let offHostOp: (() => void) | undefined
+  let hostEventsAttached = false
+  const finishHostUpgrade = (): void => {
+    if (!hostUpgrade) return
+    const current = hostUpgrade
+    hostUpgrade = undefined
+    current.active = false
+    if (current.timer !== undefined) {
+      clearTimeout(current.timer)
+      current.timer = undefined
+    }
+    current.resolve()
+  }
+  // [dsh-bundle-antigravity-acp 2026-12-15 -06:00] Symptom: direct Plugin Manager reloads
+  // or HMR fiber teardowns running outside team-bootstrap's AsyncLocalStorage saw
+  // `currentManagedUpgrade() === undefined` and immediately disposed active/parked turns.
+  // Choice: also observe `plugin-manager/operation` on the Cordis root for non-removal
+  // `dsh-bundle-antigravity-acp` operations; intentional disable/remove clears it so
+  // teardown still disposes immediately. Verified by `.local/agy-hotreload-regression-261215.mjs`.
+  const noteHostOperation = (op: HostPluginManagerOperation | undefined): void => {
+    if (!op || op.target !== 'dsh-bundle-antigravity-acp') return
+    if (op.phase === 'started') {
+      if (op.stage === 'remove' || op.enabled === false) {
+        finishHostUpgrade()
+        return
+      }
+      if (op.reason === 'install' || op.enabled === true) {
+        finishHostUpgrade()
+        let resolve!: () => void
+        const done = new Promise<void>((res) => { resolve = res })
+        const timer = setTimeout(finishHostUpgrade, DEFAULT_SWAP_TIMEOUT_MS)
+        timer.unref?.()
+        hostUpgrade = { id: op.id, active: true, done, resolve, timer }
+      }
+      return
+    }
+    if (op.phase === 'settled' || op.phase === 'unknown') {
+      if (hostUpgrade && (!op.id || !hostUpgrade.id || hostUpgrade.id === op.id)) {
+        finishHostUpgrade()
+      }
+    }
+  }
+  const currentHostUpgrade = (): ManagedInstallContext | undefined => (
+    hostUpgrade?.active === true
+      ? { target: 'dsh-bundle-antigravity-acp', active: true, done: hostUpgrade.done }
+      : undefined
+  )
+  const attachHostEvents = (targetRoot: object): void => {
+    if (hostEventsAttached) return
+    const events = targetRoot as {
+      on?: (event: 'plugin-manager/operation', listener: (op: HostPluginManagerOperation) => void, opts?: { global?: boolean }) => () => void
+    }
+    if (typeof events.on !== 'function') return
+    hostEventsAttached = true
+    try {
+      offHostOp = events.on('plugin-manager/operation', (op) => noteHostOperation(op), { global: true })
+    } catch {
+      hostEventsAttached = false
+    }
+  }
+  const detachHostEvents = () => {
+    finishHostUpgrade()
+    offHostOp?.()
+    offHostOp = undefined
+    hostEventsAttached = false
+  }
+  return Object.assign(state, { noteHostOperation, currentHostUpgrade, attachHostEvents, detachHostEvents })
 }
 
 export function clearReloadState(root: object, expected?: ReloadState): void {
@@ -200,6 +214,7 @@ export function clearReloadState(root: object, expected?: ReloadState): void {
   const state = roots.get(root)
   if (!state || (expected && state !== expected)) return
   state.finishSwap()
-  ;(state as ReloadState & { _detachHostEvents?: () => void })._detachHostEvents?.()
+  if ('detachHostEvents' in state) (state as ReloadState).detachHostEvents()
+  else if ('_detachHostEvents' in state && typeof state._detachHostEvents === 'function') state._detachHostEvents()
   roots.delete(root)
 }
