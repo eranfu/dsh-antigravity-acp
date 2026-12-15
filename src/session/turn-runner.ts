@@ -834,12 +834,22 @@ export function isModelNotFoundErrorText(text: string): boolean {
 
 export function describeUpstreamErrorNotice(text: string, toolCallSeen: boolean): string | undefined {
   if (toolCallSeen) return undefined
-  if (/^\s*⚠\s*Verification Required\s*$/i.test(text)) {
+  const trimmed = text.trim()
+  if (/^⚠\s*Verification Required$/i.test(trimmed)) {
     return '上游返回了「⚠ Verification Required」，当前 Google 账号需要完成验证后才能继续对话；请在设置页点击刷新额度获取验证链接，或直接在浏览器完成账号验证后重试'
   }
-  const fiveHourLimitMatch = /^\s*⚠\s*(5-hour (?:third-party )?usage limit reached)\b[^\n]*$/i.exec(text)
-  if (fiveHourLimitMatch !== null) {
-    return `上游返回了「${fiveHourLimitMatch[1]}」，当前模型已触及 5 小时滚动额度上限；请稍后重试或切换其它模型`
+  // [antigravity-acp team 2026-12-14 -06:00] 现象：上游返回单行周三方额度耗尽横幅
+  // `⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription
+  // to increase your limits. Resets in 160h37m52s.`（可带首尾换行）时，旧正则只匹配 `5-hour
+  // (third-party) usage limit reached` 且丢弃了 `Resets in ...` 倒计时，导致本层将其当正常正文
+  // 放行且即使拦截也丢失重置时间。选择：对任意单行额度/用量上限横幅（含 `Individual quota reached`、
+  // `5-hour`/`weekly` 等窗口前缀、`third-party`、`usage limit reached` 与 `quota reached/exceeded/
+  // exhausted/limit reached`）统一按 `AGY_UPSTREAM_ERROR_NOTICE` 拦截，并在错误文案中完整透传
+  // 去首尾空白后的原始单行横幅（保留 `Resets in ...`），正文多行或已见工具调用仍放行。验证：临时
+  // `.local` 探针覆盖真实 `PromptTurn` 分片、首尾换行、多行正文与工具调用场景。
+  const quotaNoticeRe = /^⚠\s*(?:Individual quota reached\b|(?:(?:\d+[- ](?:hour|day|week)s?|weekly|daily|monthly)\s+)?(?:third[- ]party\s+)?(?:usage limit reached|quota (?:reached|exceeded|exhausted|limit reached))\b)[^\r\n]*$/i
+  if (!/[\r\n]/.test(trimmed) && quotaNoticeRe.test(trimmed)) {
+    return `上游返回了「${trimmed}」，当前模型已触及额度上限；请稍后重试或切换其它模型`
   }
   if (/^\s*⚠?\s*The requested model was not found,\s*or your project does not have access to it\.?\s*$/i.test(text)) {
     return '上游返回了模型不可用错误（The requested model was not found, or your project does not have access to it）：当前账号或项目无法访问所选模型，请刷新模型目录或切换其它模型'

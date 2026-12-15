@@ -4,6 +4,12 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.20-team.8 · 2026-12-15
+
+- **修复：周/三方额度耗尽单行横幅（`⚠ Third-party quota reached. ... Resets in ...`）统一按上游错误通告拦截并保留完整重置倒计时**（[src/session/turn-runner.ts](../src/session/turn-runner.ts)）：
+  - 原因：`describeUpstreamErrorNotice` 此前仅匹配 `5-hour (?:third-party )?usage limit reached` 且截断了尾部 `Resets in ...`，导致上游返回周三方限额横幅（含首尾换行）时被当成普通回答文本以 `stop` 结束，触发上层自动目标连续空转中断，且即使拦截也丢失倒计时。
+  - 现在统一匹配单行 `Individual quota reached`、带滚动窗口/三方前缀的 `usage limit reached` 与 `quota reached/exceeded/exhausted/limit reached` 横幅，丢弃伪正文并输出 `AGY_UPSTREAM_ERROR_NOTICE`（完整透传去首尾空白后的原始单行横幅含 `Resets in ...`）；多行正文引用与已见工具调用仍原样放行。
+
 ## 1.3.20-team.7 · 2026-12-15
 
 - **修复：同一回合自动压缩后冷重放不再只发送「不要继续历史」提示而误停，并替换字节预算省略工具结果的危险重调提示**（[src/session/transcript.ts](../src/session/transcript.ts)）：
