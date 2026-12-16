@@ -50,6 +50,8 @@ import { sessionStatusOf } from './session-store.js'
 import { lastAssistantFromOtherProvider } from './transcript.js'
 
 export interface LiveSession {
+  /** Actual bridge registration for this ACP handle, not the current catalog. */
+  usesTools: boolean
   key: string
   sessionId: string
   link: AgentLink
@@ -111,7 +113,7 @@ export type SessionDecision =
       needsConfigUpdate: boolean
       deltaStartIndex?: number
     }
-  | { kind: 'reset-fresh'; reason: string }
+  | { kind: 'reset-fresh'; reason: string; retired?: Pick<LiveSession, 'link' | 'sessionId'> }
   | { kind: 'unrecoverable'; reason: string }
 
 export type TurnDeliveryOutcome = 'delivered' | 'cancelled' | 'failed'
@@ -514,6 +516,14 @@ export class SessionCoordinator {
     return undefined
   }
 
+  /** 判断指定共享链路上是否存在其它未失效的内存活会话（含处于两轮间隙的空闲对话）。 */
+  hasOtherLiveSessionsOnLink(link: AgentLink, excludeSessionId: string): boolean {
+    for (const item of this.#live.values()) {
+      if (item.link === link && item.sessionId !== excludeSessionId) return true
+    }
+    return false
+  }
+
   /**
    * 为 `purpose === 'compaction'` 只读解析可安全分叉的源 ACP 会话。
    * 无论命中与否，绝不修改或删除源会话的内存句柄与磁盘映射。
@@ -521,11 +531,13 @@ export class SessionCoordinator {
   async resolveCompactionForkSource(input: {
     sourceKey: string
     options: GenerateOptions
+    cwd?: string
     resumeEnabled: boolean
     currentAccountId?: string
     currentAccountRevision?: number
   }): Promise<{ ok: true; source: CompactionForkSource } | { ok: false; reason: string }> {
-    const { sourceKey, options, resumeEnabled, currentAccountId, currentAccountRevision } = input
+    const { sourceKey, options, cwd, resumeEnabled, currentAccountId, currentAccountRevision } = input
+    const effectiveCwd = cwd ?? this.#cwd
     if (this.#compactionPendingReset.has(sourceKey)) {
       return { ok: false, reason: '源会话已压缩待下一轮重建，跳过再次分叉' }
     }
@@ -540,7 +552,7 @@ export class SessionCoordinator {
       ) {
         return { ok: false, reason: '当前账号已重新登录' }
       }
-      return evaluateCompactionForkSource(live, options, this.#cwd, currentAccountId)
+      return evaluateCompactionForkSource(live, options, effectiveCwd, currentAccountId)
     }
     if (!resumeEnabled) {
       return { ok: false, reason: 'resumeSessions 未开启且无内存源会话' }
@@ -549,7 +561,7 @@ export class SessionCoordinator {
     if (!entry) {
       return { ok: false, reason: '没有可分叉的源会话映射' }
     }
-    return evaluateCompactionForkSource(entry, options, this.#cwd, currentAccountId)
+    return evaluateCompactionForkSource(entry, options, effectiveCwd, currentAccountId)
   }
 
   /** 标记源会话已完成一次压缩摘要，在下一轮主会话新建/恢复前不再复用旧源会话分叉。 */
@@ -610,6 +622,7 @@ export class SessionCoordinator {
   async decide(input: {
     key: string
     options: GenerateOptions
+    cwd?: string
     hasPriorHistory: boolean
     isSeededSession?: boolean
     /** 分叉/种子会话的父会话键（`<parentSessionId>::chat`），用于尝试免冷重放 `session/fork`。 */
@@ -627,6 +640,7 @@ export class SessionCoordinator {
     const {
       key,
       options,
+      cwd,
       hasPriorHistory,
       isSeededSession = false,
       parentKey,
@@ -638,6 +652,7 @@ export class SessionCoordinator {
       currentAccountRevision,
       log,
     } = input
+    const effectiveCwd = cwd ?? this.#cwd
     const live = this.#live.get(key)
 
     // 1. 优先检查内存句柄
@@ -654,15 +669,26 @@ export class SessionCoordinator {
         await this.#store?.flush()
         return { kind: 'reset-fresh', reason: '当前账号已重新登录，按新会话继续（历史保留）' }
       }
-      const check = evaluateRecordContinuity(live, options, this.#cwd, currentAccountId)
+      const check = evaluateRecordContinuity(live, options, effectiveCwd, currentAccountId)
       if (!check.ok) {
         // [antigravity-acp team 2026-12-09 -06:00] 仅 reset-fresh 放弃旧句柄并写盘标记待重建（保留占位而非删空，
         // 防止重建失败叠加重启后锁死）；unrecoverable 仅拒绝本次异常请求，绝不顺手清空原本有效的会话映射。
         if (check.kind === 'reset-fresh') {
           this.markResetPending(key, { live })
           await this.#store?.flush()
+          return { kind: 'reset-fresh', reason: check.reason, retired: live }
         }
-        return { kind: check.kind, reason: check.reason }
+        return { kind: 'unrecoverable', reason: check.reason }
+      }
+      // [antigravity-acp 2026-12-16 -06:00] Upstream #28: the ACP client can cache the tool
+      // registration when there is no independent GET SSE. After continuity checks, compare
+      // the registration of this handle, not transient scope state; change mode via a fresh
+      // session. The isolated coordinator probe checks the decision; transport remains separate.
+      const needsTools = (options.tools?.length ?? 0) > 0
+      if (live.usesTools !== needsTools) {
+        this.markResetPending(key, { live })
+        await this.#store?.flush()
+        return { kind: 'reset-fresh', reason: '工具启用状态已改变，需重新建立 ACP 会话的 MCP 注册', retired: live }
       }
       const linkAlive = !live.link.closed
       const bridgeValid = hasValidBridgeScope(key)
@@ -717,7 +743,7 @@ export class SessionCoordinator {
       }
       const parentRecord: EvaluatedRecord | undefined = parentLive ?? (await this.#store?.get(parentKey))
       if (!parentRecord) return undefined
-      const parentCheck = evaluateRecordContinuity(parentRecord, options, this.#cwd, currentAccountId)
+      const parentCheck = evaluateRecordContinuity(parentRecord, options, effectiveCwd, currentAccountId)
       if (!parentCheck.ok) return undefined
       return {
         kind: 'fork',
@@ -766,7 +792,7 @@ export class SessionCoordinator {
       // 验证：临时回归已验证（旧代码复现失败、修复后通过），发布前已删除。
       return { kind: 'reset-fresh', reason: '缺少会话映射，按新会话重建（历史保留）' }
     }
-    const check = evaluateRecordContinuity(entry, options, this.#cwd, currentAccountId)
+    const check = evaluateRecordContinuity(entry, options, effectiveCwd, currentAccountId)
     if (!check.ok) {
       // [antigravity-acp team 2026-12-09 -06:00] 保留磁盘映射并按上游 #23 标记 resetPending: true，
       // 既不提前删盘导致重启后无映射锁死，也让下次重建直接走 reset-fresh 自愈。
@@ -795,6 +821,7 @@ export class SessionCoordinator {
     sessionId: string
     link: AgentLink
     options: GenerateOptions
+    cwd?: string
     systemViaMeta: boolean
     configOptions?: readonly SessionConfigOption[]
     accountId?: string
@@ -808,7 +835,8 @@ export class SessionCoordinator {
       key: input.key,
       sessionId: input.sessionId,
       link: input.link,
-      cwd: this.#cwd,
+      cwd: input.cwd ?? this.#cwd,
+      usesTools: (input.options.tools?.length ?? 0) > 0,
       sentCount: input.options.messages.length,
       sentHash: prefixHash(input.options.messages),
       coreSentCount: core.length,
@@ -835,6 +863,7 @@ export class SessionCoordinator {
     key: string
     entry: SessionMapEntry
     link: AgentLink
+    usesTools: boolean
     /** 恢复时已完成原位模型/档位同步的新路由指纹（优先覆盖旧映射）。 */
     route?: string
     /** 恢复时已完成原位模型同步的新 routeBase（优先覆盖旧映射，旧映射缺省时顺便补齐）。 */
@@ -858,6 +887,7 @@ export class SessionCoordinator {
       sessionId: input.entry.sessionId,
       link: input.link,
       cwd: input.entry.cwd,
+      usesTools: input.usesTools,
       sentCount: input.entry.sentCount,
       sentHash: input.entry.sentHash,
       ...(input.entry.coreSentCount === undefined ? {} : { coreSentCount: input.entry.coreSentCount }),
@@ -894,6 +924,7 @@ export class SessionCoordinator {
     sessionId: string
     parentEntry: EvaluatedRecord
     link: AgentLink
+    usesTools: boolean
     route: string
     routeBase: string
     routeSystem: string
@@ -911,6 +942,7 @@ export class SessionCoordinator {
       sessionId: input.sessionId,
       link: input.link,
       cwd: input.parentEntry.cwd,
+      usesTools: input.usesTools,
       sentCount: input.parentEntry.sentCount,
       sentHash: input.parentEntry.sentHash,
       ...(input.parentEntry.coreSentCount === undefined ? {} : { coreSentCount: input.parentEntry.coreSentCount }),
