@@ -1,9 +1,10 @@
 /**
- * 额度展示与输入框旁额度药丸（全面适配 `dsh-provider-ui@1.1.2`）。
+ * 额度展示与输入框旁额度药丸（全面适配 `dsh-provider-ui@1.2.3`）。
  *
  * - 保留未知额度组（不静默丢弃），支持前端切模型零重复请求；
  * - 额度药丸由 `registerComposerQuotaSlot` 自动桥接 `UiContext`（portal / viewport / theme / mobile），
- *   无需手动透传 `useDocumentPortal` / `useDocumentViewport`。
+ *   无需手动透传 `useDocumentPortal` / `useDocumentViewport`；
+ * - 浮层使用 `showClose={false}` + `refreshPlacement="header"`，标题单行省略并保留悬停全称，刷新按钮自动采用 `subtle` 样式。
  */
 
 import {
@@ -121,7 +122,7 @@ function QuotaErrorNotice({ error, t }: { error: NonNullable<QuotaSnapshot['erro
 }
 
 export function QuotaDetails({ data, t = DEFAULT_T }: { data: QuotaSnapshot | null | undefined; t?: TranslateFn }) {
-  if (!data) {
+  if (!data || (data.status === 'loading' && data.groups.length === 0)) {
     return <span className="dp2-field-description">{t('quota.loadingQuota')}</span>
   }
   const groups = groupedQuotas(data, t)
@@ -187,7 +188,7 @@ export interface ModelDirectoryStoreLike {
 const NOOP_SUBSCRIBE = () => () => undefined
 const EMPTY_DIRECTORY_SNAPSHOT: ModelDirectorySnapshotLike | undefined = undefined
 
-function useSelectedModel(store?: ModelDirectoryStoreLike): { provider?: string; model?: string } {
+export function useSelectedModel(store?: ModelDirectoryStoreLike): { provider?: string; model?: string } {
   const subscribe = React.useCallback(
     (onStoreChange: () => void) => (store ? store.subscribe(onStoreChange) : NOOP_SUBSCRIBE()),
     [store],
@@ -201,6 +202,83 @@ function useSelectedModel(store?: ModelDirectoryStoreLike): { provider?: string;
   const provider = sep > 0 ? selectionKey.slice(0, sep) : undefined
   const model = sep >= 0 && sep + 1 < selectionKey.length ? selectionKey.slice(sep + 1) : undefined
   return { provider, model }
+}
+
+export interface ModelQuotaSummary {
+  readonly groups: GroupedQuotaEntry[]
+  readonly matched: ReturnType<typeof resolveQuotaGroupForModel>
+  readonly group: GroupedQuotaEntry | undefined
+  readonly buckets: QuotaBucket[]
+  readonly worst: number | undefined
+  readonly worstCount: number | undefined
+  readonly failed: boolean
+  readonly stale: boolean
+  readonly unavailable: boolean
+  readonly loading: boolean
+  readonly familyName: string
+  readonly value: string
+  readonly tone: ReturnType<typeof resolveQuotaTone> | 'error'
+}
+
+export function summarizeModelQuota(
+  data: QuotaSnapshot | null | undefined,
+  model: string | undefined,
+  t: TranslateFn = DEFAULT_T,
+): ModelQuotaSummary {
+  const groups = groupedQuotas(data, t)
+  const activeModel = model ?? data?.requestedModel
+  const matched = resolveQuotaGroupForModel(groups, activeModel)
+  const group = matched?.group
+  const buckets = group?.buckets ?? []
+  const usable = buckets.filter((b) => !b.disabled && bucketPercentage(b) !== undefined)
+  const worst = usable.length > 0 ? Math.min(...usable.map((b) => bucketPercentage(b)!)) : undefined
+  const counted = buckets.filter((b) => !b.disabled && bucketRemainingAmount(b) !== undefined)
+  const worstCount = counted.length > 0 ? Math.min(...counted.map((b) => bucketRemainingAmount(b)!)) : undefined
+  const failed = data?.status === 'error'
+  const stale = failed && groups.length > 0
+  const unavailable = failed && groups.length === 0
+  const loading = !data || (data.status === 'loading' && groups.length === 0)
+  const familyName =
+    group?.name ??
+    (activeModel ? modelDisplayGroup(activeModel, t('quota.windowDefault')).name : t('quota.windowDefault'))
+
+  const value = failed
+    ? t('quota.readFailed')
+    : loading
+      ? t('quota.reading')
+      : !group
+        ? t('quota.unknown')
+        : worst !== undefined
+          ? `${Math.round(worst)}%`
+          : worstCount !== undefined
+            ? t('quota.remainingCount', { n: formatRemainingAmount(worstCount) })
+            : buckets.some((b) => b.disabled)
+              ? t('quota.disabled')
+              : t('quota.unknown')
+
+  const tone = failed
+    ? 'error'
+    : worst !== undefined
+      ? resolveQuotaTone(worst)
+      : worstCount !== undefined
+        ? resolveQuotaTone(worstCount === 0 ? 0 : 100)
+        : resolveQuotaTone(undefined)
+
+  return {
+    groups,
+    matched,
+    group,
+    buckets,
+    worst,
+    worstCount,
+    failed,
+    stale,
+    unavailable,
+    loading,
+    familyName,
+    value,
+    tone,
+  }
 }
 
 export function AgYQuotaPill({
@@ -227,43 +305,8 @@ export function AgYQuotaPill({
 
   if (!isAcp || pillEnabled !== true) return null
 
-  const groups = groupedQuotas(data, t)
-  const activeModel = model ?? data?.requestedModel
-  const matched = resolveQuotaGroupForModel(groups, activeModel)
-  const group = matched?.group
-  const buckets = group?.buckets ?? []
-  const usable = buckets.filter((b) => !b.disabled && bucketPercentage(b) !== undefined)
-  const worst = usable.length > 0 ? Math.min(...usable.map((b) => bucketPercentage(b)!)) : undefined
-  const counted = buckets.filter((b) => !b.disabled && bucketRemainingAmount(b) !== undefined)
-  const worstCount = counted.length > 0 ? Math.min(...counted.map((b) => bucketRemainingAmount(b)!)) : undefined
-  const failed = data?.status === 'error'
-  const stale = failed && groups.length > 0
-  const unavailable = failed && groups.length === 0
-  const familyName =
-    group?.name ??
-    (activeModel ? modelDisplayGroup(activeModel, t('quota.windowDefault')).name : t('quota.windowDefault'))
-
-  const value = failed
-    ? t('quota.readFailed')
-    : !data
-      ? t('quota.reading')
-      : !group
-        ? t('quota.unknown')
-        : worst !== undefined
-          ? `${Math.round(worst)}%`
-          : worstCount !== undefined
-            ? t('quota.remainingCount', { n: formatRemainingAmount(worstCount) })
-            : buckets.some((b) => b.disabled)
-              ? t('quota.disabled')
-              : t('quota.unknown')
-
-  const tone = failed
-    ? 'error'
-    : worst !== undefined
-      ? resolveQuotaTone(worst)
-      : worstCount !== undefined
-        ? resolveQuotaTone(worstCount === 0 ? 0 : 100)
-        : resolveQuotaTone(undefined)
+  const { matched, buckets, worst, worstCount, failed, stale, unavailable, familyName, value, tone } =
+    summarizeModelQuota(data, model, t)
 
   const fallbackSuffix = matched?.matchKind === 'family-fallback' ? ` (${t('quota.fallbackHint')})` : ''
   const ariaLabel = failed
@@ -296,12 +339,13 @@ export function AgYQuotaPill({
         tone={tone}
         stale={stale}
         unavailable={unavailable}
+        showClose={false}
+        refreshPlacement="header"
         onRefresh={() => {
           void refresh(true)
         }}
         refreshing={refreshing}
         refreshLabel={t('quota.refresh')}
-        closeLabel={t('quota.close')}
       >
         <QuotaDetails data={data} t={t} />
       </ComposerQuotaPill>

@@ -19,6 +19,10 @@ import { isResourceNotFoundError } from '../protocol/agent-link.js'
 import type { AgentLink, RequestTimerControl } from '../protocol/agent-link.js'
 import type { BridgeParkedCall, BridgeToolResult, McpToolBridge, OtelUsageSample } from '../bridge/mcp-bridge.js'
 import { BRIDGE_MCP_SERVER_NAME } from '../bridge/mcp-bridge.js'
+import { inspectToolArguments, safeKeyNames } from '../bridge/tool-args.js'
+import { isRecord } from '../core/guards.js'
+import type { QuotaAllowance, QuotaProbeOptions } from '../shared/model-groups.js'
+import type { AutoReviewDiagnostic, NativeImageGenerationMatch, PermissionDiagnostic } from './permission.js'
 import {
   describePermissionRequest,
   extractAutoReviewMeta,
@@ -27,15 +31,18 @@ import {
   matchOffloadedMediaRead,
   parsePermissionHandoff,
 } from './permission.js'
-import type { AutoReviewDiagnostic, NativeImageGenerationMatch, PermissionDiagnostic } from './permission.js'
 import {
   AGY_TURN_ERROR,
   AGY_TURN_UNEXPECTED,
   classifyUpstreamErrorNotice,
+  couldBeSingleLineWarningNotice,
   describeUpstreamErrorNotice,
   isModelNotFoundErrorText,
+  isQuotaCrossCheckCandidate,
   mayStillBecomeUpstreamErrorNotice,
 } from './upstream-errors.js'
+import type { TurnUsageAccountingOptions } from './usage-accounting.js'
+import { TurnUsageAccounting } from './usage-accounting.js'
 
 export {
   AGY_TURN_ERROR,
@@ -47,10 +54,6 @@ export {
 }
 
 export type TurnPhase = 'idle' | 'streaming' | 'awaiting-tools' | 'settled' | 'terminated'
-import { inspectToolArguments, safeKeyNames } from './tool-args.js'
-import { TurnUsageAccounting } from './usage-accounting.js'
-import type { TurnUsageAccountingOptions } from './usage-accounting.js'
-
 
 /**
  * [antigravity-acp team 2026-12-09 -06:00] 工具回包后自动续接被禁止派发宿主工具时的统一失败。
@@ -81,6 +84,14 @@ interface OpenBlock {
 
 export type PromptContent = ContentBlock[]
 
+/** 一次被拒的非预期原生活动。`toolName` 只在能安全识别出程序化工具名时给出。 */
+export interface NativeRefusalInfo {
+  kind: 'permission' | 'request'
+  detail: string
+  count: number
+  toolName?: string
+}
+
 export interface PromptTurnOptions {
   link: AgentLink
   bridge: McpToolBridge
@@ -101,7 +112,12 @@ export interface PromptTurnOptions {
   onUsageUpdate?(size: number | undefined, used: number | undefined): void
   onTerminate(reason: string, info?: { clean?: boolean; aborted?: boolean; resourceNotFound?: boolean }): void
   onPromptSettled?(turn: PromptTurn, response?: PromptResponse): void
-  onNativeRefusal?(info: { kind: 'permission' | 'request'; detail: string; count: number }): void
+  /**
+   * 额度交叉校验：回合以 429 或额度耗尽通告收尾时，强制探测一次所选模型是否还有额度。
+   * 返回 `remaining` 则改按 `RATE_LIMIT`（DSH 默认重试集合内的标准码）结束本轮，由重试策略退避重发。
+   */
+  probeQuotaAllowance?: (signal?: AbortSignal, options?: QuotaProbeOptions) => Promise<QuotaAllowance>
+  onNativeRefusal?(info: NativeRefusalInfo): void
   onNativeAutoApproved?(info: { toolCallId?: string; toolName?: string; autoReview: AutoReviewDiagnostic }): void
   onPermissionDiagnostic?(diagnostic: PermissionDiagnostic): void
   onBridgePermission?(tool: string): void
@@ -171,6 +187,11 @@ export class PromptTurn {
   #recoveryDispatchRefused = false
   #hasDeliveredImage = false
   #hasGeneratedImage = false
+  /** Caller cancellation remains authoritative during delayed quota settlement. */
+  #abortSignal: AbortSignal | undefined
+  #turnToolCallDelivered = false
+  #quotaProbePending = false
+  #quotaProbeAbort: AbortController | undefined
   #stepToolCallSeen = false
   readonly #stepToolCallIds = new Set<string>()
   readonly #priorStepToolCallIds = new Set<string>()
@@ -179,7 +200,18 @@ export class PromptTurn {
   #deferred: Array<{ kind: 'call'; call: BridgeParkedCall } | { kind: 'update'; update: SessionUpdate }> = []
   readonly #callbacks: Pick<
     PromptTurnOptions,
-    'onConfigOptions' | 'onUsageUpdate' | 'onTerminate' | 'onPromptSettled' | 'onNativeRefusal' | 'onNativeAutoApproved' | 'onPermissionDiagnostic' | 'onBridgePermission' | 'onOffloadedMediaPermission' | 'onNativeImageGenerationPermission' | 'onArgumentIssues'
+    | 'onConfigOptions'
+    | 'onUsageUpdate'
+    | 'onTerminate'
+    | 'onPromptSettled'
+    | 'probeQuotaAllowance'
+    | 'onNativeRefusal'
+    | 'onNativeAutoApproved'
+    | 'onPermissionDiagnostic'
+    | 'onBridgePermission'
+    | 'onOffloadedMediaPermission'
+    | 'onNativeImageGenerationPermission'
+    | 'onArgumentIssues'
   >
 
   constructor(sessionId: string, options: PromptTurnOptions) {
@@ -250,11 +282,11 @@ export class PromptTurn {
   }
 
   handleRequestPermission(request: RequestPermissionRequest): RequestPermissionResponse {
-    if (request.sessionId !== this.sessionId || this.#terminated || this.#promptSettled) {
+    if (request.sessionId !== this.sessionId || this.#terminated || this.#promptSettled || this.#recoveryDispatchRefused) {
       this.#reportPermissionDiagnostic(request)
       return { outcome: { outcome: 'cancelled' } }
     }
-    if (!this.#recoveryDispatchRefused) this.#promptTimer?.touch()
+    this.#promptTimer?.touch()
     // [antigravity-acp 2026-12-10 -06:00] 96ac323 marked all permission activity, not only denials.
     // A valid allow can precede a retryable-looking error; keep automatic retries off in that case (activity-guard probe).
     this.#recordPermissionActivity()
@@ -311,20 +343,15 @@ export class PromptTurn {
       return { outcome: { outcome: 'selected', optionId: allowance.optionId } }
     }
     this.#reportPermissionDiagnostic(request)
-    // [antigravity-acp team 2026-12-09 -06:00] 现象：原生工具被拒后 `AGY_NATIVE_ACTIVITY_REFUSED` 只说「有原生动作被拒」，
-    // 不说是哪个工具，用户和模型都无法判断该改用哪个 DSH 工具。证据：临时探针 refusal-names 在 80c79f9
-    // 通过、在 fcb2ef9 与整合候选失败——1.3.14-team.1 快照式整合保留了名字桶与消息拼接，却丢了 cf93cd4 在
-    // 这里传入的工具名。选择：按 cf93cd4 恢复，只传经 `safeRefusedToolLabel` 清洗的短标识符（含路径、空格
-    // 或超长的名字一律不写入消息）。验证：探针在整合候选通过。
-    this.#recordNativeRefusal('permission', 'session/request_permission', safeRefusedToolLabel(request.toolCall.name))
+    this.#recordNativeRefusal('permission', 'session/request_permission', nativeToolLabel(request))
     return rejection
       ? { outcome: { outcome: 'selected', optionId: rejection.optionId } }
       : { outcome: { outcome: 'cancelled' } }
   }
 
   handleUnexpectedNativeRequest(method: string): void {
-    if (this.#terminated || this.#promptSettled) return
-    this.#recordNativeRefusal('request', method)
+    if (this.#terminated || this.#promptSettled || this.#recoveryDispatchRefused) return
+    this.#recordNativeRefusal('request', method, nativeMethodLabel(method))
   }
 
   handleParkedCall(call: BridgeParkedCall): void {
@@ -396,6 +423,7 @@ export class PromptTurn {
     this.#betweenStepPermissionActivity = false
     this.#abortCleanup?.()
     this.#abortCleanup = undefined
+    this.#abortSignal = undefined
     if (signal) this.#attachAbort(signal)
     const deferred = this.#deferred
     this.#deferred = []
@@ -441,6 +469,11 @@ export class PromptTurn {
     this.#fail({ code: 'AGY_LINK_CLOSED', message: reason })
   }
 
+  /** 额度交叉校验进行中（此时 `promptSettled` 已为真，但回合还没有收尾）。 */
+  get quotaProbePending(): boolean {
+    return this.#quotaProbePending
+  }
+
   async nextChunk(): Promise<StreamChunk | undefined> {
     for (;;) {
       const chunk = this.#queue.shift()
@@ -475,7 +508,7 @@ export class PromptTurn {
     this.#wake()
     if (this.#parkTimer) clearTimeout(this.#parkTimer)
     this.#parkTimer = undefined
-    if (this.#promptSettled) this.dispose()
+    if (this.#promptSettled || this.#terminated) this.dispose()
     else if (this.awaitingToolResults) this.#promptTimer?.pause()
   }
 
@@ -528,7 +561,7 @@ export class PromptTurn {
       const bucket = this.#roundEnded ? this.#betweenStepRefusedTools : this.#stepRefusedTools
       if (bucket.size < 4) bucket.add(toolName)
     }
-    this.#callbacks.onNativeRefusal?.({ kind, detail, count })
+    this.#callbacks.onNativeRefusal?.({ kind, detail, count, ...(toolName !== undefined ? { toolName } : {}) })
   }
 
   #reportPermissionDiagnostic(request: RequestPermissionRequest): void {
@@ -565,12 +598,7 @@ export class PromptTurn {
       const resourceNotFound = isResourceNotFoundError(error)
       // [antigravity-acp team 2026-12-09 -06:00] 恢复步骤被栏截后，agent 侧的 cancel 常表现为 reject；
       // 按 80c79f9 恢复：此时必须报 `AGY_RECOVERY_DISPATCH_REFUSED`，而不是把取消当成普通链路错误。
-      this.#fail(this.#recoveryDispatchRefused ? recoveryDispatchFailure : {
-        code: readErrorCode(error),
-        message: resourceNotFound
-          ? '远端 ACP 会话已不存在或被清理（-32002），请重试以新建会话继续'
-          : (error instanceof Error ? error.message : String(error)),
-      }, false, resourceNotFound)
+      this.#fail(this.#recoveryDispatchRefused ? recoveryDispatchFailure : readPromptFailure(error), false, resourceNotFound)
     }
   }
 
@@ -595,7 +623,7 @@ export class PromptTurn {
       this.#pendingNoticeText = []
       this.#bufferingPotentialNotice = false
       if (this.#stepRefusals > 0) {
-        const refusedNames = this.#stepRefusedTools.size > 0 ? `（${[...this.#stepRefusedTools].join(', ')}）` : ''
+        const refusedNames = describeRefusedNativeTools([...this.#stepRefusedTools])
         // [antigravity-acp team 2026-12-11 -06:00] 现象：旧文案只说「因拒绝而空结束」，用户看不出为什么模型没改用
         // DSH 工具、该怎么办。证据：agy 把 ACP 权限拒绝记为 `user denied permission` 并停止本轮（docs/claims.md #62）。
         // 普通原生读文件现已由托管 hook 直接 deny 并提示改道（`MANAGED_READ_GATE_HOOK_SCRIPT`），还能走到这里的只有
@@ -604,7 +632,7 @@ export class PromptTurn {
         this.#fail({
           code: AGY_TURN_ERROR.NATIVE_ACTIVITY_REFUSED,
           message: `Antigravity ACP 拒绝了 ${this.#stepRefusals} 次原生能力或未识别工具的权限请求${refusedNames}；`
-            + 'agy 把权限拒绝当作用户否决并停止了本轮，模型没有机会改用 DSH 工具，本轮没有回复。请直接重试本轮。',
+            + 'agy 把权限拒绝当作用户否决并停止了本轮，模型没有机会改用 DSH 工具，本轮没有回复。请确认需要改用会话工具后再发起新请求。',
         }, true)
         return
       }
@@ -616,7 +644,7 @@ export class PromptTurn {
     }
     if (response.stopReason === 'end_turn') {
       const stepText = this.#stepTextParts.join('')
-      const notice = classifyUpstreamErrorNotice(stepText, this.#stepToolCallSeen)
+      const notice = classifyTerminalNotice(stepText, this.#stepToolCallSeen)
       if (notice !== undefined) {
         // [antigravity-acp team 2026-12-09 -06:00] 丢弃已缓冲的伪正文上游错误通告，不再向 DSH 流出 text-delta。
         // 现象：agy 在上游 HTTP 404/5xx 失败时先发 agent_message_chunk("⚠ NOT_FOUND (code 404): ...") 再以 end_turn 结束，
@@ -629,12 +657,65 @@ export class PromptTurn {
         this.#retryableUpstreamFailure = !this.#stepPermissionActivity
           && notice.code === AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE
           && isRetryableUpstreamErrorNotice(stepText)
-        this.#fail(notice, true)
+        this.#failNotice(notice, stepText)
         return
       }
     }
     this.#flushPendingNoticeText()
     this.finishRound(this.#usage.reconcileFinalStep(response.usage ?? undefined))
+  }
+
+  /**
+   * 上游错误通告收尾。`agy` 对上游 429 会自行连试多次后才把通告写成正文（docs/changelog.md 1.3.x），
+   * 而 gRPC `RESOURCE_EXHAUSTED` 同时覆盖套餐额度与按分钟的速率限制，单凭文案分不清。
+   * 这里用一次强制额度探测交叉校验：所选模型所属额度组每个窗口都有余量，就不是额度耗尽，
+   * 改按 `RATE_LIMIT` 结束，交给 DSH 重试策略（默认 5 次、指数退避）吸收；
+   * 探测结论为 `exhausted` / `unknown`，或没有配置探测时，保持文案分类不变。
+   *
+   * 仅在本轮尚未交付工具、当前步没有权限或待结算工具活动，且还没向宿主交付输出时改判。
+   * 否则重发整次请求可能让宿主历史与 ACP 会话历史分叉，须维持原判定。
+   */
+  #failNotice(notice: LlmFailure, stepText: string): void {
+    const probe = this.#callbacks.probeQuotaAllowance
+    const quotaCandidate = isQuotaCrossCheckCandidate(stepText, notice)
+    if (!probe || !quotaCandidate || this.#turnToolCallDelivered || this.stepHadToolActivity || this.#hasEmittedChunks) {
+      this.#fail(notice, true)
+      return
+    }
+    // prompt 结算时 `dispose()` 已摘掉调用方的中止监听；探测期间（最长 `QUOTA_PROBE_TIMEOUT_MS`）
+    // 用户仍可能点停止，重新挂上，让「已取消」压过探测结论。
+    if (this.#abortSignal) this.#attachAbort(this.#abortSignal)
+    // 重新挂载时信号可能已中止：`#attachAbort` 会同步收尾本回合，此后不再启动探测。
+    if (this.terminated) return
+    const probeAbort = new AbortController()
+    this.#quotaProbeAbort = probeAbort
+    this.#quotaProbePending = true
+    const probeSignal = this.#abortSignal ? AbortSignal.any([this.#abortSignal, probeAbort.signal]) : probeAbort.signal
+    // 显式额度耗尽文案只接受 exact / specific 精确组匹配推翻，禁止仅靠宽泛 family-fallback 误改判。
+    const probeOptions: QuotaProbeOptions = {
+      allowFamilyFallback: notice.code !== AGY_TURN_ERROR.QUOTA,
+    }
+    // 经微任务调用：注入的探测同步抛错时也走同一条兜底，而不是逃进 `#drive` 的 catch 丢失原分类。
+    void Promise.resolve()
+      .then(() => this.terminated ? 'unknown' : probe(probeSignal, probeOptions))
+      .then(
+        (allowance) => {
+          if (this.terminated) return
+          if (allowance !== 'remaining') {
+            this.#fail(notice, true)
+            return
+          }
+          // ACP emitted text, not a structured provider failure. Route this banner
+          // using probe evidence while keeping its raw text and status intact.
+          this.#fail({ ...notice, code: 'RATE_LIMIT', message: stepText.trim() }, true)
+        },
+        () => {
+          if (!this.terminated) this.#fail(notice, true)
+        },
+      )
+      .finally(() => {
+        this.#quotaProbePending = false
+      })
   }
 
   #mapStopReason(stopReason: StopReason): LlmFailure | undefined {
@@ -660,11 +741,19 @@ export class PromptTurn {
   #fail(failure: LlmFailure, clean = false, resourceNotFound = false): void {
     if (this.#failure) return
     this.#failure = failure
+    this.#pendingNoticeText = []
+    this.#bufferingPotentialNotice = false
+    // Cancel the original read-only probe; a late result cannot settle a failed/aborted turn.
+    this.#quotaProbePending = false
+    this.#quotaProbeAbort?.abort()
+    this.#quotaProbeAbort = undefined
+    this.#terminated = true
     this.finishRound()
     this.dispose()
     this.#deferred = []
-    this.#terminated = true
-    if (this.#promptStarted && !this.#promptSettled) void this.#link.cancel(this.sessionId).catch(() => undefined)
+    if (this.#promptStarted && !this.#promptSettled && !this.#recoveryDispatchRefused) {
+      void this.#link.cancel(this.sessionId).catch(() => undefined)
+    }
     this.#callbacks.onTerminate(failure.message, {
       ...(clean ? { clean: true } : {}),
       ...(this.#aborted ? { aborted: true } : {}),
@@ -723,6 +812,7 @@ export class PromptTurn {
         if (toolCallId !== undefined && this.#priorStepToolCallIds.has(toolCallId)) return
         if (toolCallId !== undefined) this.#stepToolCallIds.add(toolCallId)
         this.#stepToolCallSeen = true
+        this.#flushPendingNoticeText()
         return
       }
       default:
@@ -748,7 +838,10 @@ export class PromptTurn {
       if (text.trim().length > 0) this.#stepHasOutput = true
       if (this.#bufferingPotentialNotice) {
         this.#pendingNoticeText.push({ messageId, text })
-        if (mayStillBecomeUpstreamErrorNotice(this.#stepTextParts.join(''), this.#stepToolCallSeen)) return
+        const stepText = this.#stepTextParts.join('')
+        if (!this.#stepToolCallSeen && (
+          couldBeSingleLineWarningNotice(stepText) || mayStillBecomeUpstreamErrorNotice(stepText, false)
+        )) return
         this.#flushPendingNoticeText()
         return
       }
@@ -792,6 +885,7 @@ export class PromptTurn {
 
   #emitToolCallBlock(call: BridgeParkedCall): void {
     this.#stepHasOutput = true
+    this.#turnToolCallDelivered = true
     this.#stepToolCallSeen = true
     this.#flushPendingNoticeText()
     this.closeOpenBlock()
@@ -818,6 +912,7 @@ export class PromptTurn {
   }
 
   #attachAbort(signal: AbortSignal): void {
+    this.#abortSignal = signal
     if (signal.aborted) {
       this.abort(String(signal.reason ?? 'aborted'))
       return
@@ -845,9 +940,76 @@ export function isRetryableUpstreamErrorNotice(text: string): boolean {
   return false
 }
 
-function readErrorCode(error: unknown): string {
-  if (error && typeof error === 'object' && 'code' in error && typeof error.code === 'string') return error.code
-  return AGY_TURN_UNEXPECTED
+/**
+ * 可以原样写进报错的名称，各自只收程序化标识符的字符：原生工具名是 snake_case（`read_file`、`view_file`），
+ * ACP 方法名是 `fs/read_text_file` 这种带斜杠的两段式。title、参数、路径一律进不来。
+ */
+const NATIVE_TOOL_NAME_RE = /^[A-Za-z0-9_]{1,64}$/
+const ACP_METHOD_NAME_RE = /^[a-z][a-z0-9_]*(?:\/[a-z][a-z0-9_]*)+$/
+
+function safeNativeLabel(name: unknown, pattern: RegExp): string | undefined {
+  // 正则的行尾锚点会匹配结尾换行之前的位置，所以另外把换行排除掉。
+  return typeof name === 'string' && !/[\r\n]/.test(name) && pattern.test(name) ? name : undefined
+}
+
+/** 权限请求里的工具名；`mcp_` 前缀的是桥工具（哪怕没匹配上），不能当成原生工具点名。 */
+function nativeToolLabel(request: RequestPermissionRequest): string | undefined {
+  const label = safeNativeLabel(request.toolCall.name, NATIVE_TOOL_NAME_RE)
+  return label !== undefined && !label.startsWith('mcp_') ? label : undefined
+}
+
+function nativeMethodLabel(method: string): string | undefined {
+  return safeNativeLabel(method, ACP_METHOD_NAME_RE)
+}
+
+function describeRefusedNativeTools(toolNames: readonly string[]): string {
+  if (toolNames.length === 0) return ''
+  return (
+    `（被拒的原生能力：${toolNames.join('、')}。` +
+    `这类原生调用在本集成中不受支持，模型需改用随会话工具 mcp_${BRIDGE_MCP_SERVER_NAME}_*；agy 在权限请求被拒后会直接结束回合）`
+  )
+}
+
+/**
+ * [antigravity-acp 2026-12-21 -06:00] Prompt rejection used to copy only code/message
+ * and replace the -32002 message. AgentLink supplies JSON-RPC separately; forward
+ * it and provider fields unchanged, without making the rejection retryable.
+ * Offline wire-rejection probe; no live provider verification.
+ */
+function readPromptFailure(error: unknown): LlmFailure {
+  const original = isRecord(error) ? error : undefined
+  const carried = isRecord(original?.failure) ? original.failure : undefined
+  const wire = isRecord(original?.jsonRpc) ? original.jsonRpc : undefined
+  const code = original?.code ?? carried?.code
+  const message = original?.message ?? carried?.message ?? wire?.message
+  const status = original?.status ?? carried?.status
+  const providerRetryAfterMs = original?.providerRetryAfterMs ?? carried?.providerRetryAfterMs
+  const requestId = original?.requestId ?? carried?.requestId
+  const offloadImages = original?.offloadImages ?? carried?.offloadImages
+  const failure: LlmFailure & { jsonRpc?: Record<string, unknown> } = {
+    code: typeof code === 'string' ? code : AGY_TURN_UNEXPECTED,
+    message: typeof message === 'string' ? message : String(error),
+    ...(typeof status === 'number' ? { status } : {}),
+    ...(typeof providerRetryAfterMs === 'number' ? { providerRetryAfterMs } : {}),
+    ...(typeof requestId === 'string' ? { requestId: requestId as NonNullable<LlmFailure['requestId']> } : {}),
+    ...(typeof offloadImages === 'number' ? { offloadImages } : {}),
+    ...(wire !== undefined ? { jsonRpc: wire } : {}),
+  }
+  return failure
+}
+
+/**
+ * [antigravity-acp 2026-12-21 -06:00] 79ec563 / 0b6a9b2 record weekly and
+ * five-hour quota banners with reset countdowns. Keep explicit one-line quota
+ * messages whole instead of clipping the countdown. Other warnings still use
+ * the stricter upstream classifier. Offline split-banner probe; live CLI unverified.
+ */
+function classifyTerminalNotice(text: string, toolCallSeen: boolean): LlmFailure | undefined {
+  if (toolCallSeen) return undefined
+  const raw = text.trim()
+  const quota = /^⚠[ \t]*(?:(?:\d+[- ](?:hour|day|week)s?|weekly|daily|monthly|individual)\s+)?(?:third[- ]party\s+)?(?:usage limit reached|quota (?:reached|exceeded|exhausted|limit reached))\b[^\r\n]*$/i
+  if (!/[\r\n]/.test(raw) && quota.test(raw)) return { code: AGY_TURN_ERROR.QUOTA, message: raw }
+  return classifyUpstreamErrorNotice(text, false)
 }
 
 function renderContentText(content: unknown): string | undefined {
@@ -857,12 +1019,4 @@ function renderContentText(content: unknown): string | undefined {
     if (block.type === 'text' && typeof block.text === 'string') return block.text
   }
   return undefined
-}
-
-/** 只放行短的纯标识符工具名进入拒绝提示，路径、空格或超长名字一律丢弃（cf93cd4，2026-12-09 恢复）。 */
-function safeRefusedToolLabel(name: unknown): string | undefined {
-  if (typeof name !== 'string') return undefined
-  const trimmed = name.trim()
-  if (trimmed.length === 0 || trimmed.length > 48) return undefined
-  return /^[A-Za-z0-9_.:-]+$/.test(trimmed) ? trimmed : undefined
 }

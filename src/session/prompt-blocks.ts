@@ -5,8 +5,11 @@ import type { ContentBlock } from '@agentclientprotocol/sdk'
 import type { ImageAttachmentRef, StoredImageAttachment } from '@deepseek-ai/dsh-attachment'
 import type { ContentBlock as DshContentBlock, ImageBlock, RequestMessage } from '@deepseek-ai/dsh-llm'
 import { LlmError } from '@deepseek-ai/dsh-llm'
-import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
-import { withAbort } from '../runtime/abort.js'
+import type { McpCallToolResult } from '../bridge/mcp-types.js'
+import { withAbort } from '../core/abort.js'
+import { utf8Bytes } from '../core/guards.js'
+
+export { utf8Bytes }
 
 const MESSAGE_OPEN_PREFIX = '<dsh-message role="'
 const MESSAGE_OPEN_SUFFIX = '">'
@@ -32,10 +35,6 @@ export interface ImageContentOptions {
 
 export function textBlock(text: string): ContentBlock {
   return { type: 'text', text }
-}
-
-export function utf8Bytes(text: string): number {
-  return Buffer.byteLength(text, 'utf8')
 }
 
 export function encodeMessage(message: RequestMessage): string {
@@ -105,8 +104,8 @@ export async function appendMessageContent(
 export async function buildToolResultContent(
   blocks: readonly DshContentBlock[],
   options: ImageContentOptions,
-): Promise<CallToolResult['content']> {
-  const content: CallToolResult['content'] = []
+): Promise<McpCallToolResult['content']> {
+  const content: McpCallToolResult['content'] = []
   let hasImage = false
   for (const block of blocks) {
     if (options.signal?.aborted) throw new LlmError('图像读取已取消', 'ABORTED')
@@ -137,10 +136,10 @@ export async function buildToolResultContent(
 export async function buildMidTurnHostContent(
   messages: readonly RequestMessage[],
   options: ImageContentOptions,
-): Promise<CallToolResult['content']> {
+): Promise<McpCallToolResult['content']> {
   if (messages.length === 0) return []
   const encoded = messages.map((message) => encodeMessage(message)).join('\n')
-  const content: CallToolResult['content'] = [
+  const content: McpCallToolResult['content'] = [
     {
       type: 'text',
       text: `${MID_TURN_EVENTS_OPEN}\n${MID_TURN_EVENTS_NOTICE_TEXT}\n${encoded}\n${MID_TURN_EVENTS_CLOSE}`,

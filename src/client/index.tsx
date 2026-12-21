@@ -1,21 +1,25 @@
 /**
  * Web Client 插件入口（经 rolldown 打包成单文件 `dist/client.js`）。
  *
- * 硬契约：
- * - 不得导入任何 Node 原生模块（`tsconfig.client.json` 编译期锁定）；
- * - 不注册 `settings.section` / `plugins.bundle.config` 设置标签页，亦不声明未使用的 `remote.settings` 依赖；
- * - 适配 `dsh-provider-ui@1.1.2` `registerComposerQuotaSlot` 与共享 `startConflictRetry` 挂载 `remote.antigravity`。
+ * 不导入 Node 原生模块，不注册 `settings.section` / `plugins.bundle.config` 或依赖 `remote.settings`。
+ * - 通过 `dsh-provider-ui@1.2.3` 注册输入框额度药丸和模型菜单选项及子面板；
+ * - `remote.antigravity` 不写进 `inject`，采用共享 `startConflictRetry` 挂载并启动 `watchEvents` 实时流。
  */
 import {
   type Disposer,
   type DshClientContext,
   type DshComposerSlotProps,
+  type DshModelMenuOptionsSlotProps,
+  type DshModelMenuPaneSlotProps,
   type DshSlotRegistry,
   registerComposerQuotaSlot,
+  registerModelMenuOptionSlot,
+  registerModelMenuPaneSlot,
 } from 'dsh-provider-ui'
 import { startConflictRetry } from '../shared/retry.js'
 import { PACKAGE_NAME } from '../shared/rpc-contract.js'
 import { type ClientLocaleServiceLike, registerClientLocales, resolveProviderUiMessages } from './i18n.js'
+import { AgYModelMenuOption, AgYModelMenuPane, MODEL_MENU_PANE_KEY } from './model-menu.js'
 import { AgYQuotaPill, type ModelDirectoryStoreLike } from './quota-view.js'
 import { type ClientContextLike, createAntigravityClientApi, mountAntigravityRemote } from './remote.js'
 
@@ -57,10 +61,10 @@ const clientPlugin = {
 
     ctx.effect(() => api.startEventStream(), 'antigravity-acp: watch host events')
 
-    // [dsh-bundle-antigravity-acp 2026-12-07 -06:00] 不向 settings.section / plugins.bundle.config 注册独立设置标签页。
-    // 现象与理由：团队账号登录、多账号路由与额度已由统一「模型账号」页（@local/dsh-codex-accounts）接管，
-    // 保留独立设置页入口会误导进入旧手动授权路径；此处省略 registerProviderSettings 及未使用的 remote.settings 注入，
-    // 保留 remote.antigravity 挂载、实时事件流与输入框右侧额度药丸（AgYQuotaPill）。
+    // [dsh-bundle-antigravity-acp 2026-12-20 -06:00] 上游 2.4.6 的 registerProviderSettings 会重新注册
+    // settings.section 和 plugins.bundle.config；6df6cc7 移除了这两个重复入口，避免绕回旧手动授权。
+    // 此处保留独立的额度药丸、模型菜单与 remote 事件流；设置页仍由宿主 auto: false 抑制，不依赖 remote.settings。
+    // 临时 Vitest 探针核对实际注册和挂载；不覆盖已安装客户端或实际账号登录、切换。
 
     ctx.inject(['slots', 'modelDirectories'], (scope) => {
       const renderQuotaPill = (props: DshComposerSlotProps) => {
@@ -82,6 +86,45 @@ const clientPlugin = {
             renderQuotaPill,
           ),
         'antigravity-acp: composer quota slot',
+      )
+
+      const renderModelMenuOption = (props: DshModelMenuOptionsSlotProps) => {
+        const sessionId = props.sessionId
+        const store = sessionId ? scope.modelDirectories?.directoryFor(sessionId)?.store : undefined
+        return <AgYModelMenuOption openPane={props.openPane} store={store} api={api} locale={getLocale()} />
+      }
+      renderModelMenuOption.displayName = 'AntigravityBoundModelMenuOption'
+
+      scope.effect(
+        () =>
+          registerModelMenuOptionSlot(
+            scope,
+            {
+              id: 'antigravity-account-quota',
+              order: 100,
+              messages: () => resolveProviderUiMessages(getLocale()),
+            },
+            renderModelMenuOption,
+          ),
+        'antigravity-acp: model menu option slot',
+      )
+
+      const renderModelMenuPane = (props: DshModelMenuPaneSlotProps) => (
+        <AgYModelMenuPane locked={props.locked} reportFailure={props.reportFailure} api={api} locale={getLocale()} />
+      )
+      renderModelMenuPane.displayName = 'AntigravityBoundModelMenuPane'
+
+      scope.effect(
+        () =>
+          registerModelMenuPaneSlot(
+            scope,
+            {
+              key: MODEL_MENU_PANE_KEY,
+              messages: () => resolveProviderUiMessages(getLocale()),
+            },
+            renderModelMenuPane,
+          ),
+        'antigravity-acp: model menu pane slot',
       )
     })
   },

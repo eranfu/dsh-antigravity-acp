@@ -4,6 +4,97 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 2.4.6 · 2026-12-21（升级 `dsh-provider-ui@1.2.3` 并移除 MCP/ACP 运行时 SDK 依赖）
+
+- **依赖：将构建期依赖 `dsh-provider-ui` 从 `^1.2.2` 升级至 `^1.2.3`**（[package.json](../package.json)、[package-lock.json](../package-lock.json)、[docs/development.md](development.md)）：
+  - 同步纳入 `dsh-provider-ui@1.2.3` 对 DSH `^0.3.0-rc.1`（对齐 `0.3.0-rc.4` / `cordis@4.2.1`）的依赖区间放宽与 14 个槽位契约校验，重打 `dist/client.js`。
+- **重构：移除 `@modelcontextprotocol/sdk` 与 `@agentclientprotocol/sdk` 运行时依赖，精简传输层状态机**（[src/bridge/mcp-bridge.ts](../src/bridge/mcp-bridge.ts)、[src/bridge/mcp-scope.ts](../src/bridge/mcp-scope.ts)、[src/bridge/mcp-types.ts](../src/bridge/mcp-types.ts)、[src/protocol/acp-types.ts](../src/protocol/acp-types.ts)、[src/protocol/agent-stream.ts](../src/protocol/agent-stream.ts)、[src/session/prompt-blocks.ts](../src/session/prompt-blocks.ts)）：
+  - MCP 桥由有状态 `McpServer` + `StreamableHTTPServerTransport` 重构为纯 `node:http` 无状态 JSON-RPC 2.0 + `tools/call` 单次 SSE 流内联 `notifications/tools/list_changed` 与 `notifications/cancelled` 取消传播；`BridgeScope` 通道表收敛为轻量 `sessionIds: Set<string>`，消除通道异步初始化与延迟关闭竞态。
+  - ACP stdio 帧流改用原生 Node 流有界（64 MiB）NDJSON 编解码（`ndjsonStreamFromStdio`）替代 SDK `ndJsonStream` 与 Web Streams 中转，`PROTOCOL_VERSION` 改为本地常量 `1`。
+  - 两包均由 `dependencies` 移至 `devDependencies`（仅保留编译期类型与测试客户端），生产运行时依赖收口为 `@deepseek-ai/schemastery` 与 `undici`。
+- **验证**：`npm run check`（27 套件，358 passed / 4 skipped）、`CI=true npm run check`、`dist/*.js` 零运行时 SDK 引用校验，以及真实本机 `agy 1.6.1` 端到端回归（`npm run test:real`，10/10）全部通过。
+
+## 2.4.5 · 2026-12-21（429 与额度通告交叉校验并按 `RATE_LIMIT` 重试）
+
+- **429 与额度类通告在收尾前做一次额度交叉校验，探测有余量时按 `RATE_LIMIT` 重试**（[#35](https://github.com/AlaIchhe/dsh-antigravity-acp/pull/35)，[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/round-orchestrator.ts](../src/session/round-orchestrator.ts)、[src/shared/model-groups.ts](../src/shared/model-groups.ts)、[src/runtime/agy-usage.ts](../src/runtime/agy-usage.ts)、[docs/claims.md](claims.md) #76）：
+  - 现象：2026-12-20 22:07（HKT）本机 `gemini-4-neon` 新会话首轮以 `RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).` 收尾，而 7 分钟后 `agy usage --json` 显示 Gemini 周额度与 5 小时额度均剩 100%。gRPC `RESOURCE_EXHAUSTED` 同时覆盖套餐额度与按分钟的速率限制，2.4.2 的文案分类只能做到「不误报为额度耗尽」，这种瞬时 429 仍然一次就结束本轮。
+  - 处理：通告为 HTTP 429、额度类或不带状态前缀的裸 `Resource has been exhausted` 时，强制跑一次 `agy usage --json`（绕开 Host 侧 2 分钟缓存，最多等 12 秒）。所选模型所属额度组的每个启用窗口都能证明剩余高于 2% 时，改按 DSH 标准 `RATE_LIMIT` 结束本轮——它在默认重试策略的可重试码里（最多 5 次、指数退避），由 DSH 重试吸收。其余情况维持 2.4.2 的文案分类：任一窗口不高于 2%、按次数计的窗口为 0、有窗口拿不出读数（`unknown`）、探测失败、超时、CLI 缺失或模型没有匹配的额度组；显式 `QUOTA` 耗尽文案还额外禁止仅靠宽泛 `family-fallback` 推翻原判定。改判后的报错只转述上游原话，不再附带「额度已耗尽、请升级套餐」这类已被探测否定的判断。
+  - 让重试真正成立：DSH 重试的是同一步、同一段输入。`classifyTurnOutcome` 原先把复用会话首次「已结算的 error」判为 `cancelled`，会保留旧会话并推进发送游标，原样重试随即被判成「没有严格追加的新输入」（`AGY_SESSION_UNRECOVERABLE`）。改判出的 `RATE_LIMIT` 现在一律按 `failed` 丢弃映射，重试走冷重放（新增回归用例固定这两种结局）。
+  - 边界与合并期契约加固：只对本次请求尚未交付任何工具调用的回合改判，已回喂工具结果的回合重发整次请求会让宿主历史与 ACP 会话历史分叉；对首块疑似单行 `⚠ …` 通告做轻量暂缓发射（普通正文零延迟，确认非错误通告或出现多行/工具时立即原样透传，确认错误通告后丢弃），既避免探测挂起期聊天区闪现原文，也防止探测期间用户取消时经 `dsh-agent-loop` 的 `interruptedBlocks()` 把 429 通告写入正式 `assistant/message`；探测期间用户取消仍按 `ABORTED` 收尾，消费者在探测期间提前关流也会中止本回合，迟到的探测结论作废（否则会经 `onTerminate` 按同一个桥作用域取消下一轮的挂起工具调用）；额度组判定沿用设置页的 4 级匹配（显式 `QUOTA` 文案仅接受 `exact`/`specific` 命中）；探测的等待时间以 12 秒为上限，执行器来不及退出时不再采纳迟到的结果。
+  - 代价：出错路径多一次 CLI 冷启（约 6–7 秒）；`agy` 自身对上游 429 已连试多次，DSH 的 5 次重试是其后的补充，真实限流持续时最终仍会以 `RATE_LIMIT` 失败并显示通告原文。
+  - 验证：新增 [tests/quota-probe-retry.test.ts](../tests/quota-probe-retry.test.ts)（23 例，含真实 `agy 1.6.1` L3 契约快照用例、单行/多行 `⚠` 通告缓冲回归、裸资源耗尽与 `family-fallback` 保护，以及两个走真实适配器的回归：复用会话原样重试、探测期间提前关流）；`npm run check` 27 套件（357 passed / 4 skipped）全绿。真实的 429 无法按需复现，未做真机验证。
+
+## 2.4.4 · 2026-12-21（适配 dsh-provider-ui@1.2.2 与模型选择器账号/额度子面板）
+
+- 将构建期依赖 `dsh-provider-ui` 从 `^1.2.0` 升级至 `^1.2.2`（[package.json](../package.json)、[package-lock.json](../package-lock.json)），纳入 `Modal` 的 `showClose`/`headerAction` 扩展（1.2.1）、`readTurnTailData` 安全读取辅助与 9 个 DSH 0.3.x 槽位的完整编译期契约校验（1.2.2）。
+- 新增模型选择器扩展（[src/client/model-menu.tsx](../src/client/model-menu.tsx)、[src/client/index.tsx](../src/client/index.tsx)）：接入 `conversation.input.model.options` 与 `conversation.input.model.pane`，在选中 `antigravity-acp` 的会话中提供「账号与额度」子面板。
+  - 根菜单入口无包裹 DOM，直接渲染 `role="menuitem"` 且带 `data-model-menu-pane` 以满足方向键/Tab 导航及退出子面板后的焦点还原；仅同步读取客户端额度缓存，打开根菜单零额外 RPC。
+  - 子面板按需拉取账号列表并订阅 `watchEvents` 与 SWR 额度，支持一键切换账号（`notifyAccountChanged` 实时联动药丸与设置页）、手动刷新额度、一次性 `ref` 初始焦点、`locked` 禁用态与宿主 `reportFailure` toast 错误提示；复用 `QuotaDetails`、`useSelectedModel` 与 `summarizeModelQuota`（[src/client/quota-view.tsx](../src/client/quota-view.tsx)）。
+- 补齐中英文词条（[locale/zh.json](../locale/zh.json)、[locale/en.json](../locale/en.json) 共新增 7 个 `modelMenu.*` 键），同步客户端源码注释、[开发与验证文档](development.md) 及测试版本引用；补充 `tests/client-ui.test.ts` 与 `tests/client-bundle.test.ts` 对模型菜单双槽位与 6 槽位生命周期的断言。
+- 验证：`npm run check` 全绿（`check:baseline` 通过 `agy 1.6.1`；`biome check` 119 文件零错误；`tsc` 双配置零错误；`dist/client.js` 265,559 bytes；26 个测试文件 334 passed / 4 skipped，零 React `act()` 警告）。
+
+## 2.4.3 · 2026-12-20（适配 dsh-provider-ui@1.2.0）
+
+- 将构建期依赖 `dsh-provider-ui` 从 `^1.1.2` 升级到 `^1.2.0`（[package.json](../package.json)、[package-lock.json](../package-lock.json)），兼容泛型化的 `DshClientContext` / `DshSlotRegistry` 契约与新版浮层头部原语。
+- 适配新版 `ComposerQuotaPill` 浮层头部控制（[src/client/quota-view.tsx](../src/client/quota-view.tsx)）：启用 `showClose={false}` 与 `refreshPlacement="header"`，移除冗余底部刷新行与顶部关闭按钮（保留 `Escape` 与点击外部关闭），长标题自动单行省略并保留悬停全称，刷新按钮自动采用 `subtle` 样式。`quota.close` 仍保留用于 `UiMessages.close`。
+- 同步客户端源码注释、[开发与验证文档](development.md) 及测试版本引用；补充 `tests/client-ui.test.ts` 与 `tests/client-bundle.test.ts` 对 `1.2.0` 浮层头部刷新按钮、无关闭按钮、标题悬停提示与 `Escape` 关闭的断言。
+- 验证：`npm run check` 全绿（26 个测试文件，332 passed / 4 skipped，零 React `act()` 警告；`dist/client.js` 248,853 bytes）。
+
+## 2.4.2 · 2026-12-19（修复托管新会话 429 与额度误报）
+
+- **调整托管 Agent 与会话指令的分工**（[#32](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/32)、[#33](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/33)）：`dsh-bridge` 保留原名称、描述、工具白名单和权限钩子，原正文逐字移入新会话的 `<dsh-tool-policy>`，不再作为自定义 Agent 系统提示段。新增[真实会话验收](development.md)，与只验证握手的契约检查分开。见[实机记录 #73–75](claims.md)。
+- **修复通用 429 被误报为额度耗尽**（[#32](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/32)、[#33](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/33)）：`Resource has been exhausted (e.g. check quota).` 无论是否带 `RESOURCE_EXHAUSTED (code 429)` 前缀，都按 `AGY_UPSTREAM_ERROR_NOTICE` 结束本轮。只有上游明确说明额度或积分耗尽时才返回 `QUOTA`。未新增重试或切换 Agent；此项修复不改变上游是否接受请求。
+
+- **升级后请新建对话验证**，无需删除旧会话或修改托管文件。`agy 1.6.1` 实测 Gemini Neon 新会话返回 `OK`，Claude Sonnet 5.5 连续两批 MCP 工具调用通过。原生读取拒绝后的续轮曾超时一次，同配置复测通过。真实的账号额度限制仍然有效。
+
+## 2.4.1 · 2026-12-19（原生 `read_file`/`view_file` 带内拒绝加固与 `agy 1.6.1` 基线同步）
+
+- **修复：模型改用原生 `read_file`/`view_file` 时不再整轮中断，`AGY_NATIVE_ACTIVITY_REFUSED` 报错点名被拒的原生工具**（PR #31，[src/runtime/custom-agent.ts](../src/runtime/custom-agent.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/round-orchestrator.ts](../src/session/round-orchestrator.ts)、[docs/claims.md](claims.md) #72）：
+  - 现象：2026-12-18/19 两次 `claude-opus-5-5` 会话在正常使用随会话工具若干步后，读文件时改用原生 `read_file`。托管钩子把它送进 `session/request_permission`，插件按红线拒绝；而 `agy` 在确认被拒的同一 goroutine 内即取消整轮——同批并行调用全部 `Step was canceled`、其后不再有模型请求，DSH 只看到一段 reasoning 后的 `AGY_NATIVE_ACTIVITY_REFUSED`。被拒的权限请求救不回来，能救的只有不让它走这条路。
+  - 托管 `hooks/force-ask.mjs` 由恒返回 `force_ask` 改为门控：路径落在当前会话自己的 `brain/<conversationId>/` 目录内（`agy` 落盘的工具图片、原生生成的图片，插件可能放行）时仍 `force_ask`，交 `media-path-guard` 裁决；其余原生读取直接 `{"decision":"deny","reason":…}` 带内拒绝，原因写明只是这一次原生调用被拒、请改用 `mcp_dsh-tools_read` 继续。同一 matcher 里的 `generate_image`，以及认不出 `toolCall` 或路径参数的载荷，仍回落 `force_ask`（即原行为）；认不出会话 id 时，任何 `brain/<id>/` 目录内的路径都交插件裁决。钩子只看路径字符串、不做任何文件系统访问（同步 stat/realpath 在挂起的挂载上会拖过钩子超时，而超时即 fail-open），字面路径里不含 `brain/<id>/` 的软链接别名因此会被拒绝，模型改用随会话工具读图即可。没有扩大任何放行范围：钩子只会把原本要交插件裁决的请求提前拒掉；仍交插件裁决的请求被插件拒绝时，回合照旧结束。
+  - 钩子按「`agy` 对出错或超时的用户/工作区钩子 fail-open」设计：任何异常都回落 `force_ask`、只输出一个 JSON 对象、以 0 退出；stdin 不关闭时在钩子超时前 5 秒主动回落，node 启动本身已经吃掉预算时立即回落。`DSH_READ_GATE_DEBUG=1` 时把被兜底的内部异常写到 stderr，测试据此断言没有用例是靠兜底通过的。
+  - **合并期契约加固**：对齐 `agy 1.6.1` `hooks.proto` / `media-path-guard.ts` 契约，直接拒绝含 `..` 穿越段的路径（避免原字符串误命中 `brain/<id>/` 退回 `force_ask`）；载荷提供权威 `artifactDirectoryPath` 时优先按精确目录前缀匹配以消除工作区伪造 `brain/<id>/` 误判；缺失显式会话 ID 时补充读取 `jsonhook.runCommandHook` 注入的 `ANTIGRAVITY_CONVERSATION_ID` 环境变量；将 `nativeReadToolLabel` 重命名为 `nativeToolLabel` 并补齐单测。
+  - `turn-runner` 记录每次被拒的原生能力名称（工具名只收 snake_case、ACP 方法名只收 `fs/read_text_file` 这种两段式，`mcp_` 前缀的桥工具不点名），`AGY_NATIVE_ACTIVITY_REFUSED` 末尾追加「被拒的原生能力：…」；`onNativeRefusal` 回调与日志同步带上名称。
+  - **测试**：新增 [tests/managed-read-gate-hook.test.ts](../tests/managed-read-gate-hook.test.ts)（真实子进程跑钩子：40 个 stdin 载荷决策表、看门狗、`..` 穿越、`artifactDirectoryPath` 与 `ANTIGRAVITY_CONVERSATION_ID` 兜底、与 `media-path-guard` 及桥服务名的钉死、只导入 `node:path`、落盘一致）、[tests/native-refusal-message.test.ts](../tests/native-refusal-message.test.ts)（`PromptTurn` 报错文案，拒绝响应与输出块保持不变）与真机 [tests/real-native-read-gate.test.ts](../tests/real-native-read-gate.test.ts)。
+  - **真机验证**（`agy 1.5.32` 与 `agy 1.6.1`）：`claude-opus-5-5` 与 `gemini-4-neon` 均通过，最终版钩子在两版上各复跑一次、均未跳过——模型在同一步并行发出原生 `read_file` 与 `mcp_dsh-tools_read`，原生调用以 `tool call denied by pre-tool hook` 失败，同批桥调用照常完成，回合正常收尾并读出金丝雀串。模型若直接遵守工具策略、不碰原生工具，用例在基线断言后显式跳过。
+- **契约基线：同步 `agy 1.6.1` 契约快照并登记 `gemini-helium` 实测上限**（[tests/contracts/fixtures/agy-contract-snapshot.json](../tests/contracts/fixtures/agy-contract-snapshot.json)、[docs/claims.md](claims.md) #71、[README.md](../README.md)、[docs/reference.md](reference.md)）：
+  - 核验 `agy 1.6.1` 对 ACP 协议零破坏性变更，隔离真机探针证实新模型 `gemini-helium`（`low`/`medium`/`high`/`xhigh`）`usage_update.size = 1,048,576`、`maxOutputTokens = 262,144`，有效上限 `786,432` 与现有 `AGY_ACP_EFFECTIVE_MAX_CONTEXT_WINDOW` 一致。
+- **验证**：`npm run check`（含 `agy 1.6.1` 离线 + 零 token 活体契约门禁）与 `CI=true npm run check`（25 套件通过 / 1 跳过，323 passed / 6 skipped）全绿。
+
+## 2.4.0 · 2026-12-18（MCP 工具预载就绪门禁与非阻塞 SWR 实时推送额度架构）
+
+- **修复：MCP 工具预载就绪门禁、两级自愈重试与桥侧 HTTP 诊断日志**（[src/bridge/mcp-types.ts](../src/bridge/mcp-types.ts)、[src/bridge/mcp-scope.ts](../src/bridge/mcp-scope.ts)、[src/bridge/mcp-bridge.ts](../src/bridge/mcp-bridge.ts)、[src/core/errors.ts](../src/core/errors.ts)、[src/session/session-lifecycle.ts](../src/session/session-lifecycle.ts)、[src/session/adapter.ts](../src/session/adapter.ts)、[docs/claims.md](../docs/claims.md) #70）：
+  - 针对上游 `agy` 在 `session/new` / `resume` / `fork` 期间 `preloadMCPServers` 静默吞错、随后执行期 `GetAccessorFromSpecs` 异步重试导致首轮以 0 MCP 工具发给模型的竞态，在 `McpToolBridge` 暴露 `hasListedCurrentTools()` 与 `scopeDiagnostics()`，并在 `SessionLifecycleService` 增加预载就绪门禁：未收到 `tools/list` 时依次执行「轮换 token 同链路重试 → 优雅退位旧进程冷启重试 → 抛出 `AGY_MCP_PRELOAD_FAILED` 阻断 0 工具空跑」。
+  - 补齐 `McpToolBridge.#handleHttp` 在 `401`、`404` 及 `>=400` 响应下的诊断记录与作用域 HTTP 状态观测。
+- **重构：Host 侧非阻塞 SWR + 持久化磁盘缓存 + `watchEvents` 实时推送额度架构，彻底消除 `/api/antigravity/readQuota` HTTP 502**（[src/shared/rpc-contract.ts](../src/shared/rpc-contract.ts)、[src/remote/quota-store.ts](../src/remote/quota-store.ts)、[src/remote/service.ts](../src/remote/service.ts)、[src/index.ts](../src/index.ts)、[src/client/remote.ts](../src/client/remote.ts)、[src/client/hooks.ts](../src/client/hooks.ts)、[src/client/quota-view.tsx](../src/client/quota-view.tsx)）：
+  - 拆分独立的 `QuotaStore` 状态机，支持 `mode: 'swr'` 毫秒级非阻塞返回内存/磁盘快照或 `status: 'loading'`，后台单飞异步执行 `agy usage --json`，完成后原子持久化至 `<cacheDir>/quota-snapshots.json` 并通过 `watchEvents` 实时广播 `quota-updated` 至全部在线标签页（同时保持默认 `mode: 'sync'` 兼容语义）；账号重登、删除或插件卸载时立即中止在途子进程并丢弃旧结果。
+  - Web Client 默认以 `mode: 'swr'` 读数并消费 `quota-updated` 推送（含 `accountId` 跨标签页切账号同步、断线重连自同步及无流环境轻量兜底轮询）；幂等读 RPC 遭遇 `HTTP 502/503/504` 等瞬态传输故障时短退避自动重试，后台静默刷新失败且已有有效缓存时无闪烁保态。
+- **验证**：`npm run check`（含离线 + 零 token 活体契约门禁，24 套件 312 passed / 4 skipped，零 React `act()` 警告）、`CI=true npm run check` 与真实本机 `agy 1.6.0` CLI 额度/模型测试（`AGY_REAL_ACP=1 tests/remote-and-plugin.test.ts`，13/13）全部通过。
+
+## 2.3.1 · 2026-12-18（接入 `agy 1.6.0` 契约门禁基线与冗余防御性代码清理）
+
+- **契约门禁：接入离线机械契约门禁与零 token 真机活体契约门禁，并同步 `agy 1.6.0` 签名契约快照**（[scripts/check-contract-baseline.mjs](../scripts/check-contract-baseline.mjs)、[scripts/sync-agy-contract-fixtures.mjs](../scripts/sync-agy-contract-fixtures.mjs)、[tests/contract-gate.test.ts](../tests/contract-gate.test.ts)、[tests/contract-live.test.ts](../tests/contract-live.test.ts)、[docs/claims.md](../docs/claims.md) #69）：
+  - 在 `npm run check` 前置强制校验 `agy-contract-snapshot.json` 的 SHA-256 完整性与本机基线同步度，并机械拦截未在真实 `agy` 二进制与 `--help` 中证实的 CLI 子命令、flag、环境变量、OTel 属性与 L1/L3 错层 mock。
+  - 完成 `agy 1.6.0` 全面兼容验证（ACP 协议与关键执行器函数零破坏性变更，新增 `sharedServer` 不影响 `agy acp` 嵌入式 LS），同步更新契约快照并加固 `slash-model.json` 瞬时异常时的零 token 实时补采回退。
+- **清理：移除历史兼容重导出 shim 与错层防御性兜底代码**（[src/runtime/agy-usage.ts](../src/runtime/agy-usage.ts)、[src/runtime/isolated-cli-settings.ts](../src/runtime/isolated-cli-settings.ts)、[src/bridge/tool-router-plan.ts](../src/bridge/tool-router-plan.ts)、[src/session/prompt-blocks.ts](../src/session/prompt-blocks.ts)）：
+  - 删除 5 个不再需要的内部兼容重导出 shim 文件（`src/runtime/abort.ts`、`src/storage/atomic-json.ts`、`src/session/tool-schema.ts`、`src/session/tool-args.ts`、`src/session/message-source.ts`），全仓导入直指权威模块。
+  - 清理 `parseAgyUsage()` 中混入 L1 proto 的错层兜底字段（`display_name` / `group_id` / `model_ids`）及陈旧测试夹具，移除 `agy acp --help` 中不存在的 `--cli-dir-name` 假别名。
+  - 统一复用 `src/core/guards.ts` 的 `utf8Bytes`，并将并发桥测试中的固定 30ms 休眠替换为 `vi.waitFor`。
+- **验证**：`npm run check`（含离线 + 零 token 活体契约门禁）与 `CI=true npm run check` 全绿（24 个测试文件，308 passed / 4 skipped）。
+
+## 2.3.0 · 2026-12-17（适配 `agy 1.5.32` 自动压缩覆盖与分模型上下文上限、系统账号瞬时探测保态）
+
+- **新功能：适配 `agy 1.5.32+` 自动压缩覆盖并按模型族精确释放有效上下文上限**（[src/runtime/process-env.ts](../src/runtime/process-env.ts)、[src/protocol/acp-types.ts](../src/protocol/acp-types.ts)、[src/protocol/agent-stream.ts](../src/protocol/agent-stream.ts)、[src/session/catalog-store.ts](../src/session/catalog-store.ts)、[docs/claims.md](../docs/claims.md) #68）：
+  - 受管 `agy acp` 子进程默认注入 `AGY_CLI_AUTO_COMPACT_OVERRIDE=100%`，由上游 `ClampCheckpointConfigForModelInfo` 按模型零警告自动裁剪至 `contextWindow - maxOutputTokens`。
+  - 将此前固定的 `512,000` 上下文窗口封顶升级为按模型族精确上限 `effectiveMaxContextWindowFor(modelId)`：Gemini 4 系列与默认/Neon Orchestrator 为 `786,432`、Claude 5.5 系列为 `872,000`、Orchestrator Argon 为 `983,040`（`catalog.json` 继续保留上游原始观测值）。
+- **改进：补齐 `agy 1.5.32` 新增的两条 AI Credits 耗尽错误分类**（[src/session/upstream-errors.ts](../src/session/upstream-errors.ts)）：
+  - 将 `Your AI credits balance is too low to continue.`（`INSUFFICIENT_G1_CREDITS_BALANCE`）与 `Your organization is out of prepaid AI credits. Contact your administrator to add more credits.`（`PREPAID_BALANCE_EXHAUSTED`）准确归类为 `AGY_TURN_ERROR.QUOTA`，避免被当成普通回答静默透传。
+- **修复：系统账号瞬时探测错误时保留既有状态、缩短错误冷却并区分确定性凭据吊销**（#30，[src/accounts/manager.ts](../src/accounts/manager.ts)、[src/remote/service.ts](../src/remote/service.ts)、[src/accounts/agy-auth-driver.ts](../src/accounts/agy-auth-driver.ts)）：
+  - `AccountsManager.refreshSystemReady()` 在 `agy login --status` 遇到网络/代理抖动或超时等瞬时错误时保留既有 `systemProbeState` 与 `systemEmail`（避免系统钥匙串账号误退化为磁盘文件探测并误报 `ready: false`），并将错误态缓存由 `60s` 缩短为 `5s` 以便尽快重探。
+  - 新增 `markSystemSignedIn()`，在实时 `agy usage --json` 成功返回时反向恢复系统账号 `ready: true`（尚未取得邮箱时不拉长探测缓存）。
+  - 配套加固 `AgyAuthDriver.probeAccountStatus()`：将 `CheckCLILoginStatus` 的确定性凭据失效/吊销文案（`saved credentials are expired or revoked`、`invalid_grant`、`no refresh token`、`unrecognized saved credential format`、`incomplete unified/enterprise onboarding`）严格归类为无 `error` 的 `signedIn: false`，防止已登录钥匙串账号在凭据吊销后粘滞在 `ready: true`。
+- **验证**：`npm run check` 全绿（22 个测试文件，288 passed / 4 skipped）。
+
 ## 2.2.2 · 2026-12-16（修复 180s MCP 超时迟到结果恢复、会话工作区目录动态解析与多会话隔离）
 
 - **修复：长耗时工具触发 `agy` 180s MCP 超时且模型未 `end_turn` 时迟到结果误报 `AGY_SESSION_UNRECOVERABLE`（fixes #28）**（[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/round-orchestrator.ts](../src/session/round-orchestrator.ts)）：

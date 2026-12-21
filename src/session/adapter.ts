@@ -26,8 +26,9 @@ import { isResourceNotFoundError } from '../protocol/agent-link.js'
 import type { AgentLink, AgentLinkHandlers } from '../protocol/agent-link.js'
 import { McpToolBridge } from '../bridge/mcp-bridge.js'
 import type { BridgeToolResult, OtelBridgeConfig, OtelUsageSample } from '../bridge/mcp-bridge.js'
+import type { QuotaAllowance, QuotaProbeOptions } from '../shared/model-groups.js'
 import { PROVIDER_ID } from '../shared/rpc-contract.js'
-import { createAgyLlmError, registerHostLlmError, throwIfAborted, withAbort } from '../runtime/abort.js'
+import { createAgyLlmError, registerHostLlmError, throwIfAborted, withAbort } from '../core/abort.js'
 import type { CatalogStore } from './catalog-store.js'
 import type { ResolvedAccount } from '../accounts/types.js'
 import { AGY_ROUTING_ERROR, applySessionSelection, selectionNeedsUpdate } from './model-router.js'
@@ -97,7 +98,19 @@ export interface AntigravityAdapterOptions {
   retireLink?: (link: AgentLink) => Promise<boolean | undefined>
   /** 同一 `(account, model)` 触发进程退位自愈的最小冷却间隔（毫秒，默认 60s，防真下线模型死循环重启）。 */
   modelRecoveryCooldownMs?: number
+  /** 是否在 `session/new` / `resume` / `fork` 后校验 MCP 桥已收到 `tools/list`；默认对真实 `AgentLink` 开启。 */
+  verifyMcpPreload?: boolean
   resolveAccount?: () => AdapterAccountRef
+  /**
+   * 额度交叉校验：回合以 429 或额度耗尽通告收尾时强制探测一次所选模型是否还有额度。
+   * 返回 `remaining` 时改按 DSH 标准 `RATE_LIMIT` 结束本轮（默认重试集合内）。
+   */
+  probeQuotaAllowance?: (
+    model: string | undefined,
+    account?: AdapterAccountRef,
+    signal?: AbortSignal,
+    options?: QuotaProbeOptions,
+  ) => Promise<QuotaAllowance>
   /** 查询指定 DSH 会话是否为分叉/种子会话（`session.header.isSeeded === true`），用于首轮允许平滑 `reset-fresh`。 */
   isSeededSession?: (dshSessionId: string) => boolean
   /** 查询分叉/种子会话的父会话 ID（`session.header.parentSession`），用于首轮尝试标准 ACP `session/fork` 免冷重放。 */
@@ -212,6 +225,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       observeLink: (link) => this.#observeLink(link),
       retireLink: options.retireLink,
       modelRecoveryCooldownMs: options.modelRecoveryCooldownMs,
+      verifyMcpPreload: options.verifyMcpPreload,
       resolveAccount: options.resolveAccount,
       onTierObserved: options.onTierObserved,
       onEphemeralSessionClosed: options.onEphemeralSessionClosed,
@@ -696,8 +710,11 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     } finally {
       if (!handedOff) {
         const active = this.#registry.getByKey(lockKey)
-        // 拒绝一条未验证的尾部请求不能顺手取消原本挂起、仍可续接的回合。
-        if (active && active !== initialActive && !active.turn.terminated && !active.turn.promptSettled) {
+        // [antigravity-acp 2026-12-21 -06:00] Upstream 2.4.6 can leave quota settlement pending after prompt settle.
+        // Cancel that work before it clears the next round's scope; preserve the preexisting parked
+        // turn on rejected input. Live quota settlement is unverified.
+        if (active && active !== initialActive && !active.turn.terminated
+          && (!active.turn.promptSettled || active.turn.quotaProbePending)) {
           active.turn.abort('消费者提前关闭流，取消未完成回合')
         }
       }
@@ -948,7 +965,11 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
                 this.#coordinator.drop(chatKey, false)
                 this.#bridge.invalidateScope(bridgeOwner, '上游模型缺失，退位旧链路并恢复会话')
                 live = await this.#lifecycle.resume(chatKey, bridgeOwner, entry, options, settings.promptTimeoutMs, account, true, round.explicit, 1, liveRef.link)
-                if (!live) { reused = false; deltaStartIndex = undefined }
+                if (!live) {
+                  reused = false
+                  deltaStartIndex = undefined
+                  resetFreshForPriorHistory = priorProviderHistory
+                }
                 configChanged = true
               } else {
                 throw error
@@ -969,6 +990,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
         reused = live !== undefined
         configChanged = decision.needsConfigUpdate
         if (reused) deltaStartIndex = decision.deltaStartIndex
+        else resetFreshForPriorHistory = priorProviderHistory
       } else if (decision.kind === 'fork') {
         live = await this.#lifecycle.fork(chatKey, bridgeOwner, decision.parentEntry, options, settings.promptTimeoutMs, account, decision.needsConfigUpdate, round.explicit)
         reused = live !== undefined
@@ -1145,6 +1167,9 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       oneShot: chatKey === undefined,
       workspaceCwd: this.#resolveCwd(dshSessionId),
       resolveWorkspaceCwd: () => this.#resolveCwd(dshSessionId),
+      probeQuotaAllowance: this.#options.probeQuotaAllowance
+        ? (signal, probeOptions) => this.#options.probeQuotaAllowance!(options.model, account, signal, probeOptions)
+        : undefined,
       recoveryReplyOnly: recoveryReplyOnly === true,
       allowedBrainRoots: allowedBrainRootsForAccount(account),
       usage: {
@@ -1286,7 +1311,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
         this.#options.log?.warn(`antigravity-acp: 权限请求诊断 ${JSON.stringify(diag)}`)
       },
       onNativeRefusal: (info) => {
-        this.#options.log?.warn(`antigravity-acp: 拒绝原生能力请求 ${info.detail}（第 ${info.count} 次）`)
+        this.#options.log?.warn(`antigravity-acp: 拒绝原生能力请求 ${info.detail}${info.toolName ? `（${info.toolName}）` : ''}（第 ${info.count} 次）`)
       },
       onNativeAutoApproved: (info) => {
         this.#options.log?.warn(
@@ -1451,7 +1476,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       }
     } finally {
       if (!sawFinish) {
-        if (!turn.terminated && !turn.promptSettled) {
+        if (!turn.terminated && (!turn.promptSettled || turn.quotaProbePending)) {
           turn.abort('消费者提前关闭流，取消未完成回合')
         }
         if (chatKey !== undefined && active.checkpointDirty) {
@@ -1559,7 +1584,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       throw error
     } finally {
       if (!sawFinish && !failed) {
-        if (!turn.terminated && !turn.promptSettled) {
+        if (!turn.terminated && (!turn.promptSettled || turn.quotaProbePending)) {
           turn.abort('消费者提前关闭流，取消未完成回合')
         }
         const chatKey = reusableSessionKey(options)
@@ -1595,7 +1620,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
           || turn.stepHadToolActivity
           || this.#bridge.hasPendingForOwner(turn.bridgeOwner)
         if (live) this.#coordinator.advance(live, options, [], true, 'cancelled', { allowFreshRetry: true })
-        yield* this.#runTransientRetryOnSession({ turn, live, options, reused, afterTools, unsettledTools, account })
+        yield* this.#runTransientRetryOnSession({ turn, live, options, afterTools, unsettledTools, account, initialFailure: chunk })
         return
       }
       if (chunk.type === 'block-end') {
@@ -1607,6 +1632,9 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
         const outcome = classifyTurnOutcome(chunk.reason.kind, turn.promptSettled, {
           reused,
           consecutiveErrors: live.consecutiveErrors,
+          retryableBeforeDispatch: !afterTools && !turn.stepHadToolActivity && !turn.hasEmittedChunks
+            && chunk.reason.kind === 'error'
+            && chunk.reason.failure.code === 'RATE_LIMIT',
         })
         if (chunk.reason.kind === 'error' && outcome === 'cancelled') {
           live.consecutiveErrors = (live.consecutiveErrors ?? 0) + 1
@@ -1630,7 +1658,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     turn: PromptTurn
     live: LiveSession | undefined
     options: GenerateOptions
-    reused: boolean
+    initialFailure: Extract<StreamChunk, { type: 'finish' }>
     afterTools: boolean
     unsettledTools?: boolean
     account?: AdapterAccountRef
@@ -1639,7 +1667,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     let replyOnly = input.unsettledTools === true || this.#bridge.hasPendingForOwner(turn.bridgeOwner)
     const link = turn.link
     const lockKey = reusableSessionKey(options) ?? `retry:${turn.sessionId}`
-    let terminal: Extract<StreamChunk, { type: 'finish' }> | undefined
+    let lastFailedFinish = input.initialFailure
     for (const delay of [0, 2_000, 8_000]) {
       try { await withAbort(new Promise<void>(resolve => { const timer = setTimeout(resolve, delay); timer.unref?.() }), options.signal) }
       catch {
@@ -1674,15 +1702,20 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
               && !active.turn.hasEmittedChunks && active.turn.promptSettled && delay !== 8_000
             if (retryable) {
               retryAgain = true
+              lastFailedFinish = chunk
               replyOnly ||= active.turn.stepHadToolActivity || this.#bridge.hasPendingForOwner(turn.bridgeOwner)
               if (live) this.#coordinator.advance(live, options, retryEmitted, true, 'cancelled')
               active.checkpointDirty = false
               break
             }
-            terminal = chunk
             sawFinish = true
             if (live) {
-              const outcome = classifyTurnOutcome(chunk.reason.kind, active.turn.promptSettled, { reused: true, consecutiveErrors: live.consecutiveErrors })
+              const outcome = classifyTurnOutcome(chunk.reason.kind, active.turn.promptSettled, {
+                reused: true,
+                consecutiveErrors: live.consecutiveErrors,
+                retryableBeforeDispatch: !afterTools && !replyOnly && !active.turn.stepHadToolActivity && !active.turn.hasEmittedChunks
+                  && chunk.reason.kind === 'error' && chunk.reason.failure.code === 'RATE_LIMIT',
+              })
               if (chunk.reason.kind === 'error' && outcome === 'cancelled') live.consecutiveErrors = (live.consecutiveErrors ?? 0) + 1
               this.#coordinator.advance(live, options, retryEmitted, active.turn.promptSettled, outcome, { allowFreshRetry: true })
               active.checkpointDirty = false
@@ -1691,7 +1724,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
           yield chunk
         }
       } finally {
-        if (!sawFinish && !retryAgain && !active.turn.promptSettled && !active.turn.terminated) {
+        if (!sawFinish && !retryAgain && !active.turn.terminated && (!active.turn.promptSettled || active.turn.quotaProbePending)) {
           active.turn.abort('消费者提前关闭流，取消未完成的重试回合')
         }
         if (!sawFinish && !retryAgain && live && active.checkpointDirty && this.#coordinator.getLive(live.key) === live) {
@@ -1703,11 +1736,10 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       }
       if (!retryAgain) return
     }
-    if (terminal) return
     this.#bridge.invalidateScope(turn.bridgeOwner, '重试前链路已关闭')
     void this.#lifecycle.closeSessionQuietly(link, turn.sessionId)
-    if (live) this.#coordinator.advance(live, options, [], true, 'failed', { allowFreshRetry: true })
-    yield { type: 'finish', reason: { kind: 'error', failure: { code: AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE, message: 'Antigravity ACP 重试前链路已关闭，请重试' } } }
+    if (live) this.#coordinator.advance(live, options, [], true, 'failed', { allowFreshRetry: !afterTools && !replyOnly })
+    yield lastFailedFinish
   }
 
   /* ── 入站事件按 sessionId 路由 ───────────────────────────────────── */
@@ -1912,11 +1944,15 @@ async function* drainTurn(turn: PromptTurn): AsyncGenerator<StreamChunk> {
 export function classifyTurnOutcome(
   kind: Extract<StreamChunk, { type: 'finish' }>['reason']['kind'],
   promptSettled: boolean,
-  context?: { reused?: boolean; consecutiveErrors?: number },
+  context?: { reused?: boolean; consecutiveErrors?: number; retryableBeforeDispatch?: boolean },
 ): TurnDeliveryOutcome {
   if (kind === 'aborted') return 'cancelled'
   if (kind === 'error') {
     if (!promptSettled) return 'failed'
+    // [antigravity-acp 2026-12-21 -06:00] Advancing a settled 429 cursor as cancelled makes the next
+    // same-input retry fail continuity. Use upstream 2.4.6's failed-cursor recovery only before any
+    // tool or permission activity; don't rewrite the failure. Live quota behavior is unverified.
+    if (context?.retryableBeforeDispatch === true) return 'failed'
     // 新建会话首轮即以 error 结束（例如冷重放超大历史触发 429 UPSTREAM_ERROR_NOTICE）：
     // 该 ACP 会话从未成功建立有效状态，绝不保留复用，避免下一轮「继续」重复踩坑。
     if (context?.reused === false) return 'failed'

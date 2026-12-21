@@ -6,9 +6,12 @@ import { createHash } from 'node:crypto'
 import type { ContentBlock as DshContentBlock, ImageBlock, RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { ImageAttachmentRef, StoredImageAttachment } from '@deepseek-ai/dsh-attachment'
 import type { ContentBlock } from '@agentclientprotocol/sdk'
-import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
-import { createAgyLlmError, withAbort } from '../runtime/abort.js'
-import { renderToolSignatures } from './tool-args.js'
+import type { McpCallToolResult } from '../bridge/mcp-types.js'
+import { createAgyLlmError, withAbort } from '../core/abort.js'
+// [dsh-bundle-antigravity-acp 2026-12-20 -06:00] The 2.4.6 merge moved tool-args
+// to the bridge; the relative-import probe exposed the stale cold-replay path.
+// Reuse the moved renderer rather than duplicating it; runtime replay is checked separately.
+import { renderToolSignatures } from '../bridge/tool-args.js'
 import { isActionableTurnWakeup, isUserTaskInput, messageSourceKind } from './session-reuse.js'
 
 const MESSAGE_OPEN_PREFIX = '<dsh-message role="'
@@ -33,6 +36,7 @@ export const COMPACTION_SCOPE_CLOSE = '</dsh-compaction-scope>'
 export const OFFLOADED_MEDIA_HINT_TEXT = '[DSH 图像查看提示：仅当你无法直接看到图像像素且结果被 agy 卸载为 `[Resource offloaded to file://.../.system_generated/steps/.../media_*]` 时，才调用原生 `read_file` 只读打开该落盘图片路径查看像素，不要重复调用 DSH `read_image`。]'
 
 export const TOOL_POLICY_TEXT = [
+  'You are a helpful AI assistant operating inside DeepSeek Harness (DSH). Follow the session instructions and use only the tools declared in this session.',
   '本会话运行在 DSH（DeepSeek Harness）集成中，工具与 DSH 对齐：',
   '- 随本会话提供的工具列表就是你的工具入口；读写文件、执行命令、搜索代码请一律使用它们，它们与 DSH 的权限与审计一致。',
   '- agy 的原生工具（read_file / write_file / edit_file / run_command / view_file / list_dir / grep_search / find_by_name / search_web / ask_question / schedule / invoke_subagent / define_subagent / send_message / manage_task / run_workflow 等）在本集成中不可用：会话已关闭内置工具与客户端 fs/terminal 能力。唯一例外：当随会话 MCP 工具返回的图片未直接可见且被 agy 卸载为 `[Resource offloaded to file://.../.system_generated/steps/.../media_*]` 时，允许调用原生 `read_file` 只读查看该落盘图片路径以获取像素。',
@@ -2784,8 +2788,8 @@ export async function buildCompactionDeltaPrompt(
 export async function buildToolResultContent(
   blocks: readonly DshContentBlock[],
   options: ImageContentOptions,
-): Promise<CallToolResult['content']> {
-  const content: CallToolResult['content'] = []
+): Promise<McpCallToolResult['content']> {
+  const content: McpCallToolResult['content'] = []
   let hasImage = false
   for (const block of blocks) {
     if (options.signal?.aborted) throw createAgyLlmError('图像读取已取消', 'AGY_ABORTED')
@@ -2816,10 +2820,10 @@ export async function buildToolResultContent(
 export async function buildMidTurnHostContent(
   messages: readonly RequestMessage[],
   options: ImageContentOptions,
-): Promise<CallToolResult['content']> {
+): Promise<McpCallToolResult['content']> {
   if (messages.length === 0) return []
   const encoded = messages.map((message) => encodeMessage(message)).join('\n')
-  const content: CallToolResult['content'] = [{
+  const content: McpCallToolResult['content'] = [{
     type: 'text',
     text: `${MID_TURN_EVENTS_OPEN}\n${MID_TURN_EVENTS_NOTICE_TEXT}\n${encoded}\n${MID_TURN_EVENTS_CLOSE}`,
   }]

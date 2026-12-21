@@ -35,10 +35,12 @@ import type {
   SetSessionModeResponse,
   Stream,
 } from '@agentclientprotocol/sdk'
-import { PROTOCOL_VERSION } from '@agentclientprotocol/sdk'
 import { isRecord } from '../core/guards.js'
 import type { SubprocessOtelEnvConfig } from '../runtime/process-env.js'
 import type { ProxySettings } from '../runtime/proxy.js'
+
+/** ACP v1 协议版本号（对齐 `@agentclientprotocol/sdk` 与 `agy 1.6.1` `acp-initialize.json`）。 */
+export const PROTOCOL_VERSION = 1 as const
 
 export type {
   AnyMessage,
@@ -71,7 +73,7 @@ export type {
 
 import { AGY_LINK_ERROR, type AgyLinkErrorCode } from '../core/errors.js'
 
-export { AGY_LINK_ERROR, type AgyLinkErrorCode, PROTOCOL_VERSION }
+export { AGY_LINK_ERROR, type AgyLinkErrorCode }
 
 /** ACP / JSON-RPC 标准资源不存在错误码（`agy 1.5.20+` 对失效或跨应用会话返回 `-32002`）。 */
 export const ACP_JSONRPC_RESOURCE_NOT_FOUND = -32002
@@ -188,6 +190,7 @@ export interface OfficialAgentEnvOptions {
   homeDir?: string
   forceFileTokenStorage?: boolean
   disableAutoUpdate?: boolean
+  autoCompactOverride?: string | undefined
   parent?: NodeJS.ProcessEnv
 }
 
@@ -204,6 +207,8 @@ export interface LaunchAcpAgentOptions {
   homeDir?: string
   /** 隔离账号开启文件凭据隔离，防止静默退回 OS 钥匙串（传入 `homeDir` 时已自动启用）。 */
   forceFileTokenStorage?: boolean
+  /** 可选：覆写传给 `agy acp` 的 `AGY_CLI_AUTO_COMPACT_OVERRIDE`（缺省 `100%`）。 */
+  autoCompactOverride?: string | undefined
   signal?: AbortSignal
 }
 

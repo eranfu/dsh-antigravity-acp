@@ -108,6 +108,11 @@ const HOST_CONTEXT_FORMS = new Set<string>([
 // `form: 'relay'` 派工与 `form: 'notice'` 异步完成事件（`subagent-settled`、`tool-jobs`、`webhook` 等）的原语义。
 // 验证：临时 `.local` 回归探针覆盖 `tool-registry`、`agent-message(context/relay)` 与异步唤醒集合。
 const PASSIVE_CONTEXT_SOURCE_KINDS = new Set<string>([
+  // [dsh-bundle-antigravity-acp 2026-12-21 -06:00] The V3-to-V4 source rewrite can preserve
+  // just the producer kind. In a parked handoff a bare clock update then cancelled the
+  // pending tool as if it were new work. Treat clock records as passive even without
+  // snapshot metadata; the offline handoff probe checks legacy and current producers.
+  'time-context',
   'compact-checkpoint',
   'compaction/summary',
   'orchestrator-handoff',

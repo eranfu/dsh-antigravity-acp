@@ -1,6 +1,6 @@
 /**
- * Antigravity ACP 设置页（模型 / 连接与高级 两分页；账号由团队「模型账号」页统一管理，
- * 适配 `dsh-provider-ui@1.1.2` `SettingsPage` + `SettingsTabs` + `DirtyBar`）。
+ * Antigravity ACP 设置卡片只保留模型与高级设置，账号由统一「模型账号」页管理。
+ * 沿用 `dsh-provider-ui@1.2.3` 的嵌入式与侧栏布局和只读保护；本插件入口不注册这两个设置槽位。
  */
 
 import { DirtyBar, Notice, SettingsPage, SettingsTabs, Stack, UiProvider, useUi } from 'dsh-provider-ui'
