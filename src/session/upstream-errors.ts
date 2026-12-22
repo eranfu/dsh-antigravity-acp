@@ -5,6 +5,7 @@
  * 透出上游错误通告；本模块将其结构化映射为 DSH `LlmFailure`，避免误判为成功回复或令 `/goal` 空转。
  */
 import type { LlmFailure } from '@deepseek-ai/dsh-llm'
+import { redactSensitiveText } from '../runtime/redact.js'
 import { AGY_TURN_ERROR, AGY_TURN_UNEXPECTED } from '../core/errors.js'
 
 export { AGY_TURN_ERROR, AGY_TURN_UNEXPECTED }
@@ -65,7 +66,7 @@ const RESOURCE_HINT = '这不一定表示额度耗尽。请检查账号额度和
  * 识别 `agy acp` 的 `sendStepUpdatesForGen` 以 `\n⚠ %s\n` 正文 + `stopReason: "end_turn"`
  * 透出的上游错误通告，返回结构化 `LlmFailure`：
  * - 额度/积分耗尽类通告统一归类到 DSH 标准 `QUOTA` 码（不触发默认重试，且立刻经 `agent/error` disarm `/goal`）；
- * - 验证、封禁/账单、模型不可用、执行器报错、高流量过载及标准 `STATUS (code NNN):` 通告归类到 `AGY_UPSTREAM_ERROR_NOTICE`。
+ * - 非额度类标准状态通告保留上游状态和原文；429 继续交给额度交叉校验。
  */
 export function classifyUpstreamErrorNotice(text: string, toolCallSeen: boolean): LlmFailure | undefined {
   if (toolCallSeen) return undefined
@@ -89,6 +90,16 @@ export function classifyUpstreamErrorNotice(text: string, toolCallSeen: boolean)
   if (statusMatch) {
     const [, status, code, rawDetail = ''] = statusMatch
     const isQuota = status === 'RESOURCE_EXHAUSTED' && isQuotaExhaustion(rawDetail)
+    // [dsh-bundle-antigravity-acp 2026-12-22 -06:00] A synthetic post-tool 400
+    // became a generic notice with localized advice. Preserve the provider's
+    // fields separately from retry eligibility; leave quota cross-checks alone.
+    // Tested with framed ACP text, not a live account.
+    if (!isQuota && code && code !== '429') {
+      const failure: LlmFailure & { upstreamStatus?: string } = {
+        code, status: Number(code), message: redactSensitiveText(text), ...(status ? { upstreamStatus: status } : {}),
+      }
+      return failure
+    }
     const detail = clipNoticeDetail(rawDetail)
     return {
       code: isQuota ? AGY_TURN_ERROR.QUOTA : AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE,

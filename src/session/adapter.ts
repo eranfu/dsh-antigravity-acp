@@ -51,6 +51,9 @@ import {
   outputHash,
   resolveAlignedPrefixOffset,
   shouldSkipToolResultsForRecord,
+  hasPairedCrossTurnToolSteps,
+  prefixMatches,
+  routeFingerprint,
   reusableSessionKey,
   rotateContinuation,
 } from './session-reuse.js'
@@ -184,6 +187,21 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
   #activeStreams = 0
   #disposed = false
   #retiredHooks: { onActivity?: () => void; onIdle?: () => void } | undefined
+
+  // [dsh-bundle-antigravity-acp 2026-12-22 -06:00] Loopback MCP + a terminal 400 after
+  // tool delivery reproduced SESSION_UNRECOVERABLE: advance(cancelled) already counted
+  // the results. Bind one retry to this live request instead of weakening continuity
+  // or persisting a reset. Synthetic ACP only; no live provider verification.
+  readonly #noticeRetry = new WeakMap<LiveSession, AbortSignal>()
+
+  #rememberNotice(live: LiveSession, turn: PromptTurn, options: GenerateOptions): void {
+    if (!turn.settledNotice || !turn.promptSettled || turn.hasEmittedChunks || turn.stepHadToolActivity
+      || !options.signal || options.signal.aborted || this.#disposed) return
+    const start = options.messages.findLastIndex(isUserTaskInput) + 1
+    if (hasPairedCrossTurnToolSteps(options.messages.slice(start), undefined, { allowMissingExpectedOutput: true })) {
+      this.#noticeRetry.set(live, options.signal)
+    }
+  }
 
   constructor(options: AntigravityAdapterOptions) {
     super()
@@ -864,8 +882,18 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     let compactionWarmContextTokens: number | undefined
     let ephemeralForked = false
 
+    const previousLive = chatKey === undefined ? undefined : this.#coordinator.getLive(chatKey)
+    const retrySignal = previousLive && this.#noticeRetry.get(previousLive)
+    if (previousLive && retrySignal) this.#noticeRetry.delete(previousLive)
+    const retryNotice = previousLive && retrySignal && !retrySignal.aborted && retrySignal === options.signal
+      && previousLive.cancelled && !previousLive.inFlight && previousLive.accountId === account?.id
+      && previousLive.accountRevision === account?.revision && previousLive.route === routeFingerprint(options)
+      && previousLive.cwd === this.#resolveCwd(options.sessionId === undefined ? undefined : String(options.sessionId))
+      && previousLive.sentCount === options.messages.length
+      && prefixMatches(options.messages, previousLive.sentCount, previousLive.sentHash)
+      && !this.#bridge.hasPendingForOwner(bridgeOwner) && !this.#registry.getPendingCancel(previousLive.sessionId)
     let resetFreshForPriorHistory = false
-    if (forceFresh && chatKey !== undefined) {
+    if ((forceFresh || retryNotice) && chatKey !== undefined) {
       resetFreshForPriorHistory = priorProviderHistory
       const previous = this.#coordinator.drop(chatKey, false)
       this.#bridge.invalidateScope(bridgeOwner, '重建 ACP 会话，作废旧工具作用域')
@@ -1620,7 +1648,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
           || turn.stepHadToolActivity
           || this.#bridge.hasPendingForOwner(turn.bridgeOwner)
         if (live) this.#coordinator.advance(live, options, [], true, 'cancelled', { allowFreshRetry: true })
-        yield* this.#runTransientRetryOnSession({ turn, live, options, afterTools, unsettledTools, account, initialFailure: chunk })
+        yield* this.#runTransientRetryOnSession({ turn, live, options, reused, afterTools, unsettledTools, account, initialFailure: chunk })
         return
       }
       if (chunk.type === 'block-end') {
@@ -1638,6 +1666,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
         })
         if (chunk.reason.kind === 'error' && outcome === 'cancelled') {
           live.consecutiveErrors = (live.consecutiveErrors ?? 0) + 1
+          if (reused) this.#rememberNotice(live, turn, options)
         }
         this.#coordinator.advance(live, options, emitted, turn.promptSettled, outcome, {
           allowFreshRetry: chunk.reason.kind === 'error' && turn.promptSettled,
@@ -1659,6 +1688,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     live: LiveSession | undefined
     options: GenerateOptions
     initialFailure: Extract<StreamChunk, { type: 'finish' }>
+    reused: boolean
     afterTools: boolean
     unsettledTools?: boolean
     account?: AdapterAccountRef
@@ -1716,7 +1746,10 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
                 retryableBeforeDispatch: !afterTools && !replyOnly && !active.turn.stepHadToolActivity && !active.turn.hasEmittedChunks
                   && chunk.reason.kind === 'error' && chunk.reason.failure.code === 'RATE_LIMIT',
               })
-              if (chunk.reason.kind === 'error' && outcome === 'cancelled') live.consecutiveErrors = (live.consecutiveErrors ?? 0) + 1
+              if (chunk.reason.kind === 'error' && outcome === 'cancelled') {
+                live.consecutiveErrors = (live.consecutiveErrors ?? 0) + 1
+                if (input.reused && !replyOnly) this.#rememberNotice(live, active.turn, options)
+              }
               this.#coordinator.advance(live, options, retryEmitted, active.turn.promptSettled, outcome, { allowFreshRetry: true })
               active.checkpointDirty = false
             }

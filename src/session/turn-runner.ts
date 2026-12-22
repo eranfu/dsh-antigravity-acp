@@ -158,6 +158,7 @@ export class PromptTurn {
   #abortCleanup: (() => void) | undefined
   #terminated = false
   #hasEmittedChunks = false
+  #settledNotice = false
   #retryableUpstreamFailure = false
   #stepHasOutput = false
   #stepTextParts: string[] = []
@@ -242,6 +243,7 @@ export class PromptTurn {
   get roundEnded(): boolean { return this.#roundEnded }
   get terminated(): boolean { return this.#terminated }
   get hasEmittedChunks(): boolean { return this.#hasEmittedChunks }
+  get settledNotice(): boolean { return this.#settledNotice }
   get retryableUpstreamFailure(): boolean { return this.#retryableUpstreamFailure }
   get lastMessageId(): string | undefined { return this.#lastMessageId }
   get parkedCalls(): readonly BridgeParkedCall[] { return this.#parked }
@@ -410,6 +412,7 @@ export class PromptTurn {
     this.#stepTextParts = []
     this.#stepHasOutput = false
     this.#hasEmittedChunks = false
+    this.#settledNotice = false
     this.#retryableUpstreamFailure = false
     this.#lastMessageId = undefined
     // [antigravity-acp team 2026-12-09 -06:00] 新的一步从干净的缓冲态开始（同 `#pendingNoticeText` 注释）。
@@ -654,8 +657,13 @@ export class PromptTurn {
         // 验证：离线模拟切片、工具续轮及权限拒绝。
         this.#pendingNoticeText = []
         this.#bufferingPotentialNotice = false
+        // [dsh-bundle-antigravity-acp 2026-12-22 -06:00] The MCP fixture's settled 400
+        // and a rejected prompt both settle the promise. Only end_turn supplies a
+        // definitive notice; preserve that distinction without inferring it from a
+        // failure code. Synthetic link only, quota policy unchanged.
+        this.#settledNotice = true
         this.#retryableUpstreamFailure = !this.#stepPermissionActivity
-          && notice.code === AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE
+          && notice.code !== AGY_TURN_ERROR.QUOTA
           && isRetryableUpstreamErrorNotice(stepText)
         this.#failNotice(notice, stepText)
         return
