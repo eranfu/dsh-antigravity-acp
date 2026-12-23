@@ -19,6 +19,7 @@ import type {
   PreparedAdapterCall,
   RequestMessage,
   StreamChunk,
+  ToolSchema,
 } from '@deepseek-ai/dsh-llm'
 import type { AnyRequest, RequestPermissionRequest, SessionNotification } from '@agentclientprotocol/sdk'
 import { appDataDirOf, geminiDirOf } from '../accounts/isolation.js'
@@ -77,7 +78,6 @@ import {
   currentRequestBlock,
   hasPriorProviderConversation,
   lastAssistantFromOtherProvider,
-  READ_SESSION_IMAGE_TOOL_NAME,
 } from './transcript.js'
 import type {
   ColdReplaySpillCache,
@@ -170,8 +170,17 @@ export interface AntigravityAdapterOptions {
   spillText?: ColdReplaySpillWriter
   /** 在冷重放落盘前按同会话 5 元组准入与归档祖先链门禁解析图像定位引导。 */
   resolveImageLocators?: SpillImageLocatorResolver
-  /** 当请求工具列表仅暴露 PTC `run_code` 时，按目标会话作用域核验指定工具是否在 PTC 绑定中可用。 */
-  hasPtcToolBinding?: (toolName: string, dshSessionId?: string) => boolean
+  /**
+   * 按当前请求工具清单与目标会话精确作用域核验 `read_session_image` 是否解析到本插件注册的
+   * 自有 `ToolDefinition`（同时覆盖 Native 直接暴露/`SwitchStyle`/`ParameterStyle` 派生包装与 PTC `run_code` `[offersBinding]`，
+   * 拒绝同名覆盖、子插件卸载、`restrict({ deny })` 及提示词伪造）。
+   * 注：DSH `0.3.0-rc.4` `LlmAdapter.stream(options: GenerateOptions)` 不携带 `ToolStep`；
+   * 若单步施加 `ToolStep` 裁剪，`PtcToolRegistry.binding()` 仍在调用期按 `declaredBindings(toolStep)` fail-closed 拦截。
+   */
+  canInvokeSessionImageTool?: (input: {
+    readonly tools: readonly ToolSchema[]
+    readonly sessionId?: string
+  }) => boolean
   /** 会话卸载（`releaseConversation`）或适配器销毁时联动清理外层 spill 幂等缓存。 */
   onReleaseSpillCache?: (dshSessionId?: string) => void
   log?: AdapterLog
@@ -1463,16 +1472,11 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     let promptContent: PromptContent
     try {
       const imageOpts = this.#resolveTurnImageOptions(options.signal, link)
-      const hasRunCode = tools.some((tool) => tool?.name === 'run_code')
-      const resolveToolAvailable = (toolName: string): boolean => {
-        if (tools.some((tool) => tool?.name === toolName)) return true
-        return hasRunCode && this.#options.hasPtcToolBinding?.(toolName, options.sessionId) === true
-      }
       const spillOpts = options.sessionId && this.#options.spillText
         ? {
             sessionId: options.sessionId,
             spillText: this.#spillCache.spillText,
-            canReadSessionImage: resolveToolAvailable(READ_SESSION_IMAGE_TOOL_NAME),
+            canReadSessionImage: this.#options.canInvokeSessionImageTool?.({ tools, sessionId: options.sessionId }) === true,
             ...(this.#options.resolveImageLocators ? { resolveImageLocators: this.#options.resolveImageLocators } : {}),
             onSpillError: (err: unknown) => {
               this.#options.log?.warn('antigravity-acp: 冷重放历史私有落盘失败，平滑降级为内联防重放台账', err)

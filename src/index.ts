@@ -8,7 +8,7 @@
  * - 单一 `AntigravityRemoteService`（`remote.antigravity` 统一 RPC 网关）
  */
 import { existsSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { Context } from '@deepseek-ai/cordis'
 import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type {} from '@deepseek-ai/dsh-llm'
@@ -178,6 +178,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   let attachmentStore: AttachmentStore | undefined
   let spillStore: HostSpillStore | undefined
   let retiredForDrain = false
+  let ownSessionImageToolDef: unknown
 
   // [dsh-bundle-antigravity-acp 2026-12-15 -06:00] 现象：长回合跨在线热更新继续在 `reload.retired` 退休实例上
   // 续轮时，首次读取图片（如 PTC `read_image` 产出的步间图像块或工具结果图像）抛出 `AGY_IMAGE_UNAVAILABLE`，
@@ -338,11 +339,16 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
           getWorkspaceRegistry: () => resolveHostService<unknown>('workspaceRegistry'),
           getSessionPersistence: () => resolveHostService<SessionPersistenceStatLike>('sessionPersistence'),
           getAttachments: () => resolveAttachmentStore(),
+          getWorkingDirectory: () => resolveHostService<{ host?(session: unknown): unknown }>('workingDirectory'),
         },
         input,
       ),
-    hasPtcToolBinding: (toolName, dshSessionId) => {
+    canInvokeSessionImageTool: ({ tools, sessionId: dshSessionId }) => {
       try {
+        const ownDef = ownSessionImageToolDef
+        if (typeof ownDef !== 'object' || ownDef === null) {
+          return false
+        }
         if (typeof dshSessionId !== 'string' || dshSessionId.length === 0 || /^\s|\s$/.test(dshSessionId)) {
           return false
         }
@@ -351,38 +357,58 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
           get?(name: string, scope: unknown): unknown
         }>('tools')
         const agentsSvc = resolveHostService<{ get?(id: string): unknown }>('agents')
-        if (!toolsSvc || !agentsSvc || typeof agentsSvc.get !== 'function') {
+        if (
+          !toolsSvc
+          || typeof toolsSvc.get !== 'function'
+          || typeof toolsSvc.registrations?.get !== 'function'
+          || !agentsSvc
+          || typeof agentsSvc.get !== 'function'
+        ) {
           return false
         }
         const agent = agentsSvc.get(dshSessionId)
         if (typeof agent !== 'object' || agent === null) {
           return false
         }
-        if (typeof toolsSvc.get !== 'function' || typeof toolsSvc.registrations?.get !== 'function') {
+        if (toolsSvc.registrations.get(READ_SESSION_IMAGE_TOOL_NAME, agent) !== ownDef) {
           return false
         }
-        const runCodeEntry = toolsSvc.get('run_code', agent)
-        if (typeof runCodeEntry !== 'object' || runCodeEntry === null) {
+        if (!Array.isArray(tools)) {
           return false
         }
-        const def = toolsSvc.registrations.get(toolName, agent)
-        if (def === undefined || def === null) {
+        // DSH `0.3.0-rc.4` `LlmAdapter.stream(options: GenerateOptions)` 不携带 `ToolStep`；
+        // 此处按目标会话 `Agent` 作用域核验自有 `ToolDefinition` 引用身份，单步 `ToolStep` 裁剪仍由 `PtcToolRegistry.binding()` 在调用期 fail-closed 拦截。
+        if (tools.some((tool) => tool?.name === READ_SESSION_IMAGE_TOOL_NAME)) {
+          const directEntry = toolsSvc.get(READ_SESSION_IMAGE_TOOL_NAME, agent)
+          const visited = new Set<unknown>()
+          for (
+            let cur: unknown = directEntry;
+            typeof cur === 'object' && cur !== null;
+            cur = (cur as { origin?: unknown }).origin
+          ) {
+            if (cur === ownDef) return true
+            if (visited.has(cur)) return false
+            visited.add(cur)
+          }
           return false
         }
-        const visited = new Set<unknown>()
-        for (
-          let cur: unknown = runCodeEntry;
-          typeof cur === 'object' && cur !== null;
-          cur = (cur as { origin?: unknown }).origin
-        ) {
-          if (visited.has(cur)) return false
-          visited.add(cur)
-          const offersSym = Object.getOwnPropertySymbols(cur).find(
-            (sym) => sym.description === 'PTC SDK binding lookup',
-          )
-          if (offersSym !== undefined) {
-            const offersFn = (cur as Record<symbol, unknown>)[offersSym]
-            return typeof offersFn === 'function' && offersFn.call(cur, def, agent) === true
+        if (tools.some((tool) => tool?.name === 'run_code')) {
+          const runCodeEntry = toolsSvc.get('run_code', agent)
+          const visited = new Set<unknown>()
+          for (
+            let cur: unknown = runCodeEntry;
+            typeof cur === 'object' && cur !== null;
+            cur = (cur as { origin?: unknown }).origin
+          ) {
+            if (visited.has(cur)) return false
+            visited.add(cur)
+            const offersSym = Object.getOwnPropertySymbols(cur).find(
+              (sym) => sym.description === 'PTC SDK binding lookup',
+            )
+            if (offersSym !== undefined) {
+              const offersFn = (cur as Record<symbol, unknown>)[offersSym]
+              return typeof offersFn === 'function' && offersFn.call(cur, ownDef, agent) === true
+            }
           }
         }
         return false
@@ -520,16 +546,88 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   // 与 `presentationMeta.path` 回显本机真实绝对路径，且非默认 `DSH_HOME`（位于 `HOME` 外）无 `~/` 映射；冷重放被裁历史中的图片不能暴露或拷贝私有对象路径。
   // 证据与方案：统一收敛到单一 `inject: ['tools']` 响应式子插件注册的非预授权、同会话单对象 Cordis/PTC 工具 `read_session_image`，
   // 零 `peerDependencies` 变更、零 `tools/pre-execute` 旁路、零文件系统 `<path>` 输入输出；同时随插件卸载自动注销防热更新冲突。
-  const isPlainArgsWithOnlyAttachmentId = (args: unknown): args is { attachment_id: unknown } => {
-    if (typeof args !== 'object' || args === null || Array.isArray(args)) return false
+  const SESSION_IMAGE_REQUIRED_KEYS = ['attachment_id', 'media_type', 'bytes', 'width', 'height'] as const
+
+  const parseStrictSessionImageArgs = (args: unknown): ValidatedImageTuple | undefined => {
+    if (typeof args !== 'object' || args === null || Array.isArray(args)) return undefined
     const proto: unknown = Object.getPrototypeOf(args)
-    if (proto !== null && proto !== Object.prototype) return false
+    if (proto !== null && proto !== Object.prototype) return undefined
     const keys = Reflect.ownKeys(args)
-    return (
-      keys.length === 1
-      && keys[0] === 'attachment_id'
-      && Object.prototype.propertyIsEnumerable.call(args, 'attachment_id')
-    )
+    if (keys.length !== SESSION_IMAGE_REQUIRED_KEYS.length) return undefined
+    const values: Record<string, unknown> = {}
+    for (const key of SESSION_IMAGE_REQUIRED_KEYS) {
+      const desc = Object.getOwnPropertyDescriptor(args, key)
+      if (!desc || desc.enumerable !== true || !('value' in desc)) {
+        return undefined
+      }
+      values[key] = desc.value
+    }
+    return validateImageTuple({
+      attachmentId: values.attachment_id,
+      mediaType: values.media_type,
+      bytes: values.bytes,
+      width: values.width,
+      height: values.height,
+    })
+  }
+
+  const escapeRegExp = (literal: string): string => literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+  const scrubHostPathText = (message: string): string => {
+    let safeHome = ''
+    let safeTmp = ''
+    try { safeHome = homedir() } catch { /* ignore */ }
+    try { safeTmp = tmpdir() } catch { /* ignore */ }
+    const rawRoots = [
+      process.env.DSH_HOME,
+      process.env.HOME,
+      process.env.USERPROFILE,
+      process.env.TMPDIR,
+      process.env.TEMP,
+      process.env.TMP,
+      safeHome,
+      safeTmp,
+    ]
+    const rootVariants = new Set<string>()
+    for (const candidate of rawRoots) {
+      if (typeof candidate !== 'string') continue
+      const trimmed = candidate.trim().replace(/[\\/]+$/, '')
+      if (trimmed.length < 2) continue
+      rootVariants.add(trimmed)
+      rootVariants.add(trimmed.replace(/\\/g, '/'))
+      rootVariants.add(trimmed.replace(/\//g, '\\'))
+    }
+    const sortedRoots = [...rootVariants].sort((a, b) => b.length - a.length)
+
+    let scrubbed = message.replace(/file:\/\/\/[^\s'"`:;,)\]}]+/gi, '<path>')
+    for (const root of sortedRoots) {
+      const re = new RegExp(`${escapeRegExp(root)}(?:[\\\\/][^\\s'"\`:;, )\\]}]*)?`, 'g')
+      scrubbed = scrubbed.replace(re, '<path>')
+    }
+    scrubbed = scrubbed
+      .replace(/\\\\[A-Za-z0-9._$-]+\\[A-Za-z0-9._$-]+(?:\\[^\s'"`;,)\]}]*)?/g, '<path>')
+      .replace(/\b[A-Za-z]:[\\/][^\s'"`;,)\]}]*/g, '<path>')
+      .replace(/(?<![A-Za-z0-9._~:/-])\/(?:Users|home|var|private|tmp|opt|etc|Volumes|Applications|System|Library|mnt|srv|root|proc|dev|run)(?:\/[^\s'"`:;,)\]}]*)?/g, '<path>')
+      .replace(/(?<![A-Za-z0-9._~:/-])\/[A-Za-z0-9._~-]+(?:\/[^\s'"`:;,)\]}]+)+/g, '<path>')
+    return scrubbed
+  }
+
+  const scrubHostPathsInError = (error: unknown, fallbackCode: string): Error => {
+    if (error instanceof Error) {
+      const scrubbed = scrubHostPathText(error.message)
+      if (scrubbed === error.message) {
+        return error
+      }
+      const rawCode = (error as { code?: unknown }).code
+      const code = typeof rawCode === 'string' && rawCode.length > 0 ? rawCode : fallbackCode
+      const cleaned = new HarnessError(scrubbed, code)
+      if (typeof error.name === 'string' && error.name.length > 0) {
+        cleaned.name = error.name
+      }
+      return cleaned
+    }
+    const text = scrubHostPathText(String(error))
+    return new HarnessError(text, fallbackCode)
   }
 
   ctx.plugin({
@@ -545,21 +643,46 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
         description: 'Read an image attachment already committed in the calling session and return the image.',
         parameters: {
           type: 'object',
-          required: ['attachment_id'],
+          required: [...SESSION_IMAGE_REQUIRED_KEYS],
           additionalProperties: false,
           properties: {
             attachment_id: {
               type: 'string',
               description: 'Exact sha256:<64 lowercase hex> attachment ID from the calling session.',
             },
+            media_type: {
+              type: 'string',
+              enum: [...ALLOWED_IMAGE_MEDIA_TYPES],
+              description: 'Exact image MIME type recorded on the session attachment.',
+            },
+            bytes: {
+              type: 'integer',
+              minimum: 1,
+              description: 'Exact positive integer byte length recorded on the session attachment.',
+            },
+            width: {
+              type: 'integer',
+              minimum: 1,
+              description: 'Exact positive integer pixel width recorded on the session attachment.',
+            },
+            height: {
+              type: 'integer',
+              minimum: 1,
+              description: 'Exact positive integer pixel height recorded on the session attachment.',
+            },
           },
         },
-        host: 'independent' as const,
         isConcurrencySafe: () => true,
         presentCall: (args: unknown) => {
-          const rawId = typeof args === 'object' && args !== null
-            ? (args as { attachment_id?: unknown }).attachment_id
-            : undefined
+          let rawId: unknown
+          try {
+            if (typeof args === 'object' && args !== null && !Array.isArray(args)) {
+              const desc = Object.getOwnPropertyDescriptor(args, 'attachment_id')
+              rawId = desc && 'value' in desc ? desc.value : undefined
+            }
+          } catch {
+            rawId = undefined
+          }
           const shortId = isCanonicalAttachmentId(rawId) ? rawId.slice(0, 15) : ''
           return {
             card: 'generic' as const,
@@ -613,6 +736,8 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
           args: unknown,
           exec?: {
             signal?: AbortSignal
+            host?: unknown
+            parent?: { host?: unknown }
             agent?: {
               session?: {
                 header?: { id?: string; parentSession?: string }
@@ -624,13 +749,19 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
           },
         ) {
           exec?.signal?.throwIfAborted()
-          if (!isPlainArgsWithOnlyAttachmentId(args) || !isCanonicalAttachmentId(args.attachment_id)) {
+          if (exec?.host !== undefined || exec?.parent?.host !== undefined) {
             throw new HarnessError(
-              'read_session_image requires a plain object with exact sha256:<64 lowercase hex> attachment_id',
+              'cannot read session image on a non-local execution host',
+              'HOST_UNSUPPORTED',
+            )
+          }
+          const requestedTuple = parseStrictSessionImageArgs(args)
+          if (!requestedTuple) {
+            throw new HarnessError(
+              'read_session_image requires a plain object with exact 5-tuple { attachment_id, media_type, bytes, width, height }',
               'INVALID_TOOL_ARGUMENTS',
             )
           }
-          const attachmentId = args.attachment_id
 
           const session = exec?.agent?.session
           const sessionId = session?.header?.id
@@ -648,6 +779,26 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
               'TOOL_CONTEXT_UNAVAILABLE',
             )
           }
+
+          const assertLocalSessionHost = (): void => {
+            const workingDirectory = getOptionalService<{ host?(s: unknown): unknown }>('workingDirectory')
+            let selectedHost: unknown
+            try {
+              selectedHost = workingDirectory?.host?.(session)
+            } catch {
+              throw new HarnessError(
+                'cannot read session image on a non-local execution host',
+                'HOST_UNSUPPORTED',
+              )
+            }
+            if (selectedHost !== undefined && selectedHost !== null) {
+              throw new HarnessError(
+                'cannot read session image on a non-local execution host',
+                'HOST_UNSUPPORTED',
+              )
+            }
+          }
+          assertLocalSessionHost()
 
           const throwSessionArchived = (): never => {
             throw new HarnessError(
@@ -668,13 +819,11 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
           }
 
           const admittedMap = collectAdmittedSessionImageTuples(session)
-          const matchingTuples: ValidatedImageTuple[] = []
-          for (const tuple of admittedMap.values()) {
-            if (tuple.attachmentId === attachmentId) matchingTuples.push(tuple)
-          }
-          if (matchingTuples.length === 0) {
+          const requestedKey = formatImageTupleKey(requestedTuple)
+          const admittedRef = admittedMap.get(requestedKey)
+          if (!admittedRef) {
             throw new HarnessError(
-              `cannot read session image: attachment "${attachmentId}" is not admitted in the calling session`,
+              `cannot read session image: attachment "${requestedTuple.attachmentId}" with matching 5-tuple is not admitted in the calling session`,
               'ATTACHMENT_NOT_IN_SESSION',
             )
           }
@@ -701,11 +850,22 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
               'TOOL_CONTEXT_UNAVAILABLE',
             )
           }
-          const info = await llm.resolveModelInfo(provider, model, exec?.signal)
+          let info: { inputModalities?: readonly unknown[] } | undefined
+          try {
+            info = await llm.resolveModelInfo(provider, model, exec?.signal)
+          } catch (error) {
+            exec?.signal?.throwIfAborted()
+            if ((error as { code?: unknown } | undefined)?.code === 'SESSION_ARCHIVED' || archiveLineage.recheck()) {
+              throwSessionArchived()
+            }
+            assertLocalSessionHost()
+            throw scrubHostPathsInError(error, 'TOOL_CONTEXT_UNAVAILABLE')
+          }
           exec?.signal?.throwIfAborted()
           if (archiveLineage.recheck()) {
             throwSessionArchived()
           }
+          assertLocalSessionHost()
           if (!Array.isArray(info?.inputModalities) || !info.inputModalities.includes('image')) {
             throw new HarnessError(
               `cannot read session image: model "${model}" does not declare image input`,
@@ -721,62 +881,69 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
             )
           }
 
-          let lastError: unknown
-          for (const admittedRef of matchingTuples) {
-            if (archiveLineage.recheck()) {
-              throwSessionArchived()
-            }
-            if (!attachments.imageLimits?.mediaTypes?.includes(admittedRef.mediaType)) {
-              lastError = new HarnessError(
-                `cannot read session image: ${admittedRef.mediaType} images are not accepted by this deployment`,
-                'IMAGE_UNSUPPORTED_FORMAT',
-              )
-              continue
-            }
-            try {
-              const stored = await attachments.readImage(admittedRef as unknown as ImageAttachmentRef, exec?.signal)
-              exec?.signal?.throwIfAborted()
-              if (archiveLineage.recheck()) {
-                throwSessionArchived()
-              }
-              const verifiedCandidate = stored?.ref ?? (stored as unknown as { attachment?: unknown })?.attachment
-              const verifiedTuple = validateImageTuple(verifiedCandidate)
-              if (
-                !verifiedTuple
-                || formatImageTupleKey(verifiedTuple) !== formatImageTupleKey(admittedRef)
-                || !(stored?.data instanceof Uint8Array)
-                || stored.data.byteLength !== admittedRef.bytes
-              ) {
-                throw new HarnessError(
-                  'cannot read session image: stored attachment failed 5-tuple verification',
-                  'ATTACHMENT_CORRUPT',
-                )
-              }
-              return {
-                image: {
-                  attachmentId: verifiedTuple.attachmentId,
-                  mediaType: verifiedTuple.mediaType,
-                  bytes: verifiedTuple.bytes,
-                  width: verifiedTuple.width,
-                  height: verifiedTuple.height,
-                },
-              }
-            } catch (error) {
-              exec?.signal?.throwIfAborted()
-              if ((error as { code?: unknown } | undefined)?.code === 'SESSION_ARCHIVED' || archiveLineage.recheck()) {
-                throwSessionArchived()
-              }
-              lastError = error
-            }
+          if (archiveLineage.recheck()) {
+            throwSessionArchived()
+          }
+          assertLocalSessionHost()
+          if (!Array.isArray(attachments.imageLimits?.mediaTypes) || !attachments.imageLimits.mediaTypes.includes(admittedRef.mediaType)) {
+            throw new HarnessError(
+              `cannot read session image: ${admittedRef.mediaType} images are not accepted by this deployment`,
+              'IMAGE_UNSUPPORTED_FORMAT',
+            )
           }
 
-          throw lastError instanceof Error
-            ? lastError
-            : new HarnessError('cannot read session image: attachment verification failed', 'ATTACHMENT_READ_FAILED')
+          let stored: Awaited<ReturnType<AttachmentStore['readImage']>>
+          try {
+            stored = await attachments.readImage(admittedRef as unknown as ImageAttachmentRef, exec?.signal)
+          } catch (error) {
+            exec?.signal?.throwIfAborted()
+            if ((error as { code?: unknown } | undefined)?.code === 'SESSION_ARCHIVED' || archiveLineage.recheck()) {
+              throwSessionArchived()
+            }
+            assertLocalSessionHost()
+            throw scrubHostPathsInError(error, 'ATTACHMENT_READ_FAILED')
+          }
+          exec?.signal?.throwIfAborted()
+          if (archiveLineage.recheck()) {
+            throwSessionArchived()
+          }
+          assertLocalSessionHost()
+
+          const verifiedCandidate = stored?.ref ?? (stored as unknown as { attachment?: unknown })?.attachment
+          const verifiedTuple = validateImageTuple(verifiedCandidate)
+          if (
+            !verifiedTuple
+            || formatImageTupleKey(verifiedTuple) !== requestedKey
+            || !(stored?.data instanceof Uint8Array)
+            || stored.data.byteLength !== admittedRef.bytes
+          ) {
+            throw new HarnessError(
+              'cannot read session image: stored attachment failed 5-tuple verification',
+              'ATTACHMENT_CORRUPT',
+            )
+          }
+          return {
+            image: {
+              attachmentId: verifiedTuple.attachmentId,
+              mediaType: verifiedTuple.mediaType,
+              bytes: verifiedTuple.bytes,
+              width: verifiedTuple.width,
+              height: verifiedTuple.height,
+            },
+          }
         },
       }
 
-      toolCtx.effect(() => toolsSvc.register(definition), 'antigravity-acp: register read_session_image')
+      toolCtx.effect(() => {
+        const disposeRegistration = toolsSvc.register(definition)
+        ownSessionImageToolDef = definition
+        return () => {
+          if (ownSessionImageToolDef === definition) {
+            ownSessionImageToolDef = undefined
+          }
+          disposeRegistration()
+        }
+      }, 'antigravity-acp: register read_session_image')
     },
   })
 
