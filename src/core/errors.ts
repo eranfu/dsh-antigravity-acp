@@ -6,6 +6,7 @@
  *   无损保留 `code` 与 `cause`，不被 DSH `normalizeLlmFailure` 抹平为 `'UNKNOWN'`。
  */
 import { LlmError } from '@deepseek-ai/dsh-llm'
+import type { LlmFailure } from '@deepseek-ai/dsh-llm'
 import { errorMessage, isRecord } from '../shared/guards.js'
 
 /** 协议层错误码（`AgentLink` 抛出）。 */
@@ -46,6 +47,10 @@ export type AgyBridgeErrorCode = (typeof AGY_BRIDGE_ERROR)[keyof typeof AGY_BRID
 export const AGY_ADAPTER_ERROR = {
   SESSION_UNRECOVERABLE: 'AGY_SESSION_UNRECOVERABLE',
   MCP_PRELOAD_FAILED: 'AGY_MCP_PRELOAD_FAILED',
+  /** 与 DSH `@deepseek-ai/dsh-llm` 标准 `TRANSPORT` 码对齐（在默认重试集合内，供 `dsh-llm-retry` 指数退避重试）。 */
+  TRANSPORT: 'TRANSPORT',
+  /** 与 DSH `@deepseek-ai/dsh-llm` 标准 `TIMEOUT` 码对齐（在默认重试集合内，供 `dsh-llm-retry` 指数退避重试）。 */
+  TIMEOUT: 'TIMEOUT',
 } as const
 
 export type AgyAdapterErrorCode = (typeof AGY_ADAPTER_ERROR)[keyof typeof AGY_ADAPTER_ERROR]
@@ -112,7 +117,82 @@ export function readErrorCode(error: unknown): string | undefined {
  */
 export function toLlmError(error: unknown, fallbackCode: string = AGY_TURN_UNEXPECTED): LlmError {
   if (error instanceof LlmError) return error
+  if (isRecord(error) && isRecord(error.failure)) {
+    const raw = error.failure
+    const code = typeof raw.code === 'string' && raw.code.length > 0 ? raw.code : undefined
+    const message = typeof raw.message === 'string' && raw.message.length > 0 ? raw.message : undefined
+    if (code !== undefined && message !== undefined && (error.code === undefined || error.code === code)) {
+      return LlmError.fromFailure(
+        {
+          code,
+          message,
+          ...(typeof raw.status === 'number' && Number.isInteger(raw.status) && raw.status >= 100 && raw.status <= 599
+            ? { status: raw.status }
+            : {}),
+          ...(typeof raw.providerRetryAfterMs === 'number' && Number.isFinite(raw.providerRetryAfterMs) && raw.providerRetryAfterMs > 0
+            ? { providerRetryAfterMs: raw.providerRetryAfterMs }
+            : {}),
+          ...(typeof raw.requestId === 'string' && raw.requestId.length > 0
+            ? { requestId: raw.requestId as NonNullable<LlmFailure['requestId']> }
+            : {}),
+          ...(typeof raw.offloadImages === 'number' && Number.isSafeInteger(raw.offloadImages) && raw.offloadImages > 0
+            ? { offloadImages: raw.offloadImages }
+            : {}),
+        },
+        { cause: error },
+      )
+    }
+  }
   const code = readErrorCode(error) ?? fallbackCode
   const message = errorMessage(error) || code
   return LlmError.fromFailure({ code, message }, { cause: error })
+}
+
+export const AGY_TERMINAL_FAILURE_KEY = Symbol.for('dsh-antigravity-acp.terminal-failure.v1')
+
+export interface AgyTerminalFailureMark {
+  readonly code: string
+  readonly message: string
+  readonly sessionId?: string
+  readonly messageCount?: number
+  readonly nonRetryableSameInput: true
+}
+
+export function clearDeterministicTerminalFailure(signal: AbortSignal | undefined): void {
+  if (!signal) return
+  const globals = globalThis as Record<symbol, unknown>
+  const map = globals[AGY_TERMINAL_FAILURE_KEY]
+  if (map instanceof WeakMap) {
+    map.delete(signal)
+  }
+}
+
+export function markDeterministicTerminalFailure(
+  signal: AbortSignal | undefined,
+  failure: {
+    readonly code: string
+    readonly message: string
+    readonly sessionId?: string
+    readonly messageCount?: number
+  },
+): void {
+  if (!signal) return
+  const globals = globalThis as Record<symbol, unknown>
+  let map = globals[AGY_TERMINAL_FAILURE_KEY] as WeakMap<AbortSignal, AgyTerminalFailureMark> | undefined
+  if (!(map instanceof WeakMap)) {
+    map = new WeakMap<AbortSignal, AgyTerminalFailureMark>()
+    globals[AGY_TERMINAL_FAILURE_KEY] = map
+  }
+  map.set(
+    signal,
+    Object.freeze({
+      code: failure.code,
+      message: failure.message,
+      ...(typeof failure.sessionId === 'string' && failure.sessionId.length > 0 ? { sessionId: failure.sessionId } : {}),
+      ...(typeof failure.messageCount === 'number' && Number.isSafeInteger(failure.messageCount) && failure.messageCount >= 0
+        ? { messageCount: failure.messageCount }
+        : {}),
+      nonRetryableSameInput: true,
+    }),
+  )
 }

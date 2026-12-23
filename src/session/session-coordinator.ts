@@ -114,7 +114,7 @@ export type SessionDecision =
       deltaStartIndex?: number
     }
   | { kind: 'reset-fresh'; reason: string; retired?: Pick<LiveSession, 'link' | 'sessionId'> }
-  | { kind: 'unrecoverable'; reason: string }
+  | { kind: 'unrecoverable'; reason: string; deterministicSameInput?: boolean }
 
 export type TurnDeliveryOutcome = 'delivered' | 'cancelled' | 'failed'
 
@@ -179,7 +179,13 @@ export function evaluateRecordContinuity(
   currentAccountId?: string,
 ):
   | { ok: true; needsConfigUpdate: boolean; deltaStartIndex?: number }
-  | { ok: false; kind: 'reset-fresh' | 'unrecoverable'; reason: string; deltaStartIndex?: number } {
+  | {
+      ok: false
+      kind: 'reset-fresh' | 'unrecoverable'
+      reason: string
+      deltaStartIndex?: number
+      deterministicSameInput?: boolean
+    } {
   const status: SessionStatus = sessionStatusOf(record)
   if (status === 'in-flight') {
     // 提前收尾的挂起回合也保留 inFlight。若能对齐其已交付游标，本回合迟到回包或后续跨线路已配对工具步骤均须先通过结构校验。
@@ -225,7 +231,7 @@ export function evaluateRecordContinuity(
       // 下文历史前缀、上一轮输出、工具调用 ID 与非空增量校验——非法/伪造历史仍判 unrecoverable，合法对话则走
       // reset-fresh 重开新 ACP 会话（保留对话历史并替换旧映射），彻底杜绝把已有会话永久锁死在 AGY_SESSION_UNRECOVERABLE。
       if (record.routeBase === undefined && record.routeSystem === undefined) {
-        return { ok: false, kind: 'unrecoverable', reason: '模型、思考档位或系统提示已变化' }
+        return { ok: false, kind: 'unrecoverable', reason: '模型、思考档位或系统提示已变化', deterministicSameInput: true }
       }
       systemChanged = true
     } else {
@@ -254,7 +260,7 @@ export function evaluateRecordContinuity(
       if (!exactSamePrefix && hasMatchingTailOutputWithNewInput(options.messages, record.outputHash)) {
         return { ok: false, kind: 'reset-fresh', reason: '历史注入消息已缩减或改写，按新会话继续（历史保留）' }
       }
-      return { ok: false, kind: 'unrecoverable', reason: '没有严格追加的新输入' }
+      return { ok: false, kind: 'unrecoverable', reason: '没有严格追加的新输入', deterministicSameInput: true }
     }
     return { ok: false, kind: 'reset-fresh', reason: '历史前缀已变化（如触发上下文压缩），按新会话开始' }
   }
@@ -277,7 +283,7 @@ export function evaluateRecordContinuity(
     if (hasPairedCrossTurnToolSteps(fresh, record.outputHash)) {
       return { ok: false, kind: 'reset-fresh', reason: '历史包含已配对的后续工具步骤，按新会话继续（历史保留）' }
     }
-    return { ok: false, kind: 'unrecoverable', reason: '新增工具结果未与上一轮已交付输出中的调用一一匹配' }
+    return { ok: false, kind: 'unrecoverable', reason: '新增工具结果未与上一轮已交付输出中的调用一一匹配', deterministicSameInput: true }
   }
   if (record.cancelled !== true && !outputMatches(fresh, record.outputHash)) {
     // [antigravity-acp 2026-12-14 -06:00] Symptom: when Antigravity returns a terminal quota
@@ -295,7 +301,7 @@ export function evaluateRecordContinuity(
     // trailing assistant blocks or host-context-only deltas without a user request `unrecoverable`.
     const hasTaskInput = fresh.some((message) => isUserTaskInput(message) || isActionableTurnWakeup(message))
     if (!hasTaskInput) {
-      return { ok: false, kind: 'unrecoverable', reason: '上一轮输出已变化或来自其他会话' }
+      return { ok: false, kind: 'unrecoverable', reason: '上一轮输出已变化或来自其他会话', deterministicSameInput: true }
     }
     const hasAssistantOrTool = fresh.some((message) => message.role === 'assistant' || message.role === 'tool')
     if (!hasAssistantOrTool) {
@@ -308,7 +314,7 @@ export function evaluateRecordContinuity(
         reason: `上一轮疑似异常中断（映射停在 sent=${record.sentCount}），按新会话开始`,
       }
     }
-    return { ok: false, kind: 'unrecoverable', reason: '上一轮输出已变化或来自其他会话' }
+    return { ok: false, kind: 'unrecoverable', reason: '上一轮输出已变化或来自其他会话', deterministicSameInput: true }
   }
   // 同账号改模型时，已取消的挂起回合仍可原位送达完整、与已交付输出相符的工具回包；
   // 不同 provider 生成的新助手轮次则不能沉默跳过，必须重建以保留历史。
@@ -318,7 +324,7 @@ export function evaluateRecordContinuity(
     return { ok: false, kind: 'reset-fresh', reason: '取消后历史包含未同步的助手回复，按新会话继续（历史保留）' }
   }
   if (incrementalMessages(options.messages, deltaStartIndex, { skipToolResults }).length === 0) {
-    return { ok: false, kind: 'unrecoverable', reason: '没有可发送的增量消息' }
+    return { ok: false, kind: 'unrecoverable', reason: '没有可发送的增量消息', deterministicSameInput: true }
   }
   if (systemChanged) {
     return {
@@ -678,7 +684,11 @@ export class SessionCoordinator {
           await this.#store?.flush()
           return { kind: 'reset-fresh', reason: check.reason, retired: live }
         }
-        return { kind: 'unrecoverable', reason: check.reason }
+        return {
+          kind: 'unrecoverable',
+          reason: check.reason,
+          ...(check.deterministicSameInput ? { deterministicSameInput: true } : {}),
+        }
       }
       // [antigravity-acp 2026-12-16 -06:00] Upstream #28: the ACP client can cache the tool
       // registration when there is no independent GET SSE. After continuity checks, compare
@@ -800,7 +810,13 @@ export class SessionCoordinator {
         this.markResetPending(key, { entry })
         await this.#store?.flush()
       }
-      return { kind: check.kind, reason: check.reason }
+      return check.kind === 'unrecoverable'
+        ? {
+            kind: 'unrecoverable',
+            reason: check.reason,
+            ...(check.deterministicSameInput ? { deterministicSameInput: true } : {}),
+          }
+        : { kind: 'reset-fresh', reason: check.reason }
     }
     if (check.deltaStartIndex !== undefined) {
       log?.info(

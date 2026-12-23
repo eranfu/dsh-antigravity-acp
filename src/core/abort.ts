@@ -16,10 +16,12 @@ type HostLlmErrorClass = {
 
 class StandaloneLlmError extends Error {
   readonly code: string
+  readonly failure: { readonly message: string; readonly code: string }
   constructor(message: string, code: string, options?: { cause?: unknown }) {
     super(message, options)
     this.name = 'LlmError'
     this.code = code
+    this.failure = Object.freeze({ message, code })
   }
 }
 

@@ -4,6 +4,28 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 2.4.8 · 2026-12-22（保护并发在途建连/恢复免被退位误杀并对齐冷启动超时与重试错误码）
+
+- **修复：补齐建连/恢复/分叉期链路引用计数，消除并发退位误杀在途 `session/resume`**（[src/session/session-lifecycle.ts](../src/session/session-lifecycle.ts)、[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/round-orchestrator.ts](../src/session/round-orchestrator.ts)、[docs/claims.md](claims.md) #78）：
+  - 根因核验：上游 `agy 1.6.1` 冷启动期间所有 `session/new` / `session/resume` / `session/fork` 均串行排队在 `auth.(*Manager).EnsureAuthenticated` 互斥锁后；解阻塞后无工具后台请求（如 Timeline 摘要）的 `session/new` 先返回空模型目录触发 `retireLink` → `drainRetired()`。原先 `retainLinkStream` 直到会话打开完成后才登记，导致 `TurnRegistry.isLinkBusy` 漏计在途 `session/resume`、误判进程空闲并当场 `SIGTERM` 误杀共享 `acp-server`。
+  - 处理：在 `SessionLifecycleService.#withModelRecovery` 全程登记 `retainLink` / `releaseLink` 并在成功返回前经 `onLinkAcquired` 无间隙交接至 `RoundOrchestrator` 回合流（同时覆盖 `reuse` 阶段的 `applySessionSelection`）；`#closeSessionAndNotifyIfEphemeral` 改为返回 `Promise<void>`，确保清理回调 `await` 完成 `session/close` 后再退位进程；已退位链路待同进程全部在途请求归零后由 `onLinkIdle` 优雅回收。
+- **修复：放宽 `openNew` 冷启动超时并对齐瞬态链路错误的 DSH 标准重试码**（[src/core/errors.ts](../src/core/errors.ts)、[src/session/session-lifecycle.ts](../src/session/session-lifecycle.ts)、[src/session/round-orchestrator.ts](../src/session/round-orchestrator.ts)）：
+  - 反汇编证实 `EnsureAuthenticated` 在 TLS 握手超时场景下串行耗尽 3 阶段（`trySilentOAuthStatus` → `oauthSessionAdmittedByPolicy`、`refreshExperiments`、`fetchTier`）× 10s ≈ **30.3s**，原 `openNew` 沿用默认 `30s` 恰好早 ~300ms 触发不可重试的 `AGY_REQUEST_TIMEOUT`。现新增 `DEFAULT_SESSION_OPEN_TIMEOUT_MS = 60_000` 完整越过 30.3s 冷启动边界。
+  - 在 `AGY_ADAPTER_ERROR` 补充标准码 `TIMEOUT`，并新增 `translateTransientLinkError`：将 `getLink` / `openNew` / `resume` / `fork` / `forkEphemeral` / `reuse` 选型阶段的瞬态 `AgentLinkError`（`REQUEST_TIMEOUT` / `HANDSHAKE_TIMEOUT` → `TIMEOUT`，`LINK_CLOSED` → `TRANSPORT`）映射至 DSH `dsh-llm-retry` 默认可重试集合；`session/resume` 遭遇断链/超时时保留持久化 `sessions.json` 映射，不再误报 `AGY_SESSION_UNRECOVERABLE`；用户主动取消仍严格保持 `ABORTED`，插件卸载错误不被误重试。
+- **测试**：在 [tests/session-model-recovery.test.ts](../tests/session-model-recovery.test.ts) 新增并发退位保护与零空窗交接回归、`openNew` 60s 超时与 `openNew`/`resume`/`reuse` 瞬态错误映射回归。
+- **验证**：`npm run check`（27 套件，361 passed / 4 skipped）与 `CI=true npm run check`（26 套件通过 / 1 跳过，359 passed / 6 skipped）全部通过。
+
+## 2.4.7 · 2026-12-22（上游不可达空模型目录与 MCP 策略故障闭锁按 `TRANSPORT` 重试）
+
+- **优化：精准识别上游 `loadCodeAssist` 超时引发的空模型目录与 MCP 策略 fail-closed，改按可重试 `TRANSPORT` 交由 `dsh-llm-retry` 退避恢复**（[src/core/errors.ts](../src/core/errors.ts)、[src/session/session-lifecycle.ts](../src/session/session-lifecycle.ts)、[src/session/adapter.ts](../src/session/adapter.ts)、[docs/claims.md](claims.md) #77）：
+  - 根因核验：上游 `agy 1.6.1` 的 `handleSessionNew`/`handleSessionLoad`/`handleSessionFork` 均先后调用 `preloadMCPServers` 与 `completeSessionSetup`。当上游 Google `loadCodeAssist` 发生 TLS 握手超时/网络波动时，`effectiveModelConfig` 返回空导致 `configOptions` 省略 `model`/`thought_level` 且 `models.availableModels` 为空，同时 `McpManager.getAdminControls` → `GetMcpSettings` 走 fail-closed 直接跳过 `dsh-tools` 连接（`httpReq=0`），进程内负缓存又会指数退避（10s→20s→40s→50s）。
+  - 处理：在 `SessionLifecycleService` 新增 `hasAvailableModelCatalog` 与 `#assertUpstreamCatalogReady`（覆盖 `openNew`/`resume`/`fork`/`forkEphemeral`）及冷却保护退位守卫 `tryRetireLinkForUpstreamUnavailable`（默认冷却 30s，防持续断网重启风暴）：检测到空模型目录时跳过必败的 0ms 同链路重试，清理残缺会话与桥作用域，按冷却优雅退位旧进程并抛出 DSH 标准可重试码 `TRANSPORT`（文案区分上游不可达与 MCP 策略 fail-closed，不再误归因于本地 MCP 桥）。
+  - `session/resume` 在 `onTerminalError` 中透传 `TRANSPORT` 且保留持久化 `sessions.json` 映射，避免误报 `AGY_SESSION_UNRECOVERABLE`，网络恢复后自动重试可直接无缝接回原会话。
+  - 保留原有 Claim #70 语义：当模型目录正常而 `tools/list` 仍缺失时照常执行两级自愈与 `AGY_MCP_PRELOAD_FAILED`；若旧进程依赖热缓存保留旧模型目录而在冷启新进程后暴露空目录 + `httpReq=0`，自动平滑转为 `TRANSPORT`。
+- **测试：消除账号隔离并发测试在 CI 慢机上的固定延迟抖动**（[tests/auth-and-accounts.test.ts](../tests/auth-and-accounts.test.ts)）：
+  - 将 `setTimeout` 固定等待替换为 `vi.waitFor`，提升 CI 稳定性。
+- **验证**：`npm run check`（27 套件，359 passed / 4 skipped）与 `CI=true npm run check`（26 套件通过 / 1 跳过，357 passed / 6 skipped）全部通过。
+
 ## 2.4.6 · 2026-12-21（升级 `dsh-provider-ui@1.2.3` 并移除 MCP/ACP 运行时 SDK 依赖）
 
 - **依赖：将构建期依赖 `dsh-provider-ui` 从 `^1.2.2` 升级至 `^1.2.3`**（[package.json](../package.json)、[package-lock.json](../package-lock.json)、[docs/development.md](development.md)）：

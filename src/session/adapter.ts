@@ -29,6 +29,10 @@ import type { BridgeToolResult, OtelBridgeConfig, OtelUsageSample } from '../bri
 import type { QuotaAllowance, QuotaProbeOptions } from '../shared/model-groups.js'
 import { PROVIDER_ID } from '../shared/rpc-contract.js'
 import { createAgyLlmError, registerHostLlmError, throwIfAborted, withAbort } from '../core/abort.js'
+import {
+  clearDeterministicTerminalFailure,
+  markDeterministicTerminalFailure,
+} from '../core/errors.js'
 import type { CatalogStore } from './catalog-store.js'
 import type { ResolvedAccount } from '../accounts/types.js'
 import { AGY_ROUTING_ERROR, applySessionSelection, selectionNeedsUpdate } from './model-router.js'
@@ -101,6 +105,8 @@ export interface AntigravityAdapterOptions {
   retireLink?: (link: AgentLink) => Promise<boolean | undefined>
   /** 同一 `(account, model)` 触发进程退位自愈的最小冷却间隔（毫秒，默认 60s，防真下线模型死循环重启）。 */
   modelRecoveryCooldownMs?: number
+  /** 上游 `loadCodeAssist` 不可达触发进程退位自愈的最小冷却间隔（毫秒，默认 30s，防断网期间进程重启风暴）。 */
+  upstreamUnavailableCooldownMs?: number
   /** 是否在 `session/new` / `resume` / `fork` 后校验 MCP 桥已收到 `tools/list`；默认对真实 `AgentLink` 开启。 */
   verifyMcpPreload?: boolean
   resolveAccount?: () => AdapterAccountRef
@@ -241,8 +247,16 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       handlers: this.#handlers,
       getLink: options.getLink,
       observeLink: (link) => this.#observeLink(link),
-      retireLink: options.retireLink,
+      retainLink: (link) => this.#registry.retainLinkStream(link),
+      releaseLink: (link) => this.#registry.releaseLinkStream(link),
+      retireLink: options.retireLink
+        ? async (link) => {
+            const res = await options.retireLink!(link)
+            return typeof res === 'boolean' ? res : undefined
+          }
+        : undefined,
       modelRecoveryCooldownMs: options.modelRecoveryCooldownMs,
+      upstreamUnavailableCooldownMs: options.upstreamUnavailableCooldownMs,
       verifyMcpPreload: options.verifyMcpPreload,
       resolveAccount: options.resolveAccount,
       onTierObserved: options.onTierObserved,
@@ -393,7 +407,8 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     // 既有离线套件保持通过；macOS 在线多代热更新未实机观测。
     const plan = this.#planRetiredHandoff(key, active, options, accountId, accountDir, revision)
     if (!plan.allow) {
-      throw createAgyLlmError('无法验证热更新前挂起回合的账号或工具结果。', AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
+      const message = '无法验证热更新前挂起回合的账号或工具结果。'
+      throw createAgyLlmError(message, AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
     }
     this.#options.log?.info(
       `antigravity-acp: 热更新排空期间输入已偏离挂起回合（${plan.reason}），安全终止旧回合并移交新实例接管`,
@@ -652,7 +667,8 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     // 退休实例返回的是惰性流；取得会话锁后才消费。等待期间已结算的批次不得再次派发。
     if (this.#registry.getByKey(key) !== active || active.turn.terminated || active.turn.promptSettled
       || !matchesParkedCalls(active.turn, tail, this.#bridge) || !active.continuation.accepts(options, tail.length)) {
-      throw createAgyLlmError('热更新前挂起回合已变化，未重复派发工具结果。', AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
+      const message = '热更新前挂起回合已变化，未重复派发工具结果。'
+      throw createAgyLlmError(message, AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
     }
     const midTurnHostMessages = active.continuation.collectMidTurnHostMessages(options, tail.length)
     rotateContinuation(active, options)
@@ -660,6 +676,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
   }
 
   override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    clearDeterministicTerminalFailure(options.signal)
     const unsupported: string[] = []
     if (options.temperature !== undefined) unsupported.push('temperature')
     if (options.stop !== undefined) unsupported.push('stop')
@@ -802,13 +819,26 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
         // conversation before abort so its callback cannot mark the recovery as cancelled.
         // The branch probe covers dispatch selection; actual ACP recovery is still unverified.
         if (lostBridgeCall) {
-          if (!sameAccount || !matchesCurrentStepParkedCalls(existing.turn, tail)
-              || !existing.continuation.accepts(options, tail.length)
-              || !this.#verifyLateToolHandoff(lockKey, existing, options.messages)) {
-            throw createAgyLlmError('无法验证迟到的工具结果。', AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
+          if (
+            sameAccount
+            && matchesCurrentStepParkedCalls(existing.turn, tail)
+            && existing.continuation.accepts(options, tail.length)
+            && this.#verifyLateToolHandoff(lockKey, existing, options.messages)
+          ) {
+            this.#coordinator.drop(lockKey, false, { allowFreshRetry: true })
+            existing.turn.abort('MCP 工具等待已超时断连，放弃分叉旧回合')
+            this.#registry.cleanupActive(lockKey, existing)
+            yield* this.#runNewRound(lockKey, options, round)
+            return
+          }
+          const plan = this.#planRetiredHandoff(lockKey, existing, options, round.account.id, round.account.dir, round.account.revision)
+          if (!plan.allow) {
+            const message = '无法验证迟到的工具结果。'
+            throw createAgyLlmError(message, AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
           }
           this.#coordinator.drop(lockKey, false, { allowFreshRetry: true })
-          existing.turn.abort('MCP 工具等待已超时断连，放弃分叉旧回合')
+          if (plan.resetFresh) options = this.#applyRetiredReset(options, plan.reason)
+          existing.turn.abort('输入已偏离超时挂起回合，放弃分叉旧回合')
           this.#registry.cleanupActive(lockKey, existing)
           yield* this.#runNewRound(lockKey, options, round)
           return
@@ -816,7 +846,8 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
         if (existing.turn.awaitingToolResults) {
           const plan = this.#planRetiredHandoff(lockKey, existing, options, round.account.id, round.account.dir, round.account.revision)
           if (!plan.allow) {
-            throw createAgyLlmError('无法验证挂起回合的账号或工具结果。', AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
+            const message = '无法验证挂起回合的账号或工具结果。'
+            throw createAgyLlmError(message, AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
           }
           if (plan.resetFresh) options = this.#applyRetiredReset(options, plan.reason)
         }
@@ -881,7 +912,24 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     let compactionExtraUndeliveredMessages: readonly RequestMessage[] | undefined
     let compactionWarmContextTokens: number | undefined
     let ephemeralForked = false
+    let retainedSetupLink: AgentLink | undefined
+    const retainTurnLink = (next: AgentLink): void => {
+      if (retainedSetupLink === next) return
+      if (retainedSetupLink) this.#registry.releaseLinkStream(retainedSetupLink)
+      this.#registry.retainLinkStream(next)
+      retainedSetupLink = next
+    }
+    const releaseTurnLink = (): void => {
+      if (!retainedSetupLink) return
+      const prev = retainedSetupLink
+      retainedSetupLink = undefined
+      this.#registry.releaseLinkStream(prev)
+    }
 
+    let active: ActiveConversation
+    let link!: AgentLink
+    let sessionId!: string
+    let systemViaMeta = false
     const previousLive = chatKey === undefined ? undefined : this.#coordinator.getLive(chatKey)
     const retrySignal = previousLive && this.#noticeRetry.get(previousLive)
     if (previousLive && retrySignal) this.#noticeRetry.delete(previousLive)
@@ -893,6 +941,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       && prefixMatches(options.messages, previousLive.sentCount, previousLive.sentHash)
       && !this.#bridge.hasPendingForOwner(bridgeOwner) && !this.#registry.getPendingCancel(previousLive.sessionId)
     let resetFreshForPriorHistory = false
+    try {
     if ((forceFresh || retryNotice) && chatKey !== undefined) {
       resetFreshForPriorHistory = priorProviderHistory
       const previous = this.#coordinator.drop(chatKey, false)
@@ -919,7 +968,16 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
         log: this.#options.log,
       })
       if (decision.kind === 'unrecoverable') {
-        throw createAgyLlmError(`无法接上原 ACP 会话（${decision.reason}）。请新开一个会话后再试。`, AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
+        const message = `无法接上原 ACP 会话（${decision.reason}）。请新开一个会话后再试。`
+        if (decision.deterministicSameInput === true && (this.#options.reload?.retired.size ?? 0) === 0) {
+          markDeterministicTerminalFailure(options.signal, {
+            code: AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE,
+            message,
+            ...(options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) }),
+            messageCount: options.messages.length,
+          })
+        }
+        throw createAgyLlmError(message, AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
       }
       // [dsh-bundle-antigravity-acp 2026-12-10 -06:00] #31 和缓存客户端回归：两次完整 prompt 之间工具变化时，
       // 无独立 GET SSE 的客户端收不到带外目录更新。只在通过历史/账号校验的空闲会话发生目录漂移时重新登记；
@@ -938,6 +996,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
         live = decision.live
         reused = true
         deltaStartIndex = decision.deltaStartIndex
+        retainTurnLink(live.link)
         const forceConfigSync = live.configDirty === true
         if (forceConfigSync || decision.needsConfigUpdate || selectionNeedsUpdate(live.configOptions, options.model, options.reasoningEffort)) {
           const liveRef = live
@@ -978,6 +1037,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
               live = undefined
               reused = false
               deltaStartIndex = undefined
+              releaseTurnLink()
             } else if (isModelNotFoundErrorText(error instanceof Error ? error.message : String(error))) {
               this.#coordinator.markLinkConfigDirty(liveRef.link)
               const entry = this.#coordinator.snapshotEntry(liveRef)
@@ -992,7 +1052,8 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
                 this.#coordinator.persist(liveRef)
                 this.#coordinator.drop(chatKey, false)
                 this.#bridge.invalidateScope(bridgeOwner, '上游模型缺失，退位旧链路并恢复会话')
-                live = await this.#lifecycle.resume(chatKey, bridgeOwner, entry, options, settings.promptTimeoutMs, account, true, round.explicit, 1, liveRef.link)
+                releaseTurnLink()
+                live = await this.#lifecycle.resume(chatKey, bridgeOwner, entry, options, settings.promptTimeoutMs, account, true, round.explicit, 1, liveRef.link, retainTurnLink)
                 if (!live) {
                   reused = false
                   deltaStartIndex = undefined
@@ -1012,7 +1073,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
           this.#bridge.activateRound(tools, bridgeOwner)
         }
       } else if (decision.kind === 'resume') {
-        live = await this.#lifecycle.resume(chatKey, bridgeOwner, decision.entry, options, settings.promptTimeoutMs, account, decision.needsConfigUpdate, round.explicit)
+        live = await this.#lifecycle.resume(chatKey, bridgeOwner, decision.entry, options, settings.promptTimeoutMs, account, decision.needsConfigUpdate, round.explicit, 0, undefined, retainTurnLink)
         // [antigravity-acp team 2026-12-09 -06:00] 旧默认 agent 会话在不支持 `session/fork` 的服务端上无法迁移时，
         // `resume()` 已丢弃旧映射并返回 `undefined`，这里与 fork 分支一样回落新建 bridge 会话并重放历史。
         reused = live !== undefined
@@ -1020,7 +1081,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
         if (reused) deltaStartIndex = decision.deltaStartIndex
         else resetFreshForPriorHistory = priorProviderHistory
       } else if (decision.kind === 'fork') {
-        live = await this.#lifecycle.fork(chatKey, bridgeOwner, decision.parentEntry, options, settings.promptTimeoutMs, account, decision.needsConfigUpdate, round.explicit)
+        live = await this.#lifecycle.fork(chatKey, bridgeOwner, decision.parentEntry, options, settings.promptTimeoutMs, account, decision.needsConfigUpdate, round.explicit, 0, undefined, retainTurnLink)
         reused = live !== undefined
         configChanged = decision.needsConfigUpdate
         if (reused) deltaStartIndex = decision.deltaStartIndex
@@ -1042,10 +1103,6 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
         if (priorHistory) this.#options.log?.info(`antigravity-acp: ${decision.reason}（将新建会话并重放当前历史）`)
       }
     }
-
-    let link: AgentLink
-    let sessionId: string
-    let systemViaMeta = false
 
     if (live) {
       link = live.link
@@ -1087,6 +1144,9 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
             resolved.source.needsConfigUpdate,
             resolved.source.forkMessageId,
             round.explicit,
+            0,
+            undefined,
+            retainTurnLink,
           )
           if (forked) {
             ephemeralForked = true
@@ -1110,7 +1170,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
         sessionId = forked.sessionId
         systemViaMeta = forked.systemViaMeta
       } else {
-        const prepared = await this.#lifecycle.openNew(bridgeOwner, options, settings.promptTimeoutMs, account, round.explicit)
+        const prepared = await this.#lifecycle.openNew(bridgeOwner, options, settings.promptTimeoutMs, account, round.explicit, 0, undefined, retainTurnLink)
         link = prepared.link
         sessionId = prepared.sessionId
         systemViaMeta = prepared.systemViaMeta
@@ -1118,7 +1178,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     } else {
       let prepared: Awaited<ReturnType<SessionLifecycleService['openNew']>>
       try {
-        prepared = await this.#lifecycle.openNew(bridgeOwner, options, settings.promptTimeoutMs, account, round.explicit)
+        prepared = await this.#lifecycle.openNew(bridgeOwner, options, settings.promptTimeoutMs, account, round.explicit, 0, undefined, retainTurnLink)
       } catch (error) {
         if (chatKey !== undefined && resetFreshForPriorHistory) {
           this.#coordinator.markAllowFreshRetry(chatKey)
@@ -1147,8 +1207,11 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       }
     }
 
-    const active = this.#createActiveTurn({ lockKey, chatKey, bridgeOwner, link, sessionId, live, options, settings, account, reused, configChanged,
+    active = this.#createActiveTurn({ lockKey, chatKey, bridgeOwner, link, sessionId, live, options, settings, account, reused, configChanged,
       ephemeralForked, ...(compactionWarmContextTokens === undefined ? {} : { compactionWarmContextTokens }) })
+    } finally {
+      releaseTurnLink()
+    }
     yield* this.#runActiveTurn({ lockKey, active, live, options, settings, account, reused, priorProviderHistory, configChanged, deltaStartIndex, systemViaMeta,
       ephemeralForked,
       ...(compactionForkSourceKey === undefined ? {} : { compactionForkSourceKey }),
@@ -2107,16 +2170,13 @@ function verifyParkedTurnHandoff(
   messages: readonly RequestMessage[],
   live: LiveSession,
   active: ActiveConversation,
-  bridge: McpToolBridge,
+  _bridge: McpToolBridge,
 ): { readonly ok: true; readonly allParkedSettled: boolean; readonly hasTaskInput: boolean } | { readonly ok: false } {
   const resolved = resolveParkedHandoffScope(messages, live, active.continuation)
   if (!resolved) return { ok: false }
 
   const rawParked = active.turn.parkedCalls
-  const pendingParked = rawParked.filter((call) => bridge.hasPending(call.callId))
-  const requiredParkedIds = new Set(
-    (pendingParked.length > 0 ? pendingParked : rawParked).map((call) => String(call.callId)),
-  )
+  const requiredParkedIds = new Set(rawParked.map((call) => String(call.callId)))
 
   const scope = messages.slice(resolved.scopeStart)
   const pendingInScope = new Set<string>()
