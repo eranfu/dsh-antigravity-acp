@@ -2,8 +2,7 @@
  * 单个 ACP prompt 回合状态机：session/update → DSH StreamChunk、
  * MCP 工具 park 聚合、权限路由、用量对账与上游错误通告拦截。
  */
-import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import type { LlmFailure, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
+
 import type {
   ConfigOptionUpdate,
   ContentBlock,
@@ -15,12 +14,14 @@ import type {
   SessionUpdate,
   StopReason,
 } from '@agentclientprotocol/sdk'
-import { isResourceNotFoundError } from '../protocol/agent-link.js'
-import type { AgentLink, RequestTimerControl } from '../protocol/agent-link.js'
+import type { LlmFailure, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { BridgeParkedCall, BridgeToolResult, McpToolBridge, OtelUsageSample } from '../bridge/mcp-bridge.js'
 import { BRIDGE_MCP_SERVER_NAME } from '../bridge/mcp-bridge.js'
 import { inspectToolArguments, safeKeyNames } from '../bridge/tool-args.js'
 import { isRecord } from '../core/guards.js'
+import type { AgentLink, RequestTimerControl } from '../protocol/agent-link.js'
+import { isResourceNotFoundError } from '../protocol/agent-link.js'
 import type { QuotaAllowance, QuotaProbeOptions } from '../shared/model-groups.js'
 import type { AutoReviewDiagnostic, NativeImageGenerationMatch, PermissionDiagnostic } from './permission.js'
 import {
@@ -69,9 +70,9 @@ export type TurnPhase = 'idle' | 'streaming' | 'awaiting-tools' | 'settled' | 't
  */
 const recoveryDispatchFailure = {
   code: AGY_TURN_ERROR.RECOVERY_DISPATCH_REFUSED,
-  message: '工具回包后的自动续接无法确认这是新的业务操作，本次调用未派发。请先核对先前结果；若确需新操作，请发起新的明确请求。',
+  message:
+    '工具回包后的自动续接无法确认这是新的业务操作，本次调用未派发。请先核对先前结果；若确需新操作，请发起新的明确请求。',
 }
-
 
 type FinishChunk = Extract<StreamChunk, { type: 'finish' }>
 
@@ -238,35 +239,64 @@ export class PromptTurn {
     if (this.#roundEnded) return this.#promptSettled ? 'settled' : 'awaiting-tools'
     return this.#promptStarted ? 'streaming' : 'idle'
   }
-  get promptSettled(): boolean { return this.#promptSettled }
-  get promptStarted(): boolean { return this.#promptStarted }
-  get roundEnded(): boolean { return this.#roundEnded }
-  get terminated(): boolean { return this.#terminated }
-  get hasEmittedChunks(): boolean { return this.#hasEmittedChunks }
-  get settledNotice(): boolean { return this.#settledNotice }
-  get retryableUpstreamFailure(): boolean { return this.#retryableUpstreamFailure }
-  get lastMessageId(): string | undefined { return this.#lastMessageId }
-  get parkedCalls(): readonly BridgeParkedCall[] { return this.#parked }
-  get stepHadToolActivity(): boolean {
-    return this.#stepToolCallSeen
-      || this.#stepPermissionActivity
-      || this.#stepToolCallIds.size > 0
-      || this.#bridge.hasPendingForOwner(this.bridgeOwner)
+  get promptSettled(): boolean {
+    return this.#promptSettled
   }
-  get hasDeferredEvents(): boolean { return this.#deferred.length > 0 }
+  get promptStarted(): boolean {
+    return this.#promptStarted
+  }
+  get roundEnded(): boolean {
+    return this.#roundEnded
+  }
+  get terminated(): boolean {
+    return this.#terminated
+  }
+  get hasEmittedChunks(): boolean {
+    return this.#hasEmittedChunks
+  }
+  get settledNotice(): boolean {
+    return this.#settledNotice
+  }
+  get retryableUpstreamFailure(): boolean {
+    return this.#retryableUpstreamFailure
+  }
+  get lastMessageId(): string | undefined {
+    return this.#lastMessageId
+  }
+  get parkedCalls(): readonly BridgeParkedCall[] {
+    return this.#parked
+  }
+  get stepHadToolActivity(): boolean {
+    return (
+      this.#stepToolCallSeen ||
+      this.#stepPermissionActivity ||
+      this.#stepToolCallIds.size > 0 ||
+      this.#bridge.hasPendingForOwner(this.bridgeOwner)
+    )
+  }
+  get hasDeferredEvents(): boolean {
+    return this.#deferred.length > 0
+  }
   get awaitingToolResults(): boolean {
     return !this.#terminated && this.#roundEnded && this.#parked.some((call) => this.#bridge.hasPending(call.callId))
   }
 
   noteOtelUsage(sample: OtelUsageSample): boolean {
-    if (sample.sessionId !== this.sessionId || this.#terminated || this.#promptSettled || this.#recoveryDispatchRefused) return false
+    if (sample.sessionId !== this.sessionId || this.#terminated || this.#promptSettled || this.#recoveryDispatchRefused)
+      return false
     return this.#usage.noteOtelUsage(sample)
   }
 
   handleSessionUpdate(notification: SessionNotification): void {
     // [antigravity-acp 2026-12-10 -06:00] The d69887b recovery fence also ignored late events.
     // Do not surface output, account usage or refresh timers after refusing dispatch (late-update probe).
-    if (notification.sessionId !== this.sessionId || this.#terminated || this.#promptSettled || this.#recoveryDispatchRefused) return
+    if (
+      notification.sessionId !== this.sessionId ||
+      this.#terminated ||
+      this.#promptSettled ||
+      this.#recoveryDispatchRefused
+    )
+      return
     this.#promptTimer?.touch()
     if (notification.update.sessionUpdate === 'usage_update') {
       const update = notification.update as { size?: number; used?: number }
@@ -284,7 +314,12 @@ export class PromptTurn {
   }
 
   handleRequestPermission(request: RequestPermissionRequest): RequestPermissionResponse {
-    if (request.sessionId !== this.sessionId || this.#terminated || this.#promptSettled || this.#recoveryDispatchRefused) {
+    if (
+      request.sessionId !== this.sessionId ||
+      this.#terminated ||
+      this.#promptSettled ||
+      this.#recoveryDispatchRefused
+    ) {
       this.#reportPermissionDiagnostic(request)
       return { outcome: { outcome: 'cancelled' } }
     }
@@ -292,8 +327,9 @@ export class PromptTurn {
     // [antigravity-acp 2026-12-10 -06:00] 96ac323 marked all permission activity, not only denials.
     // A valid allow can precede a retryable-looking error; keep automatic retries off in that case (activity-guard probe).
     this.#recordPermissionActivity()
-    const rejection = request.options.find((option) => option.kind === 'reject_once')
-      ?? request.options.find((option) => option.kind === 'reject_always')
+    const rejection =
+      request.options.find((option) => option.kind === 'reject_once') ??
+      request.options.find((option) => option.kind === 'reject_always')
     const handoff = parsePermissionHandoff(request, {
       sessionId: this.sessionId,
       serverName: BRIDGE_MCP_SERVER_NAME,
@@ -305,7 +341,9 @@ export class PromptTurn {
     // 因此这里一律拒绝，不做名字例外。
     if (handoff && this.#recoveryReplyOnly) {
       this.#refuseRecoveryDispatch()
-      return rejection ? { outcome: { outcome: 'selected', optionId: rejection.optionId } } : { outcome: { outcome: 'cancelled' } }
+      return rejection
+        ? { outcome: { outcome: 'selected', optionId: rejection.optionId } }
+        : { outcome: { outcome: 'cancelled' } }
     }
     if (handoff && allowance) {
       if (this.#permissionIds.has(request.toolCall.toolCallId)) return { outcome: { outcome: 'cancelled' } }
@@ -315,14 +353,15 @@ export class PromptTurn {
       return { outcome: { outcome: 'selected', optionId: allowance.optionId } }
     }
     const effectiveWorkspaceCwd = this.#resolveWorkspaceCwd?.()?.trim() || this.#workspaceCwd
-    const nativeImageGen = !this.#oneShot && !this.#recoveryReplyOnly && allowance
-      ? matchNativeImageGeneration(request, {
-          sessionId: this.sessionId,
-          enabled: this.#enableNativeImageGeneration,
-          ...(effectiveWorkspaceCwd !== undefined ? { cwd: effectiveWorkspaceCwd } : {}),
-          allowedBrainRoots: this.#allowedBrainRoots,
-        })
-      : undefined
+    const nativeImageGen =
+      !this.#oneShot && !this.#recoveryReplyOnly && allowance
+        ? matchNativeImageGeneration(request, {
+            sessionId: this.sessionId,
+            enabled: this.#enableNativeImageGeneration,
+            ...(effectiveWorkspaceCwd !== undefined ? { cwd: effectiveWorkspaceCwd } : {}),
+            allowedBrainRoots: this.#allowedBrainRoots,
+          })
+        : undefined
     if (nativeImageGen && allowance) {
       if (this.#permissionIds.has(request.toolCall.toolCallId)) return { outcome: { outcome: 'cancelled' } }
       this.#permissionIds.add(request.toolCall.toolCallId)
@@ -388,7 +427,9 @@ export class PromptTurn {
       { sessionId: this.sessionId, prompt },
       {
         timeoutMs: this.#promptTimeoutMs,
-        onTimerControl: (control) => { this.#promptTimer = control },
+        onTimerControl: (control) => {
+          this.#promptTimer = control
+        },
       },
     )
     void this.#drive(response)
@@ -568,11 +609,13 @@ export class PromptTurn {
   }
 
   #reportPermissionDiagnostic(request: RequestPermissionRequest): void {
-    this.#callbacks.onPermissionDiagnostic?.(describePermissionRequest(request, {
-      sessionId: this.sessionId,
-      serverName: BRIDGE_MCP_SERVER_NAME,
-      toolNames: this.#bridge.exposedToolNames(this.bridgeOwner),
-    }))
+    this.#callbacks.onPermissionDiagnostic?.(
+      describePermissionRequest(request, {
+        sessionId: this.sessionId,
+        serverName: BRIDGE_MCP_SERVER_NAME,
+        toolNames: this.#bridge.exposedToolNames(this.bridgeOwner),
+      }),
+    )
   }
 
   #reportArgumentIssues(handoff: { name: string; arguments: string }): void {
@@ -580,7 +623,11 @@ export class PromptTurn {
     const tool = this.#bridge.exposedToolSchemas(this.bridgeOwner).find((item) => item.name === handoff.name)
     if (!tool) return
     let args: unknown
-    try { args = JSON.parse(handoff.arguments) } catch { return }
+    try {
+      args = JSON.parse(handoff.arguments)
+    } catch {
+      return
+    }
     const { missing, unknown } = inspectToolArguments(tool, args)
     if (missing.length === 0 && unknown.length === 0) return
     this.#callbacks.onArgumentIssues({
@@ -601,7 +648,11 @@ export class PromptTurn {
       const resourceNotFound = isResourceNotFoundError(error)
       // [antigravity-acp team 2026-12-09 -06:00] 恢复步骤被栏截后，agent 侧的 cancel 常表现为 reject；
       // 按 80c79f9 恢复：此时必须报 `AGY_RECOVERY_DISPATCH_REFUSED`，而不是把取消当成普通链路错误。
-      this.#fail(this.#recoveryDispatchRefused ? recoveryDispatchFailure : readPromptFailure(error), false, resourceNotFound)
+      this.#fail(
+        this.#recoveryDispatchRefused ? recoveryDispatchFailure : readPromptFailure(error),
+        false,
+        resourceNotFound,
+      )
     }
   }
 
@@ -632,17 +683,24 @@ export class PromptTurn {
         // 普通原生读文件现已由托管 hook 直接 deny 并提示改道（`MANAGED_READ_GATE_HOOK_SCRIPT`），还能走到这里的只有
         // 被插件拒绝的权限请求（如不属于本会话的落盘图片路径、未识别工具），此时 agy 确实不会再调用模型。
         // 选择：保留错误码，文案写清停止原因与下一步。验证：仅文案变化，离线套件覆盖该分支的错误码。
-        this.#fail({
-          code: AGY_TURN_ERROR.NATIVE_ACTIVITY_REFUSED,
-          message: `Antigravity ACP 拒绝了 ${this.#stepRefusals} 次原生能力或未识别工具的权限请求${refusedNames}；`
-            + 'agy 把权限拒绝当作用户否决并停止了本轮，模型没有机会改用 DSH 工具，本轮没有回复。请确认需要改用会话工具后再发起新请求。',
-        }, true)
+        this.#fail(
+          {
+            code: AGY_TURN_ERROR.NATIVE_ACTIVITY_REFUSED,
+            message:
+              `Antigravity ACP 拒绝了 ${this.#stepRefusals} 次原生能力或未识别工具的权限请求${refusedNames}；` +
+              'agy 把权限拒绝当作用户否决并停止了本轮，模型没有机会改用 DSH 工具，本轮没有回复。请确认需要改用会话工具后再发起新请求。',
+          },
+          true,
+        )
         return
       }
-      this.#fail({
-        code: AGY_TURN_ERROR.EMPTY_RESPONSE,
-        message: 'Antigravity ACP 已结束回合，但没有返回可见文本或工具调用；本次不是成功回复',
-      }, true)
+      this.#fail(
+        {
+          code: AGY_TURN_ERROR.EMPTY_RESPONSE,
+          message: 'Antigravity ACP 已结束回合，但没有返回可见文本或工具调用；本次不是成功回复',
+        },
+        true,
+      )
       return
     }
     if (response.stopReason === 'end_turn') {
@@ -662,9 +720,10 @@ export class PromptTurn {
         // definitive notice; preserve that distinction without inferring it from a
         // failure code. Synthetic link only, quota policy unchanged.
         this.#settledNotice = true
-        this.#retryableUpstreamFailure = !this.#stepPermissionActivity
-          && notice.code !== AGY_TURN_ERROR.QUOTA
-          && isRetryableUpstreamErrorNotice(stepText)
+        this.#retryableUpstreamFailure =
+          !this.#stepPermissionActivity &&
+          notice.code !== AGY_TURN_ERROR.QUOTA &&
+          isRetryableUpstreamErrorNotice(stepText)
         this.#failNotice(notice, stepText)
         return
       }
@@ -686,7 +745,13 @@ export class PromptTurn {
   #failNotice(notice: LlmFailure, stepText: string): void {
     const probe = this.#callbacks.probeQuotaAllowance
     const quotaCandidate = isQuotaCrossCheckCandidate(stepText, notice)
-    if (!probe || !quotaCandidate || this.#turnToolCallDelivered || this.stepHadToolActivity || this.#hasEmittedChunks) {
+    if (
+      !probe ||
+      !quotaCandidate ||
+      this.#turnToolCallDelivered ||
+      this.stepHadToolActivity ||
+      this.#hasEmittedChunks
+    ) {
       this.#fail(notice, true)
       return
     }
@@ -705,7 +770,7 @@ export class PromptTurn {
     }
     // 经微任务调用：注入的探测同步抛错时也走同一条兜底，而不是逃进 `#drive` 的 catch 丢失原分类。
     void Promise.resolve()
-      .then(() => this.terminated ? 'unknown' : probe(probeSignal, probeOptions))
+      .then(() => (this.terminated ? 'unknown' : probe(probeSignal, probeOptions)))
       .then(
         (allowance) => {
           if (this.terminated) return
@@ -736,7 +801,10 @@ export class PromptTurn {
       case 'refusal':
         return { code: AGY_TURN_ERROR.REFUSED, message: 'Antigravity ACP agent 拒绝了本轮请求（stopReason=refusal）' }
       case 'cancelled':
-        return { code: AGY_TURN_UNEXPECTED, message: 'Antigravity ACP agent 在未收到调用方 abort 的情况下取消了本轮（stopReason=cancelled）' }
+        return {
+          code: AGY_TURN_UNEXPECTED,
+          message: 'Antigravity ACP agent 在未收到调用方 abort 的情况下取消了本轮（stopReason=cancelled）',
+        }
       case 'max_tokens':
       case 'max_turn_requests':
         this.#truncated = true
@@ -771,9 +839,7 @@ export class PromptTurn {
 
   #resolveFinish(): FinishChunk['reason'] {
     if (this.#failure) {
-      return this.#aborted
-        ? { kind: 'aborted', failure: this.#failure }
-        : { kind: 'error', failure: this.#failure }
+      return this.#aborted ? { kind: 'aborted', failure: this.#failure } : { kind: 'error', failure: this.#failure }
     }
     if (this.#parked.some((call) => this.#bridge.hasPending(call.callId))) return { kind: 'tool-calls' }
     if (this.#truncated) return { kind: 'max-tokens' }
@@ -795,21 +861,21 @@ export class PromptTurn {
       }
       case 'tool_call':
       case 'tool_call_update': {
-        const toolCallId = 'toolCallId' in update && typeof update.toolCallId === 'string'
-          ? update.toolCallId
-          : undefined
+        const toolCallId =
+          'toolCallId' in update && typeof update.toolCallId === 'string' ? update.toolCallId : undefined
         if (update.sessionUpdate === 'tool_call') {
           const autoReview = extractAutoReviewMeta((update as { _meta?: unknown })._meta)
           if (
-            autoReview
-            && !isBridgeMcpToolCallUpdate(update, BRIDGE_MCP_SERVER_NAME)
-            && !/(escalat|ask|deny|reject)/i.test(autoReview.decision ?? '')
+            autoReview &&
+            !isBridgeMcpToolCallUpdate(update, BRIDGE_MCP_SERVER_NAME) &&
+            !/(escalat|ask|deny|reject)/i.test(autoReview.decision ?? '')
           ) {
-            const toolName = 'name' in update && typeof update.name === 'string'
-              ? update.name
-              : 'title' in update && typeof update.title === 'string'
-                ? update.title
-                : undefined
+            const toolName =
+              'name' in update && typeof update.name === 'string'
+                ? update.name
+                : 'title' in update && typeof update.title === 'string'
+                  ? update.title
+                  : undefined
             this.#callbacks.onNativeAutoApproved?.({
               ...(toolCallId ? { toolCallId } : {}),
               ...(toolName ? { toolName } : {}),
@@ -847,9 +913,11 @@ export class PromptTurn {
       if (this.#bufferingPotentialNotice) {
         this.#pendingNoticeText.push({ messageId, text })
         const stepText = this.#stepTextParts.join('')
-        if (!this.#stepToolCallSeen && (
-          couldBeSingleLineWarningNotice(stepText) || mayStillBecomeUpstreamErrorNotice(stepText, false)
-        )) return
+        if (
+          !this.#stepToolCallSeen &&
+          (couldBeSingleLineWarningNotice(stepText) || mayStillBecomeUpstreamErrorNotice(stepText, false))
+        )
+          return
         this.#flushPendingNoticeText()
         return
       }
@@ -886,9 +954,11 @@ export class PromptTurn {
       this.#push({ type: 'block-start', index: this.#open.index, blockType })
     }
     this.#open.parts.push(text)
-    this.#push(blockType === 'text'
-      ? { type: 'text-delta', index: this.#open.index, text }
-      : { type: 'reasoning-delta', index: this.#open.index, text })
+    this.#push(
+      blockType === 'text'
+        ? { type: 'text-delta', index: this.#open.index, text }
+        : { type: 'reasoning-delta', index: this.#open.index, text },
+    )
   }
 
   #emitToolCallBlock(call: BridgeParkedCall): void {
@@ -908,7 +978,13 @@ export class PromptTurn {
 
   #push(chunk: StreamChunk): void {
     if (this.#producerDone) return
-    if (chunk.type === 'block-start' || chunk.type === 'block-end' || chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') this.#hasEmittedChunks = true
+    if (
+      chunk.type === 'block-start' ||
+      chunk.type === 'block-end' ||
+      chunk.type === 'text-delta' ||
+      chunk.type === 'reasoning-delta'
+    )
+      this.#hasEmittedChunks = true
     this.#queue.push(chunk)
     this.#wake()
   }
@@ -934,11 +1010,18 @@ export class PromptTurn {
 export function isRetryableUpstreamErrorNotice(text: string): boolean {
   const notice = text.trim()
   const direct = /^⚠\s+([A-Z][A-Z0-9_]*)\s+\(code\s+(\d{3})\)\s*:\s*([^\r\n]*)$/.exec(notice)
-  const wrapped = /^⚠\s+agent executor error:\s*(?:generating and executing:\s*)?transport error \(([A-Za-z_]+), HTTP (\d{3})\):\s*([^\r\n]*)$/i.exec(notice)
+  const wrapped =
+    /^⚠\s+agent executor error:\s*(?:generating and executing:\s*)?transport error \(([A-Za-z_]+), HTTP (\d{3})\):\s*([^\r\n]*)$/i.exec(
+      notice,
+    )
   const match = direct ?? wrapped
   if (!match) return false
   const [, status = '', code, detail = ''] = match
-  if (isModelNotFoundErrorText(detail) || /\b(?:billing|quota|permission denied|verification required|account suspended)\b/i.test(detail)) return false
+  if (
+    isModelNotFoundErrorText(detail) ||
+    /\b(?:billing|quota|permission denied|verification required|account suspended)\b/i.test(detail)
+  )
+    return false
   const normalized = status.replace(/_/g, '').toUpperCase()
   if (code === '404') return normalized === 'NOTFOUND' && /^Requested entity was not found\.?$/i.test(detail.trim())
   if (code === '500') return normalized === 'INTERNAL'
@@ -1015,7 +1098,8 @@ function readPromptFailure(error: unknown): LlmFailure {
 function classifyTerminalNotice(text: string, toolCallSeen: boolean): LlmFailure | undefined {
   if (toolCallSeen) return undefined
   const raw = text.trim()
-  const quota = /^⚠[ \t]*(?:(?:\d+[- ](?:hour|day|week)s?|weekly|daily|monthly|individual)\s+)?(?:third[- ]party\s+)?(?:usage limit reached|quota (?:reached|exceeded|exhausted|limit reached))\b[^\r\n]*$/i
+  const quota =
+    /^⚠[ \t]*(?:(?:\d+[- ](?:hour|day|week)s?|weekly|daily|monthly|individual)\s+)?(?:third[- ]party\s+)?(?:usage limit reached|quota (?:reached|exceeded|exhausted|limit reached))\b[^\r\n]*$/i
   if (!/[\r\n]/.test(raw) && quota.test(raw)) return { code: AGY_TURN_ERROR.QUOTA, message: raw }
   return classifyUpstreamErrorNotice(text, false)
 }

@@ -5,8 +5,9 @@
  * - `toLlmError()` 确保越过 `LlmAdapter` 边界的 `AgentLinkError` / 内部错误经 `LlmError.fromFailure`
  *   无损保留 `code` 与 `cause`，不被 DSH `normalizeLlmFailure` 抹平为 `'UNKNOWN'`。
  */
-import { LlmError } from '@deepseek-ai/dsh-llm'
+
 import type { LlmFailure } from '@deepseek-ai/dsh-llm'
+import { LlmError } from '@deepseek-ai/dsh-llm'
 import { errorMessage, isRecord } from '../shared/guards.js'
 
 /** 协议层错误码（`AgentLink` 抛出）。 */
@@ -129,7 +130,9 @@ export function toLlmError(error: unknown, fallbackCode: string = AGY_TURN_UNEXP
           ...(typeof raw.status === 'number' && Number.isInteger(raw.status) && raw.status >= 100 && raw.status <= 599
             ? { status: raw.status }
             : {}),
-          ...(typeof raw.providerRetryAfterMs === 'number' && Number.isFinite(raw.providerRetryAfterMs) && raw.providerRetryAfterMs > 0
+          ...(typeof raw.providerRetryAfterMs === 'number' &&
+          Number.isFinite(raw.providerRetryAfterMs) &&
+          raw.providerRetryAfterMs > 0
             ? { providerRetryAfterMs: raw.providerRetryAfterMs }
             : {}),
           ...(typeof raw.requestId === 'string' && raw.requestId.length > 0
@@ -188,8 +191,12 @@ export function markDeterministicTerminalFailure(
     Object.freeze({
       code: failure.code,
       message: failure.message,
-      ...(typeof failure.sessionId === 'string' && failure.sessionId.length > 0 ? { sessionId: failure.sessionId } : {}),
-      ...(typeof failure.messageCount === 'number' && Number.isSafeInteger(failure.messageCount) && failure.messageCount >= 0
+      ...(typeof failure.sessionId === 'string' && failure.sessionId.length > 0
+        ? { sessionId: failure.sessionId }
+        : {}),
+      ...(typeof failure.messageCount === 'number' &&
+      Number.isSafeInteger(failure.messageCount) &&
+      failure.messageCount >= 0
         ? { messageCount: failure.messageCount }
         : {}),
       nonRetryableSameInput: true,

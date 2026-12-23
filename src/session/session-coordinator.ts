@@ -192,9 +192,9 @@ export function evaluateRecordContinuity(
     const offset = resolveAlignedPrefixOffset(options.messages, record)?.offset
     const fresh = offset === undefined ? [] : options.messages.slice(offset)
     if (
-      fresh.some((message) => message.role === 'tool')
-      && !hasMatchingLateToolResults(fresh, record.outputHash)
-      && !hasPairedCrossTurnToolSteps(fresh, record.outputHash, { allowMissingExpectedOutput: true })
+      fresh.some((message) => message.role === 'tool') &&
+      !hasMatchingLateToolResults(fresh, record.outputHash) &&
+      !hasPairedCrossTurnToolSteps(fresh, record.outputHash, { allowMissingExpectedOutput: true })
     ) {
       return { ok: false, kind: 'unrecoverable', reason: '新增工具结果未与上一轮已交付输出中的调用一一匹配' }
     }
@@ -231,7 +231,12 @@ export function evaluateRecordContinuity(
       // 下文历史前缀、上一轮输出、工具调用 ID 与非空增量校验——非法/伪造历史仍判 unrecoverable，合法对话则走
       // reset-fresh 重开新 ACP 会话（保留对话历史并替换旧映射），彻底杜绝把已有会话永久锁死在 AGY_SESSION_UNRECOVERABLE。
       if (record.routeBase === undefined && record.routeSystem === undefined) {
-        return { ok: false, kind: 'unrecoverable', reason: '模型、思考档位或系统提示已变化', deterministicSameInput: true }
+        return {
+          ok: false,
+          kind: 'unrecoverable',
+          reason: '模型、思考档位或系统提示已变化',
+          deterministicSameInput: true,
+        }
       }
       systemChanged = true
     } else {
@@ -283,7 +288,12 @@ export function evaluateRecordContinuity(
     if (hasPairedCrossTurnToolSteps(fresh, record.outputHash)) {
       return { ok: false, kind: 'reset-fresh', reason: '历史包含已配对的后续工具步骤，按新会话继续（历史保留）' }
     }
-    return { ok: false, kind: 'unrecoverable', reason: '新增工具结果未与上一轮已交付输出中的调用一一匹配', deterministicSameInput: true }
+    return {
+      ok: false,
+      kind: 'unrecoverable',
+      reason: '新增工具结果未与上一轮已交付输出中的调用一一匹配',
+      deterministicSameInput: true,
+    }
   }
   if (record.cancelled !== true && !outputMatches(fresh, record.outputHash)) {
     // [antigravity-acp 2026-12-14 -06:00] Symptom: when Antigravity returns a terminal quota
@@ -301,7 +311,12 @@ export function evaluateRecordContinuity(
     // trailing assistant blocks or host-context-only deltas without a user request `unrecoverable`.
     const hasTaskInput = fresh.some((message) => isUserTaskInput(message) || isActionableTurnWakeup(message))
     if (!hasTaskInput) {
-      return { ok: false, kind: 'unrecoverable', reason: '上一轮输出已变化或来自其他会话', deterministicSameInput: true }
+      return {
+        ok: false,
+        kind: 'unrecoverable',
+        reason: '上一轮输出已变化或来自其他会话',
+        deterministicSameInput: true,
+      }
     }
     const hasAssistantOrTool = fresh.some((message) => message.role === 'assistant' || message.role === 'tool')
     if (!hasAssistantOrTool) {
@@ -318,9 +333,18 @@ export function evaluateRecordContinuity(
   }
   // 同账号改模型时，已取消的挂起回合仍可原位送达完整、与已交付输出相符的工具回包；
   // 不同 provider 生成的新助手轮次则不能沉默跳过，必须重建以保留历史。
-  const skipToolResults = shouldSkipToolResultsForRecord(options.messages, deltaStartIndex, record.cancelled, record.outputHash)
-  if (record.cancelled === true && fresh.some((message) => message.role === 'assistant')
-    && !outputMatches(fresh, record.outputHash) && !hasMatchingLateToolResults(fresh, record.outputHash)) {
+  const skipToolResults = shouldSkipToolResultsForRecord(
+    options.messages,
+    deltaStartIndex,
+    record.cancelled,
+    record.outputHash,
+  )
+  if (
+    record.cancelled === true &&
+    fresh.some((message) => message.role === 'assistant') &&
+    !outputMatches(fresh, record.outputHash) &&
+    !hasMatchingLateToolResults(fresh, record.outputHash)
+  ) {
     return { ok: false, kind: 'reset-fresh', reason: '取消后历史包含未同步的助手回复，按新会话继续（历史保留）' }
   }
   if (incrementalMessages(options.messages, deltaStartIndex, { skipToolResults }).length === 0) {
@@ -334,9 +358,7 @@ export function evaluateRecordContinuity(
       deltaStartIndex,
     }
   }
-  return adjustedByPrefixAlignment
-    ? { ok: true, needsConfigUpdate, deltaStartIndex }
-    : { ok: true, needsConfigUpdate }
+  return adjustedByPrefixAlignment ? { ok: true, needsConfigUpdate, deltaStartIndex } : { ok: true, needsConfigUpdate }
 }
 
 export interface CompactionForkSource {
@@ -604,10 +626,9 @@ export class SessionCoordinator {
     // 为什么需要与选择：除在 `reload-handoff.ts` 原地补齐旧代 `store.peek` 外，此处对绕过 `reloadState`
     // 传入的精简/旧代 store 防御性检查 `typeof this.#store.peek === 'function'`，缺失时回退 `snapshotEntry(live)`。
     // 验证：`.local/agy-store-peek-probe-261215.mjs` 与 `npm run check`。
-    const existing = options?.entry
-      ?? (typeof (this.#store as { peek?: unknown }).peek === 'function'
-        ? this.#store.peek(key)
-        : undefined)
+    const existing =
+      options?.entry ??
+      (typeof (this.#store as { peek?: unknown }).peek === 'function' ? this.#store.peek(key) : undefined)
     const base = existing ?? (live ? this.snapshotEntry(live) : undefined)
     if (!base) return
     this.#store.set(key, {

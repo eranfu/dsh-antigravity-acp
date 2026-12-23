@@ -50,8 +50,22 @@ export type RetiredHandoffResult =
   | { readonly kind: 'handoff'; readonly resetFresh: boolean; readonly reason?: string }
 
 export interface RetiredAdapter {
-  continueParked(key: string, options: GenerateOptions, images: ImageContentOptions, accountId: string, accountDir?: string, revision?: number): AsyncIterable<StreamChunk> | undefined
-  handoffParked?(key: string, options: GenerateOptions, images: ImageContentOptions, accountId: string, accountDir?: string, revision?: number): Promise<RetiredHandoffResult | undefined>
+  continueParked(
+    key: string,
+    options: GenerateOptions,
+    images: ImageContentOptions,
+    accountId: string,
+    accountDir?: string,
+    revision?: number,
+  ): AsyncIterable<StreamChunk> | undefined
+  handoffParked?(
+    key: string,
+    options: GenerateOptions,
+    images: ImageContentOptions,
+    accountId: string,
+    accountDir?: string,
+    revision?: number,
+  ): Promise<RetiredHandoffResult | undefined>
   finishConversation(sessionId: string): void
   close(fromRoot?: boolean): Promise<void>
 }
@@ -75,7 +89,8 @@ export interface ReloadState extends ReloadCore {
 }
 
 function reloadMap(): WeakMap<object, ReloadCore> {
-  return (globals[reloadKey] ??= new WeakMap<object, ReloadState>()) as WeakMap<object, ReloadCore>
+  globals[reloadKey] ??= new WeakMap<object, ReloadState>()
+  return globals[reloadKey] as WeakMap<object, ReloadCore>
 }
 
 export function reloadState(
@@ -101,7 +116,9 @@ export function reloadState(
     }
     const beginSwap = (settled?: Promise<void>, timeoutMs = DEFAULT_SWAP_TIMEOUT_MS): void => {
       if (!swapPromise) {
-        swapPromise = new Promise<void>((resolve) => { swapResolve = resolve })
+        swapPromise = new Promise<void>((resolve) => {
+          swapResolve = resolve
+        })
       }
       if (swapTimer !== undefined) clearTimeout(swapTimer)
       swapTimer = setTimeout(finishSwap, timeoutMs)
@@ -116,9 +133,15 @@ export function reloadState(
       locks: new Map(),
       retired: new Set(),
       accountRevisions: new Map(),
-      get warn() { return warnRef.warn },
-      set warn(fn: (message: string) => void) { warnRef.warn = fn },
-      get swapping() { return swapPromise },
+      get warn() {
+        return warnRef.warn
+      },
+      set warn(fn: (message: string) => void) {
+        warnRef.warn = fn
+      },
+      get swapping() {
+        return swapPromise
+      },
       beginSwap,
       finishSwap,
     }
@@ -175,13 +198,15 @@ function upgradeLegacyStore(
     return entry ? { ...entry } : undefined
   }
   if (warmLegacyEntries) {
-    void warmLegacyEntries().then((entries) => {
-      for (const [key, entry] of Object.entries(entries)) {
-        if (!mirrored.has(key) && !deletedKeys.has(key)) {
-          mirrored.set(key, { ...entry })
+    void warmLegacyEntries()
+      .then((entries) => {
+        for (const [key, entry] of Object.entries(entries)) {
+          if (!mirrored.has(key) && !deletedKeys.has(key)) {
+            mirrored.set(key, { ...entry })
+          }
         }
-      }
-    }).catch(() => undefined)
+      })
+      .catch(() => undefined)
   }
 }
 
@@ -199,13 +224,15 @@ function upgradeHostState(
   if (typeof legacy.attachHostEvents === 'function' && typeof legacy._detachHostEvents === 'function') {
     return Object.assign(legacy, { detachHostEvents: legacy._detachHostEvents })
   }
-  let hostUpgrade: {
-    id?: string
-    active: boolean
-    done: Promise<void>
-    resolve: () => void
-    timer?: ReturnType<typeof setTimeout>
-  } | undefined
+  let hostUpgrade:
+    | {
+        id?: string
+        active: boolean
+        done: Promise<void>
+        resolve: () => void
+        timer?: ReturnType<typeof setTimeout>
+      }
+    | undefined
   let offHostOp: (() => void) | undefined
   let hostEventsAttached = false
   const finishHostUpgrade = (): void => {
@@ -235,7 +262,9 @@ function upgradeHostState(
       if (op.reason === 'install' || op.enabled === true) {
         finishHostUpgrade()
         let resolve!: () => void
-        const done = new Promise<void>((res) => { resolve = res })
+        const done = new Promise<void>((res) => {
+          resolve = res
+        })
         const timer = setTimeout(finishHostUpgrade, DEFAULT_SWAP_TIMEOUT_MS)
         timer.unref?.()
         hostUpgrade = { id: op.id, active: true, done, resolve, timer }
@@ -248,15 +277,18 @@ function upgradeHostState(
       }
     }
   }
-  const currentHostUpgrade = (): ManagedInstallContext | undefined => (
+  const currentHostUpgrade = (): ManagedInstallContext | undefined =>
     hostUpgrade?.active === true
       ? { target: 'dsh-bundle-antigravity-acp', active: true, done: hostUpgrade.done }
       : undefined
-  )
   const attachHostEvents = (targetRoot: object): void => {
     if (hostEventsAttached) return
     const events = targetRoot as {
-      on?: (event: 'plugin-manager/operation', listener: (op: HostPluginManagerOperation) => void, opts?: { global?: boolean }) => () => void
+      on?: (
+        event: 'plugin-manager/operation',
+        listener: (op: HostPluginManagerOperation) => void,
+        opts?: { global?: boolean },
+      ) => () => void
     }
     if (typeof events.on !== 'function') return
     hostEventsAttached = true

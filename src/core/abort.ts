@@ -42,11 +42,7 @@ export function registerHostLlmError(ctor: HostLlmErrorClass): void {
   hostLlmErrorClass = ctor
 }
 
-export function createAgyLlmError(
-  message: string,
-  code: string,
-  options?: { cause?: unknown },
-): HostLlmErrorType {
+export function createAgyLlmError(message: string, code: string, options?: { cause?: unknown }): HostLlmErrorType {
   if (hostLlmErrorClass) {
     return hostLlmErrorClass.fromFailure({ message, code }, options)
   }

@@ -9,7 +9,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
-import { LlmAdapter, LlmError, ToolCallId } from '@deepseek-ai/dsh-llm'
+import type { AnyRequest, RequestPermissionRequest, SessionNotification } from '@agentclientprotocol/sdk'
 import type {
   ContentBlock,
   GenerateOptions,
@@ -21,64 +21,52 @@ import type {
   StreamChunk,
   ToolSchema,
 } from '@deepseek-ai/dsh-llm'
-import type { AnyRequest, RequestPermissionRequest, SessionNotification } from '@agentclientprotocol/sdk'
+import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
 import { appDataDirOf, geminiDirOf } from '../accounts/isolation.js'
-import { isResourceNotFoundError } from '../protocol/agent-link.js'
-import type { AgentLink, AgentLinkHandlers } from '../protocol/agent-link.js'
-import { McpToolBridge } from '../bridge/mcp-bridge.js'
+import type { ResolvedAccount } from '../accounts/types.js'
 import type { BridgeToolResult, OtelBridgeConfig, OtelUsageSample } from '../bridge/mcp-bridge.js'
+import { McpToolBridge } from '../bridge/mcp-bridge.js'
+import { createAgyLlmError, registerHostLlmError, throwIfAborted, withAbort } from '../core/abort.js'
+import { clearDeterministicTerminalFailure, markDeterministicTerminalFailure } from '../core/errors.js'
+import type { AgentLink, AgentLinkHandlers } from '../protocol/agent-link.js'
+import { isResourceNotFoundError } from '../protocol/agent-link.js'
 import type { QuotaAllowance, QuotaProbeOptions } from '../shared/model-groups.js'
 import { PROVIDER_ID } from '../shared/rpc-contract.js'
-import { createAgyLlmError, registerHostLlmError, throwIfAborted, withAbort } from '../core/abort.js'
-import {
-  clearDeterministicTerminalFailure,
-  markDeterministicTerminalFailure,
-} from '../core/errors.js'
 import type { CatalogStore } from './catalog-store.js'
-import type { ResolvedAccount } from '../accounts/types.js'
-import { AGY_ROUTING_ERROR, applySessionSelection, selectionNeedsUpdate } from './model-router.js'
-import { assertRequestedAccountReady, readRequestedAccount, readRequestedRoute, resolveRequestedAccount } from './request-account.js'
-import { SessionCoordinator, evaluateRecordContinuity } from './session-coordinator.js'
-import type { LiveSession, TurnDeliveryOutcome } from './session-coordinator.js'
+import { applySessionSelection, selectionNeedsUpdate } from './model-router.js'
+import type { ReloadState, RetiredHandoffResult } from './reload-handoff.js'
+import { imageCallIds, imageOrigin } from './replay-access.js'
 import {
-  AGY_ADAPTER_ERROR,
-  SessionLifecycleService,
-  buildSessionMeta,
-  extractAntigravityTierName,
-} from './session-lifecycle.js'
+  assertRequestedAccountReady,
+  readRequestedAccount,
+  readRequestedRoute,
+  resolveRequestedAccount,
+} from './request-account.js'
+import type { LiveSession, TurnDeliveryOutcome } from './session-coordinator.js'
+import { evaluateRecordContinuity, SessionCoordinator } from './session-coordinator.js'
 import type { LifecycleAccountRef, LifecycleLog } from './session-lifecycle.js'
 import {
+  AGY_ADAPTER_ERROR,
+  buildSessionMeta,
+  extractAntigravityTierName,
+  SessionLifecycleService,
+} from './session-lifecycle.js'
+import {
   ContinuationState,
+  hasPairedCrossTurnToolSteps,
   incrementalMessages,
   isActionableTurnWakeup,
   isUserTaskInput,
   messageSourceKind,
   outputHash,
-  resolveAlignedPrefixOffset,
-  shouldSkipToolResultsForRecord,
-  hasPairedCrossTurnToolSteps,
   prefixMatches,
-  routeFingerprint,
+  resolveAlignedPrefixOffset,
   reusableSessionKey,
   rotateContinuation,
+  routeFingerprint,
+  shouldSkipToolResultsForRecord,
 } from './session-reuse.js'
 import type { SessionStore } from './session-store.js'
-import type { ReloadState, RetiredHandoffResult } from './reload-handoff.js'
-import {
-  buildCompactionDeltaPrompt,
-  buildDeltaPrompt,
-  buildFullPrompt,
-  buildTransientRetryPrompt,
-  buildMidTurnHostContent,
-  buildToolResultContent,
-  createColdReplaySpillCache,
-  currentRequestHasToolActivity,
-  currentRequestHasUnsettledToolActivity,
-  hasPriorConversation,
-  currentRequestBlock,
-  hasPriorProviderConversation,
-  lastAssistantFromOtherProvider,
-} from './transcript.js'
 import type {
   ColdReplaySpillCache,
   ColdReplaySpillWriter,
@@ -86,10 +74,24 @@ import type {
   ImageReader,
   SpillImageLocatorResolver,
 } from './transcript.js'
-import { TurnRegistry } from './turn-registry.js'
+import {
+  buildCompactionDeltaPrompt,
+  buildDeltaPrompt,
+  buildFullPrompt,
+  buildMidTurnHostContent,
+  buildToolResultContent,
+  buildTransientRetryPrompt,
+  createColdReplaySpillCache,
+  currentRequestHasToolActivity,
+  currentRequestHasUnsettledToolActivity,
+  hasPriorConversation,
+  hasPriorProviderConversation,
+  lastAssistantFromOtherProvider,
+} from './transcript.js'
 import type { ActiveConversation } from './turn-registry.js'
-import { AGY_TURN_ERROR, isModelNotFoundErrorText, PromptTurn } from './turn-runner.js'
+import { TurnRegistry } from './turn-registry.js'
 import type { PromptContent } from './turn-runner.js'
+import { AGY_TURN_ERROR, isModelNotFoundErrorText, PromptTurn } from './turn-runner.js'
 import { SessionUsageMemory } from './usage-accounting.js'
 
 registerHostLlmError(LlmError)
@@ -170,14 +172,10 @@ export interface AntigravityAdapterOptions {
   spillText?: ColdReplaySpillWriter
   /** 在冷重放落盘前按同会话 5 元组准入与归档祖先链门禁解析图像定位引导。 */
   resolveImageLocators?: SpillImageLocatorResolver
-  /**
-   * 按当前请求工具清单与目标会话精确作用域核验 `read_session_image` 是否解析到本插件注册的
-   * 自有 `ToolDefinition`（同时覆盖 Native 直接暴露/`SwitchStyle`/`ParameterStyle` 派生包装与 PTC `run_code` `[offersBinding]`，
-   * 拒绝同名覆盖、子插件卸载、`restrict({ deny })` 及提示词伪造）。
-   * 注：DSH `0.3.0-rc.4` `LlmAdapter.stream(options: GenerateOptions)` 不携带 `ToolStep`；
-   * 若单步施加 `ToolStep` 裁剪，`PtcToolRegistry.binding()` 仍在调用期按 `declaredBindings(toolStep)` fail-closed 拦截。
-   */
+  isIssuedSessionImage?: (id: string, ref: Parameters<ImageReader>[0]) => boolean
+  scrubImageError?: (message: string) => string
   canInvokeSessionImageTool?: (input: {
+    readonly signal?: AbortSignal
     readonly tools: readonly ToolSchema[]
     readonly sessionId?: string
   }) => boolean
@@ -212,6 +210,9 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
   #idleTimer: ReturnType<typeof setTimeout> | undefined
   #activeStreams = 0
   #disposed = false
+  get disposed(): boolean {
+    return this.#disposed
+  }
   #retiredHooks: { onActivity?: () => void; onIdle?: () => void } | undefined
 
   // [dsh-bundle-antigravity-acp 2026-12-22 -06:00] Loopback MCP + a terminal 400 after
@@ -221,8 +222,16 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
   readonly #noticeRetry = new WeakMap<LiveSession, AbortSignal>()
 
   #rememberNotice(live: LiveSession, turn: PromptTurn, options: GenerateOptions): void {
-    if (!turn.settledNotice || !turn.promptSettled || turn.hasEmittedChunks || turn.stepHadToolActivity
-      || !options.signal || options.signal.aborted || this.#disposed) return
+    if (
+      !turn.settledNotice ||
+      !turn.promptSettled ||
+      turn.hasEmittedChunks ||
+      turn.stepHadToolActivity ||
+      !options.signal ||
+      options.signal.aborted ||
+      this.#disposed
+    )
+      return
     const start = options.messages.findLastIndex(isUserTaskInput) + 1
     if (hasPairedCrossTurnToolSteps(options.messages.slice(start), undefined, { allowMissingExpectedOutput: true })) {
       this.#noticeRetry.set(live, options.signal)
@@ -239,9 +248,9 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       onToolsListed: (diag) => {
         if (diag.compacted || diag.routedTools > 0) {
           this.#options.log?.info(
-            `antigravity-acp: MCP tools/list total=${diag.totalTools} exposed=${diag.exposedTools}`
-            + ` routed=${diag.routedTools} bytes=${diag.rawBytes}→${diag.exposedBytes}B`
-            + ` estAgy=${diag.estimatedAgyBytes}B (~${diag.estimatedAgyTokens} tok)`,
+            `antigravity-acp: MCP tools/list total=${diag.totalTools} exposed=${diag.exposedTools}` +
+              ` routed=${diag.routedTools} bytes=${diag.rawBytes}→${diag.exposedBytes}B` +
+              ` estAgy=${diag.estimatedAgyBytes}B (~${diag.estimatedAgyTokens} tok)`,
           )
         }
       },
@@ -251,8 +260,11 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     })
     this.#bridge.onOtelUsage((sample) => this.#handleOtelUsage(sample))
     this.#coordinator = new SessionCoordinator(this.#cwd, options.sessionStore)
-    this.#registry = new TurnRegistry({ onLinkIdle: options.onLinkIdle, reload: options.reload,
-      acquireReloadLock: (key, signal) => this.acquireReloadLock(key, signal) })
+    this.#registry = new TurnRegistry({
+      onLinkIdle: options.onLinkIdle,
+      reload: options.reload,
+      acquireReloadLock: (key, signal) => this.acquireReloadLock(key, signal),
+    })
     this.#handlers = {
       onSessionUpdate: (notification) => this.#dispatchUpdate(notification),
       onRequestPermission: (request) => this.#dispatchPermission(request),
@@ -350,13 +362,23 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       return
     }
     const account = round
-    const images = this.#imageOptions(options.signal)
+    const images = { ...this.#imageOptions(options.signal), ...this.#imageOrigin(options) }
     for (const old of this.#options.reload.retired) {
       if (!old.handoffParked) continue
-      const decision = await old.handoffParked(key, options, images, account.account.id, account.account.dir, account.account.revision)
+      const decision = await old.handoffParked(
+        key,
+        options,
+        images,
+        account.account.id,
+        account.account.dir,
+        account.account.revision,
+      )
       if (!decision) continue
       if (decision.kind === 'handoff') {
-        yield* this.#streamWithConversationLock(decision.resetFresh ? this.#applyRetiredReset(options, decision.reason) : options, round)
+        yield* this.#streamWithConversationLock(
+          decision.resetFresh ? this.#applyRetiredReset(options, decision.reason) : options,
+          round,
+        )
         return
       }
       yield* this.#streamWithConversationLock(options, account, decision.stream)
@@ -370,9 +392,13 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     if (!state) return () => {}
     const prior = state.locks.get(key) ?? Promise.resolve()
     let done!: () => void
-    const current = new Promise<void>((resolve) => { done = resolve })
+    const current = new Promise<void>((resolve) => {
+      done = resolve
+    })
     state.locks.set(key, current)
-    try { await withAbort(prior, signal) } catch (error) {
+    try {
+      await withAbort(prior, signal)
+    } catch (error) {
       done()
       if (state.locks.get(key) === current) state.locks.delete(key)
       throw error
@@ -387,17 +413,39 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
   }
 
   #applyRetiredReset(options: GenerateOptions, reason?: string): GenerateOptions {
-    this.#options.log?.info(`antigravity-acp: 挂起工具身份不匹配，保留 DSH 会话并新建 ACP 会话继续${reason ? `（${reason}）` : ''}`)
+    this.#options.log?.info(
+      `antigravity-acp: 挂起工具身份不匹配，保留 DSH 会话并新建 ACP 会话继续${reason ? `（${reason}）` : ''}`,
+    )
     return { ...options, antigravityForceFresh: true } as GenerateOptions & { antigravityForceFresh: true }
   }
 
-  continueParked(key: string, options: GenerateOptions, images: ImageContentOptions, accountId: string, accountDir?: string, revision?: number): AsyncIterable<StreamChunk> | undefined {
+  continueParked(
+    key: string,
+    options: GenerateOptions,
+    images: ImageContentOptions,
+    accountId: string,
+    accountDir?: string,
+    revision?: number,
+  ): AsyncIterable<StreamChunk> | undefined {
     const active = this.#registry.getByKey(key)
-    if (!active || active.account?.id !== accountId || active.account?.dir !== accountDir || active.account?.revision !== revision) return undefined
+    if (
+      !active ||
+      active.account?.id !== accountId ||
+      active.account?.dir !== accountDir ||
+      active.account?.revision !== revision
+    )
+      return undefined
     return this.#continueWithResults(active, options, images)
   }
 
-  async handoffParked(key: string, options: GenerateOptions, images: ImageContentOptions, accountId: string, accountDir?: string, revision?: number): Promise<RetiredHandoffResult | undefined> {
+  async handoffParked(
+    key: string,
+    options: GenerateOptions,
+    images: ImageContentOptions,
+    accountId: string,
+    accountDir?: string,
+    revision?: number,
+  ): Promise<RetiredHandoffResult | undefined> {
     if (options.signal?.aborted) return undefined
     const active = this.#registry.getByKey(key)
     if (!active || active.turn.terminated || active.turn.promptSettled || !active.turn.awaitingToolResults) {
@@ -410,8 +458,13 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       return { kind: 'handoff', resetFresh: false }
     }
     const tail = active.continuation.extractTrailingToolBatch(options.messages).toolResults
-    const sameAccount = active.account?.id === accountId && active.account?.dir === accountDir && active.account?.revision === revision
-    if (sameAccount && matchesParkedCalls(active.turn, tail, this.#bridge) && active.continuation.accepts(options, tail.length)) {
+    const sameAccount =
+      active.account?.id === accountId && active.account?.dir === accountDir && active.account?.revision === revision
+    if (
+      sameAccount &&
+      matchesParkedCalls(active.turn, tail, this.#bridge) &&
+      active.continuation.accepts(options, tail.length)
+    ) {
       const stream = this.continueParked(key, options, images, accountId, accountDir, revision)
       return stream ? { kind: 'continue', stream } : undefined
     }
@@ -472,13 +525,24 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     if (!sameAccountId) return { allow: true, resetFresh: true, reason: '账号已切换' }
     if (!sameAccountRevision) return { allow: true, resetFresh: true, reason: '账号已重新登录' }
 
-    const check = evaluateRecordContinuity({ ...live, cancelled: true }, options,
-      this.#resolveCwd(options.sessionId === undefined ? undefined : String(options.sessionId)), accountId)
+    const check = evaluateRecordContinuity(
+      { ...live, cancelled: true },
+      options,
+      this.#resolveCwd(options.sessionId === undefined ? undefined : String(options.sessionId)),
+      accountId,
+    )
     if (!check.ok) {
       if (check.kind === 'reset-fresh') {
         if (check.deltaStartIndex !== undefined) {
-          const skipTools = shouldSkipToolResultsForRecord(options.messages, check.deltaStartIndex, true, live.outputHash)
-          const deltaItems = incrementalMessages(options.messages, check.deltaStartIndex, { skipToolResults: skipTools })
+          const skipTools = shouldSkipToolResultsForRecord(
+            options.messages,
+            check.deltaStartIndex,
+            true,
+            live.outputHash,
+          )
+          const deltaItems = incrementalMessages(options.messages, check.deltaStartIndex, {
+            skipToolResults: skipTools,
+          })
           const verifiedTool = !skipTools && deltaItems.some((message) => message.role === 'tool')
           const taskInput = deltaItems.some((message) => isUserTaskInput(message) || isActionableTurnWakeup(message))
           if (!verifiedTool && !taskInput) return { allow: false }
@@ -491,7 +555,9 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     const resumeEnabled = this.#options.readSettings().resumeSessions !== false
     const reason = check.needsConfigUpdate
       ? '同账号模型或思考档位已切换'
-      : (verified.hasTaskInput ? '收到步间新任务/转向输入' : '工具续轮状态已偏离')
+      : verified.hasTaskInput
+        ? '收到步间新任务/转向输入'
+        : '工具续轮状态已偏离'
     return { allow: true, resetFresh: !resumeEnabled, reason }
   }
 
@@ -501,7 +567,12 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
    * 承担，故改用它们的公开接口；reset-fresh 时先解除退休协调器内存映射（保留磁盘 inFlight），防止后续
    * onPromptSettled 写回旧账号/旧 revision 的可恢复条目。`#activeStreams` 计数保证退休实例在移交完成前保持忙碌。
    */
-  async #abortRetiredAndRelease(key: string, active: ActiveConversation, resetFresh: boolean, signal?: AbortSignal): Promise<void> {
+  async #abortRetiredAndRelease(
+    key: string,
+    active: ActiveConversation,
+    resetFresh: boolean,
+    signal?: AbortSignal,
+  ): Promise<void> {
     const sessionId = active.turn.sessionId
     const link = active.link
     if (resetFresh) this.#coordinator.drop(key, false)
@@ -511,7 +582,13 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     await this.#awaitRetiredCancelAndRelease(key, link, sessionId, pending?.promise, signal)
   }
 
-  async #awaitRetiredCancelAndRelease(key: string, link: AgentLink, sessionId: string, pending: Promise<void> | undefined, signal?: AbortSignal): Promise<void> {
+  async #awaitRetiredCancelAndRelease(
+    key: string,
+    link: AgentLink,
+    sessionId: string,
+    pending: Promise<void> | undefined,
+    signal?: AbortSignal,
+  ): Promise<void> {
     this.#activeStreams += 1
     try {
       if (pending) await withAbort(pending, signal, 'Antigravity ACP 请求在等待热更新前挂起回合取消确认时被取消')
@@ -556,7 +633,12 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       if (!this.busy) this.#retiredHooks?.onIdle?.()
       return
     }
-    if (active.turn.awaitingToolResults && !active.turn.promptSettled && !active.turn.terminated && this.#activeStreams === 0) {
+    if (
+      active.turn.awaitingToolResults &&
+      !active.turn.promptSettled &&
+      !active.turn.terminated &&
+      this.#activeStreams === 0
+    ) {
       await this.#abortRetiredAndRelease(key, active, false, undefined).catch(() => undefined)
     } else {
       await this.finishConversation(sessionId)
@@ -618,11 +700,14 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     try {
       throwIfAborted(signal)
       if (this.#disposed) throw createAgyLlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
-      const session = await link.newSession({
-        cwd: this.#resolveCwd(),
-        mcpServers: [],
-        _meta: { disableBuiltInTools: true },
-      }, { signal })
+      const session = await link.newSession(
+        {
+          cwd: this.#resolveCwd(),
+          mcpServers: [],
+          _meta: { disableBuiltInTools: true },
+        },
+        { signal },
+      )
       const latestAccount = this.#options.resolveAccount?.()
       const latestAccountKey = `${latestAccount?.id ?? ''}:${latestAccount?.revision ?? 0}`
       const sameAccount = latestAccountKey === accountKey
@@ -680,13 +765,22 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     if (!this.busy) this.#retiredHooks?.onIdle?.()
   }
 
-  async *#continueWithResults(active: ActiveConversation, options: GenerateOptions, images: ImageContentOptions): AsyncGenerator<StreamChunk> {
+  async *#continueWithResults(
+    active: ActiveConversation,
+    options: GenerateOptions,
+    images: ImageContentOptions,
+  ): AsyncGenerator<StreamChunk> {
     const key = reusableSessionKey(options)
     if (!key) throw createAgyLlmError('热更新挂起会话缺少 DSH 会话键', 'AGY_UNEXPECTED')
     const tail = active.continuation.extractTrailingToolBatch(options.messages).toolResults
     // 退休实例返回的是惰性流；取得会话锁后才消费。等待期间已结算的批次不得再次派发。
-    if (this.#registry.getByKey(key) !== active || active.turn.terminated || active.turn.promptSettled
-      || !matchesParkedCalls(active.turn, tail, this.#bridge) || !active.continuation.accepts(options, tail.length)) {
+    if (
+      this.#registry.getByKey(key) !== active ||
+      active.turn.terminated ||
+      active.turn.promptSettled ||
+      !matchesParkedCalls(active.turn, tail, this.#bridge) ||
+      !active.continuation.accepts(options, tail.length)
+    ) {
       const message = '热更新前挂起回合已变化，未重复派发工具结果。'
       throw createAgyLlmError(message, AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
     }
@@ -706,7 +800,10 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     if (options.signal?.aborted) {
       yield {
         type: 'finish',
-        reason: { kind: 'aborted', failure: { code: AGY_TURN_ERROR.ABORTED, message: 'Antigravity ACP 请求在发起前已取消' } },
+        reason: {
+          kind: 'aborted',
+          failure: { code: AGY_TURN_ERROR.ABORTED, message: 'Antigravity ACP 请求在发起前已取消' },
+        },
       }
       return
     }
@@ -715,19 +812,32 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     try {
       round = this.#resolveRoundAccount(options)
     } catch (error) {
-      yield { type: 'finish', reason: { kind: 'error', failure: {
-        code: (error as { code?: string } | undefined)?.code ?? 'AGY_UNEXPECTED',
-        message: error instanceof Error ? error.message : String(error),
-      } } }
+      yield {
+        type: 'finish',
+        reason: {
+          kind: 'error',
+          failure: {
+            code: (error as { code?: string } | undefined)?.code ?? 'AGY_UNEXPECTED',
+            message: error instanceof Error ? error.message : String(error),
+          },
+        },
+      }
       return
     }
     if (this.#options.reload?.swapping) await this.#options.reload.swapping
     yield* this.#trackStream(() => this.#streamWithRetiredHandoff(options, round))
   }
 
-  async *#streamWithConversationLock(options: GenerateOptions, round: RoundAccount, retiredStream?: AsyncIterable<StreamChunk>): AsyncGenerator<StreamChunk> {
+  async *#streamWithConversationLock(
+    options: GenerateOptions,
+    round: RoundAccount,
+    retiredStream?: AsyncIterable<StreamChunk>,
+  ): AsyncGenerator<StreamChunk> {
     if (options.signal?.aborted) {
-      yield { type: 'finish', reason: { kind: 'aborted', failure: { code: AGY_TURN_ERROR.ABORTED, message: 'Antigravity ACP 请求已取消' } } }
+      yield {
+        type: 'finish',
+        reason: { kind: 'aborted', failure: { code: AGY_TURN_ERROR.ABORTED, message: 'Antigravity ACP 请求已取消' } },
+      }
       return
     }
     // [antigravity-acp team 2026-12-09 -06:00] 只拦「没有点名账号」的内部辅助请求。
@@ -743,12 +853,22 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     // 选择：在原条件上加 round.explicit === undefined，未点名账号的辅助请求仍然拒绝，行为不放宽。
     // 验证：临时回归在构建后的 dist 上驱动 stream()：带 antigravityAccount 的 purpose 请求不再
     // 产出 AGY_AMBIGUOUS_ACCOUNT_ROUTE；不带账号的 purpose 请求仍然拒绝。
-    if (this.#options.hasAccountProviders?.() && options.purpose !== undefined && round.explicit === undefined
-      && (options.provider === AGY_PROVIDER_ID || options.provider.startsWith('agy-'))) {
-      yield { type: 'finish', reason: { kind: 'error', failure: {
-        code: 'AGY_AMBIGUOUS_ACCOUNT_ROUTE',
-        message: 'Antigravity 内部辅助请求必须显式指定一个已登录账号，不能依赖可能并发切换的当前账号。',
-      } } }
+    if (
+      this.#options.hasAccountProviders?.() &&
+      options.purpose !== undefined &&
+      round.explicit === undefined &&
+      (options.provider === AGY_PROVIDER_ID || options.provider.startsWith('agy-'))
+    ) {
+      yield {
+        type: 'finish',
+        reason: {
+          kind: 'error',
+          failure: {
+            code: 'AGY_AMBIGUOUS_ACCOUNT_ROUTE',
+            message: 'Antigravity 内部辅助请求必须显式指定一个已登录账号，不能依赖可能并发切换的当前账号。',
+          },
+        },
+      }
       return
     }
     const lockKey = reusableSessionKey(options) ?? `ephemeral:${randomUUID()}`
@@ -768,8 +888,12 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
         // [antigravity-acp 2026-12-21 -06:00] Upstream 2.4.6 can leave quota settlement pending after prompt settle.
         // Cancel that work before it clears the next round's scope; preserve the preexisting parked
         // turn on rejected input. Live quota settlement is unverified.
-        if (active && active !== initialActive && !active.turn.terminated
-          && (!active.turn.promptSettled || active.turn.quotaProbePending)) {
+        if (
+          active &&
+          active !== initialActive &&
+          !active.turn.terminated &&
+          (!active.turn.promptSettled || active.turn.quotaProbePending)
+        ) {
           active.turn.abort('消费者提前关闭流，取消未完成回合')
         }
       }
@@ -815,18 +939,28 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
 
   /* ── 核心回合编排 ────────────────────────────────────────────────── */
 
-  async *#streamSerialized(lockKey: string, options: GenerateOptions, round: RoundAccount): AsyncGenerator<StreamChunk> {
+  async *#streamSerialized(
+    lockKey: string,
+    options: GenerateOptions,
+    round: RoundAccount,
+  ): AsyncGenerator<StreamChunk> {
     if (this.#disposed) throw createAgyLlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
 
     const existing = this.#registry.getByKey(lockKey)
     if (existing) {
       if (!existing.turn.terminated && !existing.turn.promptSettled) {
         const tail = existing.continuation.extractTrailingToolBatch(options.messages).toolResults
-        const sameAccount = existing.account?.id === round.account.id
-          && existing.account?.dir === round.account.dir
-          && existing.account?.revision === round.account.revision
+        const sameAccount =
+          existing.account?.id === round.account.id &&
+          existing.account?.dir === round.account.dir &&
+          existing.account?.revision === round.account.revision
         const lostBridgeCall = existing.turn.parkedCalls.some(({ callId }) => !this.#bridge.hasPending(callId))
-        if (!lostBridgeCall && sameAccount && matchesParkedCalls(existing.turn, tail, this.#bridge) && existing.continuation.accepts(options, tail.length)) {
+        if (
+          !lostBridgeCall &&
+          sameAccount &&
+          matchesParkedCalls(existing.turn, tail, this.#bridge) &&
+          existing.continuation.accepts(options, tail.length)
+        ) {
           // 必须在 rotateContinuation 刷新 #knownIds 前提取步间新增的宿主消息，避免被静默吞掉（Issue #10）。
           const midTurnHostMessages = existing.continuation.collectMidTurnHostMessages(options, tail.length)
           rotateContinuation(existing, options)
@@ -840,10 +974,10 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
         // The branch probe covers dispatch selection; actual ACP recovery is still unverified.
         if (lostBridgeCall) {
           if (
-            sameAccount
-            && matchesCurrentStepParkedCalls(existing.turn, tail)
-            && existing.continuation.accepts(options, tail.length)
-            && this.#verifyLateToolHandoff(lockKey, existing, options.messages)
+            sameAccount &&
+            matchesCurrentStepParkedCalls(existing.turn, tail) &&
+            existing.continuation.accepts(options, tail.length) &&
+            this.#verifyLateToolHandoff(lockKey, existing, options.messages)
           ) {
             this.#coordinator.drop(lockKey, false, { allowFreshRetry: true })
             existing.turn.abort('MCP 工具等待已超时断连，放弃分叉旧回合')
@@ -851,7 +985,14 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
             yield* this.#runNewRound(lockKey, options, round)
             return
           }
-          const plan = this.#planRetiredHandoff(lockKey, existing, options, round.account.id, round.account.dir, round.account.revision)
+          const plan = this.#planRetiredHandoff(
+            lockKey,
+            existing,
+            options,
+            round.account.id,
+            round.account.dir,
+            round.account.revision,
+          )
           if (!plan.allow) {
             const message = '无法验证迟到的工具结果。'
             throw createAgyLlmError(message, AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
@@ -864,7 +1005,14 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
           return
         }
         if (existing.turn.awaitingToolResults) {
-          const plan = this.#planRetiredHandoff(lockKey, existing, options, round.account.id, round.account.dir, round.account.revision)
+          const plan = this.#planRetiredHandoff(
+            lockKey,
+            existing,
+            options,
+            round.account.id,
+            round.account.dir,
+            round.account.revision,
+          )
           if (!plan.allow) {
             const message = '无法验证挂起回合的账号或工具结果。'
             throw createAgyLlmError(message, AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
@@ -897,16 +1045,18 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     const priorHistory = options.purpose === undefined && hasPriorConversation(options.messages)
     const forceFresh = (options as GenerateOptions & { antigravityForceFresh?: boolean }).antigravityForceFresh === true
     const requestedRoute = readRequestedRoute(options)
-    const ownedProviders: string | readonly string[] = requestedRoute && requestedRoute !== options.provider
-      ? [options.provider, requestedRoute]
-      : options.provider
-    const priorProviderHistory = options.purpose === undefined && hasPriorProviderConversation(options.messages, ownedProviders)
-    const isSeededSession = options.purpose === undefined && options.sessionId !== undefined
-      ? this.#options.isSeededSession?.(String(options.sessionId)) === true
-      : false
-    const parentSessionId = isSeededSession && options.sessionId !== undefined
-      ? this.#options.resolveParentSessionId?.(String(options.sessionId))
-      : undefined
+    const ownedProviders: string | readonly string[] =
+      requestedRoute && requestedRoute !== options.provider ? [options.provider, requestedRoute] : options.provider
+    const priorProviderHistory =
+      options.purpose === undefined && hasPriorProviderConversation(options.messages, ownedProviders)
+    const isSeededSession =
+      options.purpose === undefined && options.sessionId !== undefined
+        ? this.#options.isSeededSession?.(String(options.sessionId)) === true
+        : false
+    const parentSessionId =
+      isSeededSession && options.sessionId !== undefined
+        ? this.#options.resolveParentSessionId?.(String(options.sessionId))
+        : undefined
     const parentKey = parentSessionId
       ? reusableSessionKey({ sessionId: parentSessionId as GenerateOptions['sessionId'], purpose: undefined })
       : undefined
@@ -953,292 +1103,396 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     const previousLive = chatKey === undefined ? undefined : this.#coordinator.getLive(chatKey)
     const retrySignal = previousLive && this.#noticeRetry.get(previousLive)
     if (previousLive && retrySignal) this.#noticeRetry.delete(previousLive)
-    const retryNotice = previousLive && retrySignal && !retrySignal.aborted && retrySignal === options.signal
-      && previousLive.cancelled && !previousLive.inFlight && previousLive.accountId === account?.id
-      && previousLive.accountRevision === account?.revision && previousLive.route === routeFingerprint(options)
-      && previousLive.cwd === this.#resolveCwd(options.sessionId === undefined ? undefined : String(options.sessionId))
-      && previousLive.sentCount === options.messages.length
-      && prefixMatches(options.messages, previousLive.sentCount, previousLive.sentHash)
-      && !this.#bridge.hasPendingForOwner(bridgeOwner) && !this.#registry.getPendingCancel(previousLive.sessionId)
+    const retryNotice =
+      previousLive &&
+      retrySignal &&
+      !retrySignal.aborted &&
+      retrySignal === options.signal &&
+      previousLive.cancelled &&
+      !previousLive.inFlight &&
+      previousLive.accountId === account?.id &&
+      previousLive.accountRevision === account?.revision &&
+      previousLive.route === routeFingerprint(options) &&
+      previousLive.cwd === this.#resolveCwd(options.sessionId === undefined ? undefined : String(options.sessionId)) &&
+      previousLive.sentCount === options.messages.length &&
+      prefixMatches(options.messages, previousLive.sentCount, previousLive.sentHash) &&
+      !this.#bridge.hasPendingForOwner(bridgeOwner) &&
+      !this.#registry.getPendingCancel(previousLive.sessionId)
     let resetFreshForPriorHistory = false
     try {
-    if ((forceFresh || retryNotice) && chatKey !== undefined) {
-      resetFreshForPriorHistory = priorProviderHistory
-      const previous = this.#coordinator.drop(chatKey, false)
-      this.#bridge.invalidateScope(bridgeOwner, '重建 ACP 会话，作废旧工具作用域')
-      if (previous) await this.#lifecycle.closeSessionQuietly(previous.link, previous.sessionId)
-    } else if (chatKey !== undefined) {
-      let decision = await this.#coordinator.decide({
-        key: chatKey,
-        options,
-        cwd: this.#resolveCwd(options.sessionId === undefined ? undefined : String(options.sessionId)),
-        hasPriorHistory: priorProviderHistory,
-        isSeededSession,
-        ...(parentKey ? { parentKey } : {}),
-        lastAssistantForeign: options.purpose === undefined && lastAssistantFromOtherProvider(options.messages, ownedProviders),
-        resumeEnabled: settings.resumeSessions !== false,
-        hasValidBridgeScope: (k) => tools.length === 0 || this.#bridge.hasScope(k),
-        isParentBusy: (k) => {
-          if (this.#registry.getByKey(k)) return true
-          const parentLive = this.#coordinator.getLive(k)
-          return Boolean(parentLive && this.#registry.getPendingCancel(parentLive.sessionId))
-        },
-        currentAccountId: account?.id,
-        currentAccountRevision: account?.revision,
-        log: this.#options.log,
-      })
-      if (decision.kind === 'unrecoverable') {
-        const message = `无法接上原 ACP 会话（${decision.reason}）。请新开一个会话后再试。`
-        if (decision.deterministicSameInput === true && (this.#options.reload?.retired.size ?? 0) === 0) {
-          markDeterministicTerminalFailure(options.signal, {
-            code: AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE,
-            message,
-            ...(options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) }),
-            messageCount: options.messages.length,
-          })
-        }
-        throw createAgyLlmError(message, AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
-      }
-      // [dsh-bundle-antigravity-acp 2026-12-10 -06:00] #31 和缓存客户端回归：两次完整 prompt 之间工具变化时，
-      // 无独立 GET SSE 的客户端收不到带外目录更新。只在通过历史/账号校验的空闲会话发生目录漂移时重新登记；
-      // 由原生 resume 携带本轮 MCP 配置（不支持则按既有新建路径处理）。挂起回包不走此路径，不新增工具路由。
-      if (decision.kind === 'reuse' && tools.length > 0 && !this.#bridge.matchesToolCatalog(bridgeOwner, tools)) {
-        const previous = decision.live
-        const entry = this.#coordinator.snapshotEntry(previous)
-        this.#bridge.invalidateScope(bridgeOwner, '本轮可用工具已变化，重新登记 MCP 目录')
-        this.#coordinator.drop(chatKey, false)
-        await this.#lifecycle.closeSessionQuietly(previous.link, previous.sessionId)
-        decision = entry && previous.link.supportsResumeSession()
-          ? { kind: 'resume', entry, needsConfigUpdate: decision.needsConfigUpdate, deltaStartIndex: decision.deltaStartIndex }
-          : { kind: 'reset-fresh', reason: '工具目录已变化且旧会话不能重新登记' }
-      }
-      if (decision.kind === 'reuse') {
-        live = decision.live
-        reused = true
-        deltaStartIndex = decision.deltaStartIndex
-        retainTurnLink(live.link)
-        const forceConfigSync = live.configDirty === true
-        if (forceConfigSync || decision.needsConfigUpdate || selectionNeedsUpdate(live.configOptions, options.model, options.reasoningEffort)) {
-          const liveRef = live
-          try {
-            const updated = await applySessionSelection({
-              link: liveRef.link,
-              sessionId: liveRef.sessionId,
-              configOptions: liveRef.configOptions,
-              model: options.model,
-              effort: options.reasoningEffort,
-              force: forceConfigSync,
-              signal: options.signal,
-              log: this.#options.log,
-              onConfigOptions: (opts) => {
-                liveRef.configOptions = opts
-              },
+      if ((forceFresh || retryNotice) && chatKey !== undefined) {
+        resetFreshForPriorHistory = priorProviderHistory
+        const previous = this.#coordinator.drop(chatKey, false)
+        this.#bridge.invalidateScope(bridgeOwner, '重建 ACP 会话，作废旧工具作用域')
+        if (previous) await this.#lifecycle.closeSessionQuietly(previous.link, previous.sessionId)
+      } else if (chatKey !== undefined) {
+        let decision = await this.#coordinator.decide({
+          key: chatKey,
+          options,
+          cwd: this.#resolveCwd(options.sessionId === undefined ? undefined : String(options.sessionId)),
+          hasPriorHistory: priorProviderHistory,
+          isSeededSession,
+          ...(parentKey ? { parentKey } : {}),
+          lastAssistantForeign:
+            options.purpose === undefined && lastAssistantFromOtherProvider(options.messages, ownedProviders),
+          resumeEnabled: settings.resumeSessions !== false,
+          hasValidBridgeScope: (k) => tools.length === 0 || this.#bridge.hasScope(k),
+          isParentBusy: (k) => {
+            if (this.#registry.getByKey(k)) return true
+            const parentLive = this.#coordinator.getLive(k)
+            return Boolean(parentLive && this.#registry.getPendingCancel(parentLive.sessionId))
+          },
+          currentAccountId: account?.id,
+          currentAccountRevision: account?.revision,
+          log: this.#options.log,
+        })
+        if (decision.kind === 'unrecoverable') {
+          const message = `无法接上原 ACP 会话（${decision.reason}）。请新开一个会话后再试。`
+          if (decision.deterministicSameInput === true && (this.#options.reload?.retired.size ?? 0) === 0) {
+            markDeterministicTerminalFailure(options.signal, {
+              code: AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE,
+              message,
+              ...(options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) }),
+              messageCount: options.messages.length,
             })
-            if (updated) {
-              configChanged = true
-              liveRef.configOptions = updated
-              this.#catalog.observeConfigOptions(updated, { authoritative: false, modelId: options.model })
-            }
-            this.#lifecycle.clearModelRecoveryCooldown(options.model, account)
-            this.#coordinator.updateLiveRoute(liveRef, options, updated ?? liveRef.configOptions)
-            this.#options.log?.info(
-              `antigravity-acp: ${forceConfigSync ? '强制校准' : '原位切换'}会话配置 session=${liveRef.sessionId} model=${options.model}`
-              + ` effort=${options.reasoningEffort?.toString() ?? 'default'}（免重放复用）`,
-            )
-          } catch (error) {
-            if (isResourceNotFoundError(error)) {
-              this.#options.log?.warn(
-                `antigravity-acp: 复用会话 session=${liveRef.sessionId} 在远端已不存在（-32002），已清理失效映射并重建会话`,
-              )
-              this.#coordinator.markResetPending(chatKey, { live: liveRef, allowFreshRetry: true })
-              await this.#coordinator.flushStore()
-              this.#bridge.invalidateScope(bridgeOwner, '远端 ACP 会话已不存在（-32002）')
-              resetFreshForPriorHistory = priorProviderHistory
-              live = undefined
-              reused = false
-              deltaStartIndex = undefined
-              releaseTurnLink()
-            } else if (isModelNotFoundErrorText(error instanceof Error ? error.message : String(error))) {
-              this.#coordinator.markLinkConfigDirty(liveRef.link)
-              const entry = this.#coordinator.snapshotEntry(liveRef)
-              if (
-                entry
-                && settings.resumeSessions !== false
-                && await this.#lifecycle.tryRetireLinkForMissingModel(liveRef.link, options.model, account)
-              ) {
-                this.#options.log?.warn(
-                  `antigravity-acp: 复用会话切换模型 ${options.model} 命中 Unknown model ID，已优雅退位旧进程并在新进程通过 session/resume 接续`,
-                )
-                this.#coordinator.persist(liveRef)
-                this.#coordinator.drop(chatKey, false)
-                this.#bridge.invalidateScope(bridgeOwner, '上游模型缺失，退位旧链路并恢复会话')
-                releaseTurnLink()
-                live = await this.#lifecycle.resume(chatKey, bridgeOwner, entry, options, settings.promptTimeoutMs, account, true, round.explicit, 1, liveRef.link, retainTurnLink)
-                if (!live) {
-                  reused = false
-                  deltaStartIndex = undefined
-                  resetFreshForPriorHistory = priorProviderHistory
+          }
+          throw createAgyLlmError(message, AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
+        }
+        // [dsh-bundle-antigravity-acp 2026-12-10 -06:00] #31 和缓存客户端回归：两次完整 prompt 之间工具变化时，
+        // 无独立 GET SSE 的客户端收不到带外目录更新。只在通过历史/账号校验的空闲会话发生目录漂移时重新登记；
+        // 由原生 resume 携带本轮 MCP 配置（不支持则按既有新建路径处理）。挂起回包不走此路径，不新增工具路由。
+        if (decision.kind === 'reuse' && tools.length > 0 && !this.#bridge.matchesToolCatalog(bridgeOwner, tools)) {
+          const previous = decision.live
+          const entry = this.#coordinator.snapshotEntry(previous)
+          this.#bridge.invalidateScope(bridgeOwner, '本轮可用工具已变化，重新登记 MCP 目录')
+          this.#coordinator.drop(chatKey, false)
+          await this.#lifecycle.closeSessionQuietly(previous.link, previous.sessionId)
+          decision =
+            entry && previous.link.supportsResumeSession()
+              ? {
+                  kind: 'resume',
+                  entry,
+                  needsConfigUpdate: decision.needsConfigUpdate,
+                  deltaStartIndex: decision.deltaStartIndex,
                 }
+              : { kind: 'reset-fresh', reason: '工具目录已变化且旧会话不能重新登记' }
+        }
+        if (decision.kind === 'reuse') {
+          live = decision.live
+          reused = true
+          deltaStartIndex = decision.deltaStartIndex
+          retainTurnLink(live.link)
+          const forceConfigSync = live.configDirty === true
+          if (
+            forceConfigSync ||
+            decision.needsConfigUpdate ||
+            selectionNeedsUpdate(live.configOptions, options.model, options.reasoningEffort)
+          ) {
+            const liveRef = live
+            try {
+              const updated = await applySessionSelection({
+                link: liveRef.link,
+                sessionId: liveRef.sessionId,
+                configOptions: liveRef.configOptions,
+                model: options.model,
+                effort: options.reasoningEffort,
+                force: forceConfigSync,
+                signal: options.signal,
+                log: this.#options.log,
+                onConfigOptions: (opts) => {
+                  liveRef.configOptions = opts
+                },
+              })
+              if (updated) {
                 configChanged = true
+                liveRef.configOptions = updated
+                this.#catalog.observeConfigOptions(updated, { authoritative: false, modelId: options.model })
+              }
+              this.#lifecycle.clearModelRecoveryCooldown(options.model, account)
+              this.#coordinator.updateLiveRoute(liveRef, options, updated ?? liveRef.configOptions)
+              this.#options.log?.info(
+                `antigravity-acp: ${forceConfigSync ? '强制校准' : '原位切换'}会话配置 session=${liveRef.sessionId} model=${options.model}` +
+                  ` effort=${options.reasoningEffort?.toString() ?? 'default'}（免重放复用）`,
+              )
+            } catch (error) {
+              if (isResourceNotFoundError(error)) {
+                this.#options.log?.warn(
+                  `antigravity-acp: 复用会话 session=${liveRef.sessionId} 在远端已不存在（-32002），已清理失效映射并重建会话`,
+                )
+                this.#coordinator.markResetPending(chatKey, { live: liveRef, allowFreshRetry: true })
+                await this.#coordinator.flushStore()
+                this.#bridge.invalidateScope(bridgeOwner, '远端 ACP 会话已不存在（-32002）')
+                resetFreshForPriorHistory = priorProviderHistory
+                live = undefined
+                reused = false
+                deltaStartIndex = undefined
+                releaseTurnLink()
+              } else if (isModelNotFoundErrorText(error instanceof Error ? error.message : String(error))) {
+                this.#coordinator.markLinkConfigDirty(liveRef.link)
+                const entry = this.#coordinator.snapshotEntry(liveRef)
+                if (
+                  entry &&
+                  settings.resumeSessions !== false &&
+                  (await this.#lifecycle.tryRetireLinkForMissingModel(liveRef.link, options.model, account))
+                ) {
+                  this.#options.log?.warn(
+                    `antigravity-acp: 复用会话切换模型 ${options.model} 命中 Unknown model ID，已优雅退位旧进程并在新进程通过 session/resume 接续`,
+                  )
+                  this.#coordinator.persist(liveRef)
+                  this.#coordinator.drop(chatKey, false)
+                  this.#bridge.invalidateScope(bridgeOwner, '上游模型缺失，退位旧链路并恢复会话')
+                  releaseTurnLink()
+                  live = await this.#lifecycle.resume(
+                    chatKey,
+                    bridgeOwner,
+                    entry,
+                    options,
+                    settings.promptTimeoutMs,
+                    account,
+                    true,
+                    round.explicit,
+                    1,
+                    liveRef.link,
+                    retainTurnLink,
+                  )
+                  if (!live) {
+                    reused = false
+                    deltaStartIndex = undefined
+                    resetFreshForPriorHistory = priorProviderHistory
+                  }
+                  configChanged = true
+                } else {
+                  throw error
+                }
               } else {
                 throw error
               }
-            } else {
-              throw error
             }
           }
-        }
-        if (live) {
-          // 包括空工具集；保留会话注册的通道，只更新本回合能调用的目录。
-          this.#bridge.activateRound(tools, bridgeOwner)
-        }
-      } else if (decision.kind === 'resume') {
-        live = await this.#lifecycle.resume(chatKey, bridgeOwner, decision.entry, options, settings.promptTimeoutMs, account, decision.needsConfigUpdate, round.explicit, 0, undefined, retainTurnLink)
-        // [antigravity-acp team 2026-12-09 -06:00] 旧默认 agent 会话在不支持 `session/fork` 的服务端上无法迁移时，
-        // `resume()` 已丢弃旧映射并返回 `undefined`，这里与 fork 分支一样回落新建 bridge 会话并重放历史。
-        reused = live !== undefined
-        configChanged = decision.needsConfigUpdate
-        if (reused) deltaStartIndex = decision.deltaStartIndex
-        else resetFreshForPriorHistory = priorProviderHistory
-      } else if (decision.kind === 'fork') {
-        live = await this.#lifecycle.fork(chatKey, bridgeOwner, decision.parentEntry, options, settings.promptTimeoutMs, account, decision.needsConfigUpdate, round.explicit, 0, undefined, retainTurnLink)
-        reused = live !== undefined
-        configChanged = decision.needsConfigUpdate
-        if (reused) deltaStartIndex = decision.deltaStartIndex
-        else if (priorHistory) {
-          this.#options.log?.info('antigravity-acp: session/fork 不可用或未命中，将新建会话并重放当前历史')
-        }
-      } else if (decision.kind === 'reset-fresh') {
-        resetFreshForPriorHistory = priorProviderHistory
-        // 必须在 decide 之后作废：提前作废会改变内存/磁盘恢复分支。
-        // 空工具集不会 beginRound，也必须撤销旧凭证、目录与挂起调用。
-        this.#bridge.invalidateScope(bridgeOwner, '重建 ACP 会话，作废旧工具作用域')
-        // [antigravity-acp 2026-12-16 -06:00] The offline stream probe observed both
-        // replaced tool-mode handles stay open: markResetPending had removed the old
-        // mapping. Consume the coordinator's exact retired handle; do not close its
-        // shared link. The probe checks outgoing close requests, not remote ACKs.
-        if (decision.retired) {
-          await this.#lifecycle.closeSessionQuietly(decision.retired.link, decision.retired.sessionId)
-        }
-        if (priorHistory) this.#options.log?.info(`antigravity-acp: ${decision.reason}（将新建会话并重放当前历史）`)
-      }
-    }
-
-    if (live) {
-      link = live.link
-      sessionId = live.sessionId
-      systemViaMeta = live.systemViaMeta
-    } else if (chatKey === undefined && options.purpose === 'compaction' && options.sessionId !== undefined) {
-      const sourceKey = reusableSessionKey({ sessionId: options.sessionId, purpose: undefined })!
-      const sourceLive = this.#coordinator.getLive(sourceKey)
-      const pendingSourceCancel = sourceLive ? this.#registry.getPendingCancel(sourceLive.sessionId) : undefined
-      if (pendingSourceCancel) {
-        await withAbort(pendingSourceCancel.promise, options.signal, 'Antigravity ACP 压缩请求在等待源会话取消确认时被取消')
-      }
-      const sourceActiveTurn = this.#registry.getByKey(sourceKey)
-      // 仅当源回合仍在流式输出（checkpointDirty=true，尚未经 advance 锚定本步输出）时跳过分叉；
-      // 回合挂起等待 MCP 工具回包（checkpointDirty=false）时，支持只读 session/fork 完整继承已完成步骤，
-      // 避免步间阶段 2 压缩无谓回退 150 KB 冷重放裁剪。
-      const hasUnsettledStreamingSourceTurn = Boolean(
-        sourceActiveTurn
-        && !sourceActiveTurn.turn.terminated
-        && !sourceActiveTurn.turn.promptSettled
-        && sourceActiveTurn.checkpointDirty,
-      )
-      let forked: Awaited<ReturnType<SessionLifecycleService['forkEphemeral']>>
-      if (!hasUnsettledStreamingSourceTurn) {
-        const resolved = await this.#coordinator.resolveCompactionForkSource({
-          sourceKey,
-          options,
-          cwd: this.#resolveCwd(options.sessionId === undefined ? undefined : String(options.sessionId)),
-          resumeEnabled: settings.resumeSessions !== false,
-          currentAccountId: account?.id,
-          currentAccountRevision: account?.revision,
-        })
-        if (resolved.ok) {
-          forked = await this.#lifecycle.forkEphemeral(
-            resolved.source.sessionId,
+          if (live) {
+            // 包括空工具集；保留会话注册的通道，只更新本回合能调用的目录。
+            this.#bridge.activateRound(tools, bridgeOwner)
+          }
+        } else if (decision.kind === 'resume') {
+          live = await this.#lifecycle.resume(
+            chatKey,
+            bridgeOwner,
+            decision.entry,
             options,
             settings.promptTimeoutMs,
             account,
-            resolved.source.needsConfigUpdate,
-            resolved.source.forkMessageId,
+            decision.needsConfigUpdate,
             round.explicit,
             0,
             undefined,
             retainTurnLink,
           )
-          if (forked) {
-            ephemeralForked = true
-            configChanged = resolved.source.needsConfigUpdate
-            compactionForkSourceKey = sourceKey
-            compactionForkSentCount = resolved.source.sentCount
-            compactionForkedAtCutoff = resolved.source.forkMessageId !== undefined
-            compactionForkTruncatedPrefix = resolved.source.truncatedPrefix === true
-            compactionExtraUndeliveredMessages = resolved.source.extraUndeliveredMessages
-            compactionWarmContextTokens = resolved.source.warmContextTokens
+          // [antigravity-acp team 2026-12-09 -06:00] 旧默认 agent 会话在不支持 `session/fork` 的服务端上无法迁移时，
+          // `resume()` 已丢弃旧映射并返回 `undefined`，这里与 fork 分支一样回落新建 bridge 会话并重放历史。
+          reused = live !== undefined
+          configChanged = decision.needsConfigUpdate
+          if (reused) deltaStartIndex = decision.deltaStartIndex
+          else resetFreshForPriorHistory = priorProviderHistory
+        } else if (decision.kind === 'fork') {
+          live = await this.#lifecycle.fork(
+            chatKey,
+            bridgeOwner,
+            decision.parentEntry,
+            options,
+            settings.promptTimeoutMs,
+            account,
+            decision.needsConfigUpdate,
+            round.explicit,
+            0,
+            undefined,
+            retainTurnLink,
+          )
+          reused = live !== undefined
+          configChanged = decision.needsConfigUpdate
+          if (reused) deltaStartIndex = decision.deltaStartIndex
+          else if (priorHistory) {
+            this.#options.log?.info('antigravity-acp: session/fork 不可用或未命中，将新建会话并重放当前历史')
           }
-        } else {
-          this.#options.log?.info(`antigravity-acp: 压缩请求不满足免重放分叉条件（${resolved.reason}），回退冷重放摘要`)
+        } else if (decision.kind === 'reset-fresh') {
+          resetFreshForPriorHistory = priorProviderHistory
+          // 必须在 decide 之后作废：提前作废会改变内存/磁盘恢复分支。
+          // 空工具集不会 beginRound，也必须撤销旧凭证、目录与挂起调用。
+          this.#bridge.invalidateScope(bridgeOwner, '重建 ACP 会话，作废旧工具作用域')
+          // [antigravity-acp 2026-12-16 -06:00] The offline stream probe observed both
+          // replaced tool-mode handles stay open: markResetPending had removed the old
+          // mapping. Consume the coordinator's exact retired handle; do not close its
+          // shared link. The probe checks outgoing close requests, not remote ACKs.
+          if (decision.retired) {
+            await this.#lifecycle.closeSessionQuietly(decision.retired.link, decision.retired.sessionId)
+          }
+          if (priorHistory) this.#options.log?.info(`antigravity-acp: ${decision.reason}（将新建会话并重放当前历史）`)
         }
-      } else {
-        this.#options.log?.info('antigravity-acp: 源会话仍在流式输出中，压缩请求安全回退冷重放摘要')
       }
 
-      if (forked) {
-        link = forked.link
-        sessionId = forked.sessionId
-        systemViaMeta = forked.systemViaMeta
+      if (live) {
+        link = live.link
+        sessionId = live.sessionId
+        systemViaMeta = live.systemViaMeta
+      } else if (chatKey === undefined && options.purpose === 'compaction' && options.sessionId !== undefined) {
+        const sourceKey = reusableSessionKey({ sessionId: options.sessionId, purpose: undefined })!
+        const sourceLive = this.#coordinator.getLive(sourceKey)
+        const pendingSourceCancel = sourceLive ? this.#registry.getPendingCancel(sourceLive.sessionId) : undefined
+        if (pendingSourceCancel) {
+          await withAbort(
+            pendingSourceCancel.promise,
+            options.signal,
+            'Antigravity ACP 压缩请求在等待源会话取消确认时被取消',
+          )
+        }
+        const sourceActiveTurn = this.#registry.getByKey(sourceKey)
+        // 仅当源回合仍在流式输出（checkpointDirty=true，尚未经 advance 锚定本步输出）时跳过分叉；
+        // 回合挂起等待 MCP 工具回包（checkpointDirty=false）时，支持只读 session/fork 完整继承已完成步骤，
+        // 避免步间阶段 2 压缩无谓回退 150 KB 冷重放裁剪。
+        const hasUnsettledStreamingSourceTurn = Boolean(
+          sourceActiveTurn &&
+            !sourceActiveTurn.turn.terminated &&
+            !sourceActiveTurn.turn.promptSettled &&
+            sourceActiveTurn.checkpointDirty,
+        )
+        let forked: Awaited<ReturnType<SessionLifecycleService['forkEphemeral']>>
+        if (!hasUnsettledStreamingSourceTurn) {
+          const resolved = await this.#coordinator.resolveCompactionForkSource({
+            sourceKey,
+            options,
+            cwd: this.#resolveCwd(options.sessionId === undefined ? undefined : String(options.sessionId)),
+            resumeEnabled: settings.resumeSessions !== false,
+            currentAccountId: account?.id,
+            currentAccountRevision: account?.revision,
+          })
+          if (resolved.ok) {
+            forked = await this.#lifecycle.forkEphemeral(
+              resolved.source.sessionId,
+              options,
+              settings.promptTimeoutMs,
+              account,
+              resolved.source.needsConfigUpdate,
+              resolved.source.forkMessageId,
+              round.explicit,
+              0,
+              undefined,
+              retainTurnLink,
+            )
+            if (forked) {
+              ephemeralForked = true
+              configChanged = resolved.source.needsConfigUpdate
+              compactionForkSourceKey = sourceKey
+              compactionForkSentCount = resolved.source.sentCount
+              compactionForkedAtCutoff = resolved.source.forkMessageId !== undefined
+              compactionForkTruncatedPrefix = resolved.source.truncatedPrefix === true
+              compactionExtraUndeliveredMessages = resolved.source.extraUndeliveredMessages
+              compactionWarmContextTokens = resolved.source.warmContextTokens
+            }
+          } else {
+            this.#options.log?.info(
+              `antigravity-acp: 压缩请求不满足免重放分叉条件（${resolved.reason}），回退冷重放摘要`,
+            )
+          }
+        } else {
+          this.#options.log?.info('antigravity-acp: 源会话仍在流式输出中，压缩请求安全回退冷重放摘要')
+        }
+
+        if (forked) {
+          link = forked.link
+          sessionId = forked.sessionId
+          systemViaMeta = forked.systemViaMeta
+        } else {
+          const prepared = await this.#lifecycle.openNew(
+            bridgeOwner,
+            options,
+            settings.promptTimeoutMs,
+            account,
+            round.explicit,
+            0,
+            undefined,
+            retainTurnLink,
+          )
+          link = prepared.link
+          sessionId = prepared.sessionId
+          systemViaMeta = prepared.systemViaMeta
+        }
       } else {
-        const prepared = await this.#lifecycle.openNew(bridgeOwner, options, settings.promptTimeoutMs, account, round.explicit, 0, undefined, retainTurnLink)
+        let prepared: Awaited<ReturnType<SessionLifecycleService['openNew']>>
+        try {
+          prepared = await this.#lifecycle.openNew(
+            bridgeOwner,
+            options,
+            settings.promptTimeoutMs,
+            account,
+            round.explicit,
+            0,
+            undefined,
+            retainTurnLink,
+          )
+        } catch (error) {
+          if (chatKey !== undefined && resetFreshForPriorHistory) {
+            this.#coordinator.markAllowFreshRetry(chatKey)
+          }
+          throw error
+        }
         link = prepared.link
         sessionId = prepared.sessionId
         systemViaMeta = prepared.systemViaMeta
-      }
-    } else {
-      let prepared: Awaited<ReturnType<SessionLifecycleService['openNew']>>
-      try {
-        prepared = await this.#lifecycle.openNew(bridgeOwner, options, settings.promptTimeoutMs, account, round.explicit, 0, undefined, retainTurnLink)
-      } catch (error) {
-        if (chatKey !== undefined && resetFreshForPriorHistory) {
-          this.#coordinator.markAllowFreshRetry(chatKey)
+        if (chatKey !== undefined) {
+          live = this.#coordinator.registerNew({
+            key: chatKey,
+            sessionId,
+            link,
+            options,
+            cwd: this.#resolveCwd(options.sessionId === undefined ? undefined : String(options.sessionId)),
+            systemViaMeta,
+            configOptions: prepared.configOptions,
+            // [antigravity-acp 2026-12-10 -06:00] The legacy-agent probe found a fresh managed session was
+            // reopened after reload when fork was unavailable. Persist the actual link's agent, as on fork/resume,
+            // so the next resume recognizes the migration; an unmarked link is still treated as legacy.
+            ...(link.bridgeAgent === undefined ? {} : { agent: link.bridgeAgent }),
+            accountId: account?.id,
+            accountRevision: account?.revision,
+          })
         }
-        throw error
       }
-      link = prepared.link
-      sessionId = prepared.sessionId
-      systemViaMeta = prepared.systemViaMeta
-      if (chatKey !== undefined) {
-        live = this.#coordinator.registerNew({
-          key: chatKey,
-          sessionId,
-          link,
-          options,
-          cwd: this.#resolveCwd(options.sessionId === undefined ? undefined : String(options.sessionId)),
-          systemViaMeta,
-          configOptions: prepared.configOptions,
-          // [antigravity-acp 2026-12-10 -06:00] The legacy-agent probe found a fresh managed session was
-          // reopened after reload when fork was unavailable. Persist the actual link's agent, as on fork/resume,
-          // so the next resume recognizes the migration; an unmarked link is still treated as legacy.
-          ...(link.bridgeAgent === undefined ? {} : { agent: link.bridgeAgent }),
-          accountId: account?.id,
-          accountRevision: account?.revision,
-        })
-      }
-    }
 
-    active = this.#createActiveTurn({ lockKey, chatKey, bridgeOwner, link, sessionId, live, options, settings, account, reused, configChanged,
-      ephemeralForked, ...(compactionWarmContextTokens === undefined ? {} : { compactionWarmContextTokens }) })
+      active = this.#createActiveTurn({
+        lockKey,
+        chatKey,
+        bridgeOwner,
+        link,
+        sessionId,
+        live,
+        options,
+        settings,
+        account,
+        reused,
+        configChanged,
+        ephemeralForked,
+        ...(compactionWarmContextTokens === undefined ? {} : { compactionWarmContextTokens }),
+      })
     } finally {
       releaseTurnLink()
     }
-    yield* this.#runActiveTurn({ lockKey, active, live, options, settings, account, reused, priorProviderHistory, configChanged, deltaStartIndex, systemViaMeta,
+    yield* this.#runActiveTurn({
+      lockKey,
+      active,
+      live,
+      options,
+      settings,
+      account,
+      reused,
+      priorProviderHistory,
+      configChanged,
+      deltaStartIndex,
+      systemViaMeta,
       ephemeralForked,
       ...(compactionForkSourceKey === undefined ? {} : { compactionForkSourceKey }),
       ...(compactionForkSentCount === undefined ? {} : { compactionForkSentCount }),
       compactionForkedAtCutoff,
       compactionForkTruncatedPrefix,
-      ...(compactionExtraUndeliveredMessages === undefined ? {} : { compactionExtraUndeliveredMessages }) })
+      ...(compactionExtraUndeliveredMessages === undefined ? {} : { compactionExtraUndeliveredMessages }),
+    })
   }
 
   #createActiveTurn(input: {
@@ -1259,8 +1513,23 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     compactionWarmContextTokens?: number
     continuation?: ContinuationState
   }): ActiveConversation {
-    const { lockKey, chatKey, bridgeOwner, link, sessionId, live, options, settings, account, reused, configChanged, recoveryReplyOnly, reusePrefixBaseline,
-      ephemeralForked, compactionWarmContextTokens } = input
+    const {
+      lockKey,
+      chatKey,
+      bridgeOwner,
+      link,
+      sessionId,
+      live,
+      options,
+      settings,
+      account,
+      reused,
+      configChanged,
+      recoveryReplyOnly,
+      reusePrefixBaseline,
+      ephemeralForked,
+      compactionWarmContextTokens,
+    } = input
     this.#registry.retainLinkStream(link)
     const continuation = input.continuation ?? new ContinuationState(options)
     let active: ActiveConversation | undefined
@@ -1285,9 +1554,13 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       allowedBrainRoots: allowedBrainRootsForAccount(account),
       usage: {
         // 复用/恢复/瞬态重试/压缩分叉且未切换模型或思考档位时延续前缀缓存基线；切换模型/档位会令上游前缀缓存失效，当轮按冷启动估算。
-        initialContextTokens: ((reused || reusePrefixBaseline || ephemeralForked) && !configChanged)
-          ? (this.#usageMemory.getContextTokens(sessionId) || live?.lastContextTokens || compactionWarmContextTokens || 0)
-          : 0,
+        initialContextTokens:
+          (reused || reusePrefixBaseline || ephemeralForked) && !configChanged
+            ? this.#usageMemory.getContextTokens(sessionId) ||
+              live?.lastContextTokens ||
+              compactionWarmContextTokens ||
+              0
+            : 0,
         isPriorExecution: (executionId) => this.#usageMemory.hasSeenExecution(sessionId, executionId),
         onContextObserved: (tokens) => {
           this.#usageMemory.recordContextTokens(sessionId, tokens)
@@ -1344,7 +1617,9 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
         if (isModelNotFoundErrorText(reason)) {
           const marked = this.#coordinator.markLinkConfigDirty(link)
           if (marked > 0) {
-            this.#options.log?.warn(`antigravity-acp: 检测到上游模型缺失错误，已标记同链路 ${marked} 个会话下次复用前强制校准模型`)
+            this.#options.log?.warn(
+              `antigravity-acp: 检测到上游模型缺失错误，已标记同链路 ${marked} 个会话下次复用前强制校准模型`,
+            )
           }
           void this.#lifecycle.tryRetireLinkForMissingModel(link, options.model, account).catch(() => undefined)
         }
@@ -1416,26 +1691,40 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
         this.#options.log?.info(`antigravity-acp: 放行原生只读 read_file 查看本会话 offload 图片 session=${sessionId}`)
       },
       onArgumentIssues: (info) => {
-        this.#options.log?.warn(`antigravity-acp: 工具参数预检 tool=${info.tool} missing=[${info.missing.join(',')}] unknown=${info.unknownCount}`)
+        this.#options.log?.warn(
+          `antigravity-acp: 工具参数预检 tool=${info.tool} missing=[${info.missing.join(',')}] unknown=${info.unknownCount}`,
+        )
       },
       onPermissionDiagnostic: (diag) => {
         this.#options.log?.warn(`antigravity-acp: 权限请求诊断 ${JSON.stringify(diag)}`)
       },
       onNativeRefusal: (info) => {
-        this.#options.log?.warn(`antigravity-acp: 拒绝原生能力请求 ${info.detail}${info.toolName ? `（${info.toolName}）` : ''}（第 ${info.count} 次）`)
+        this.#options.log?.warn(
+          `antigravity-acp: 拒绝原生能力请求 ${info.detail}${info.toolName ? `（${info.toolName}）` : ''}（第 ${info.count} 次）`,
+        )
       },
       onNativeAutoApproved: (info) => {
         this.#options.log?.warn(
-          `antigravity-acp: 检测到 agy 自动放行了非桥原生工具（autoReview=${JSON.stringify(info.autoReview)}）`
-          + ` tool=${info.toolName ?? 'unknown'} id=${info.toolCallId ?? 'unknown'} session=${sessionId}`,
+          `antigravity-acp: 检测到 agy 自动放行了非桥原生工具（autoReview=${JSON.stringify(info.autoReview)}）` +
+            ` tool=${info.toolName ?? 'unknown'} id=${info.toolCallId ?? 'unknown'} session=${sessionId}`,
         )
       },
     })
 
     const unsubBridge = this.#bridge.onParked(bridgeOwner, (call) => turn.handleParkedCall(call))
-    active = { turn, link, continuation, routeModel: options.model, checkpointDirty: true,
-      account: { id: account?.id ?? 'primary', ...(account?.dir ? { dir: account.dir } : {}), revision: account?.revision ?? 0 },
-      unsubBridge }
+    active = {
+      turn,
+      link,
+      continuation,
+      routeModel: options.model,
+      checkpointDirty: true,
+      account: {
+        id: account?.id ?? 'primary',
+        ...(account?.dir ? { dir: account.dir } : {}),
+        revision: account?.revision ?? 0,
+      },
+      unsubBridge,
+    }
     this.#registry.registerActive(lockKey, active)
     return active
   }
@@ -1461,28 +1750,67 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     compactionForkTruncatedPrefix?: boolean
     compactionExtraUndeliveredMessages?: readonly RequestMessage[]
   }): AsyncGenerator<StreamChunk> {
-    const { lockKey, active, live, options, account, reused, priorProviderHistory, deltaStartIndex, systemViaMeta,
-      ephemeralForked = false, compactionForkSourceKey, compactionForkSentCount, compactionForkedAtCutoff = false,
-      compactionForkTruncatedPrefix = false, compactionExtraUndeliveredMessages } = input
-    const { turn, continuation, link } = active
+    const {
+      lockKey,
+      active,
+      live,
+      options,
+      account,
+      reused,
+      priorProviderHistory,
+      deltaStartIndex,
+      systemViaMeta,
+      ephemeralForked = false,
+      compactionForkSourceKey,
+      compactionForkSentCount,
+      compactionForkedAtCutoff = false,
+      compactionForkTruncatedPrefix = false,
+      compactionExtraUndeliveredMessages,
+    } = input
+    const { turn, link } = active
     const sessionId = turn.sessionId
     const chatKey = reusableSessionKey(options)
     const bridgeOwner = turn.bridgeOwner
     const tools = options.tools ?? []
     let promptContent: PromptContent
+    const checks = new Set<() => void>()
     try {
-      const imageOpts = this.#resolveTurnImageOptions(options.signal, link)
-      const spillOpts = options.sessionId && this.#options.spillText
-        ? {
-            sessionId: options.sessionId,
-            spillText: this.#spillCache.spillText,
-            canReadSessionImage: this.#options.canInvokeSessionImageTool?.({ tools, sessionId: options.sessionId }) === true,
-            ...(this.#options.resolveImageLocators ? { resolveImageLocators: this.#options.resolveImageLocators } : {}),
-            onSpillError: (err: unknown) => {
-              this.#options.log?.warn('antigravity-acp: 冷重放历史私有落盘失败，平滑降级为内联防重放台账', err)
-            },
-          }
-        : {}
+      const imageOpts = {
+        ...this.#resolveTurnImageOptions(options.signal, link),
+        ...this.#imageOrigin(options),
+        checks,
+      }
+      const scrub = this.#options.scrubImageError
+      const projected = scrub
+        ? options.messages.map((message) => {
+            if (message.role !== 'tool' || !message.isError || !imageOrigin(message, imageOpts)) return message
+            return {
+              ...message,
+              content: message.content.map((block) =>
+                block.type === 'text' ? { ...block, text: scrub(block.text) } : block,
+              ),
+            }
+          })
+        : options.messages
+      const spillOpts =
+        options.purpose !== 'compaction' && options.sessionId && this.#options.spillText
+          ? {
+              sessionId: options.sessionId,
+              spillText: this.#options.onReleaseSpillCache ? this.#options.spillText : this.#spillCache.spillText,
+              canReadSessionImage:
+                this.#options.canInvokeSessionImageTool?.({
+                  tools,
+                  sessionId: options.sessionId,
+                  signal: options.signal,
+                }) === true,
+              ...(this.#options.resolveImageLocators
+                ? { resolveImageLocators: this.#options.resolveImageLocators }
+                : {}),
+              onSpillError: (err: unknown) => {
+                this.#options.log?.warn('antigravity-acp: 冷重放历史私有落盘失败，平滑降级为内联防重放台账', err)
+              },
+            }
+          : {}
       if (reused && live) {
         // [antigravity-acp team 2026-12-09 -06:00] 现象：编排器同账号半路切模型时挂起工具被取消、记录置
         // cancelled，复用增量一刀切 `skipToolResults: true`，向原 ACP 会话发出空 prompt（`[]`），真实工具结果被静默丢弃。
@@ -1492,20 +1820,25 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
         // `shouldSkipToolResultsForRecord`——仅当工具结果无法匹配本记录已校验的 tool-call 时才跳过，复用协调器同一判定，
         // 不另起规则。验证：探针在整合候选通过，既有离线套件保持通过。
         const baseOffset = deltaStartIndex ?? live.sentCount
-        const skipToolResults = shouldSkipToolResultsForRecord(options.messages, baseOffset, live.cancelled, live.outputHash)
-        const delta = incrementalMessages(options.messages, baseOffset, { skipToolResults })
+        const skipToolResults = shouldSkipToolResultsForRecord(
+          options.messages,
+          baseOffset,
+          live.cancelled,
+          live.outputHash,
+        )
+        const delta = incrementalMessages(projected, baseOffset, { skipToolResults })
         promptContent = await buildDeltaPrompt(delta, {
           ...imageOpts,
           ...spillOpts,
           onBudget: (report) => {
             this.#options.log?.warn(
-              `antigravity-acp: 增量续轮超出字节预算 ${report.originalBytes}B → ${report.finalBytes}B，`
-              + `省略工具结果 ${report.elidedToolResults} 条、冗余消息 ${report.droppedMessages} 条`,
+              `antigravity-acp: 增量续轮超出字节预算 ${report.originalBytes}B → ${report.finalBytes}B，` +
+                `省略工具结果 ${report.elidedToolResults} 条、冗余消息 ${report.droppedMessages} 条`,
             )
           },
         })
       } else if (ephemeralForked) {
-        promptContent = await buildCompactionDeltaPrompt(options.messages, {
+        promptContent = await buildCompactionDeltaPrompt(projected, {
           ...imageOpts,
           ...spillOpts,
           ...(!compactionForkedAtCutoff
@@ -1520,13 +1853,13 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
         })
       } else {
         const systemBlock = systemViaMeta ? undefined : options.system
-        promptContent = await buildFullPrompt(systemBlock, options.messages, tools, {
+        promptContent = await buildFullPrompt(systemBlock, projected, tools, {
           ...imageOpts,
           ...spillOpts,
           onBudget: (report) => {
             this.#options.log?.warn(
-              `antigravity-acp: 冷重放超出字节预算 ${report.originalBytes}B → ${report.finalBytes}B，`
-              + `省略工具结果 ${report.elidedToolResults} 条、较早消息 ${report.droppedMessages} 条`,
+              `antigravity-acp: 冷重放超出字节预算 ${report.originalBytes}B → ${report.finalBytes}B，` +
+                `省略工具结果 ${report.elidedToolResults} 条、较早消息 ${report.droppedMessages} 条`,
             )
           },
         })
@@ -1560,10 +1893,11 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       }
 
       this.#options.log?.info(
-        `antigravity-acp: 回合开始 model=${options.model} purpose=${options.purpose ?? 'chat'} session=${sessionId} tools=${tools.length}`
-        + `${reused ? ' reused=true' : ''}${ephemeralForked ? ' forkedCompaction=true' : ''}`,
+        `antigravity-acp: 回合开始 model=${options.model} purpose=${options.purpose ?? 'chat'} session=${sessionId} tools=${tools.length}` +
+          `${reused ? ' reused=true' : ''}${ephemeralForked ? ' forkedCompaction=true' : ''}`,
       )
 
+      for (const check of checks) check()
       turn.startPrompt(promptContent, options.signal)
       let compactionDelivered = false
       for await (const chunk of this.#streamTurnOutcome({
@@ -1630,12 +1964,27 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     active.checkpointDirty = true
     try {
       this.#bridge.publishTools(options.tools ?? [], turn.bridgeOwner)
-      const imageOpts = this.#resolveTurnImageOptions(options.signal, link, handoffImages)
+      const checks = new Set<() => void>()
+      const imageOpts = {
+        ...this.#resolveTurnImageOptions(options.signal, link, handoffImages),
+        ...this.#imageOrigin(options),
+        ...(handoffImages?.isIssuedSessionImage ? { isIssuedSessionImage: handoffImages.isIssuedSessionImage } : {}),
+        checks,
+      }
       const results: BridgeToolResult[] = []
       for (const message of tail) {
         if (message.role !== 'tool') continue
-        const content = await buildToolResultContent(message.content, imageOpts)
-        const text = content.filter((b): b is { type: 'text'; text: string } => b.type === 'text').map((b) => b.text).join('\n')
+        const fromSessionImageTool = imageOrigin(message, imageOpts)
+        const scrub = this.#options.scrubImageError
+        const blocks =
+          message.isError && fromSessionImageTool && scrub
+            ? message.content.map((b) => (b.type === 'text' ? { ...b, text: scrub(b.text) } : b))
+            : message.content
+        const content = await buildToolResultContent(blocks, { ...imageOpts, fromSessionImageTool })
+        const text = content
+          .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+          .map((b) => b.text)
+          .join('\n')
         results.push({ callId: message.toolCallId, text, content, isError: message.isError === true })
       }
       if (midTurnHostMessages.length > 0 && results.length > 0) {
@@ -1655,9 +2004,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
             text: mergedText,
             content: mergedContent,
           }
-          const kinds = midTurnHostMessages
-            .map((m) => `${m.role}:${messageSourceKind(m) ?? 'none'}`)
-            .join(',')
+          const kinds = midTurnHostMessages.map((m) => `${m.role}:${messageSourceKind(m) ?? 'none'}`).join(',')
           this.#options.log?.info(
             `antigravity-acp: 工具续轮透传步间宿主消息 count=${midTurnHostMessages.length} [${kinds}] → callId=${target.callId}`,
           )
@@ -1672,8 +2019,12 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
           live.inFlight = true
           void this.#coordinator.markInFlight(live)
         }
-        throw createAgyLlmError('旧 ACP 工具回合已结束，未派发本次回包，请重试以验证并接续。', AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
+        throw createAgyLlmError(
+          '旧 ACP 工具回合已结束，未派发本次回包，请重试以验证并接续。',
+          AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE,
+        )
       }
+      for (const check of checks) check()
       turn.resume(options.signal)
       await turn.deliverToolResults(results)
       for await (const chunk of this.#streamTurnOutcome({
@@ -1727,13 +2078,30 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     const afterTools = currentRequestHasToolActivity(options.messages)
     const emitted: ContentBlock[] = []
     for await (const chunk of drainTurn(turn)) {
-      if (chunk.type === 'finish' && chunk.reason.kind === 'error' && turn.retryableUpstreamFailure
-        && !turn.hasEmittedChunks && turn.promptSettled && !this.#disposed && !options.signal?.aborted) {
-        const unsettledTools = currentRequestHasUnsettledToolActivity(options.messages)
-          || turn.stepHadToolActivity
-          || this.#bridge.hasPendingForOwner(turn.bridgeOwner)
+      if (
+        chunk.type === 'finish' &&
+        chunk.reason.kind === 'error' &&
+        turn.retryableUpstreamFailure &&
+        !turn.hasEmittedChunks &&
+        turn.promptSettled &&
+        !this.#disposed &&
+        !options.signal?.aborted
+      ) {
+        const unsettledTools =
+          currentRequestHasUnsettledToolActivity(options.messages) ||
+          turn.stepHadToolActivity ||
+          this.#bridge.hasPendingForOwner(turn.bridgeOwner)
         if (live) this.#coordinator.advance(live, options, [], true, 'cancelled', { allowFreshRetry: true })
-        yield* this.#runTransientRetryOnSession({ turn, live, options, reused, afterTools, unsettledTools, account, initialFailure: chunk })
+        yield* this.#runTransientRetryOnSession({
+          turn,
+          live,
+          options,
+          reused,
+          afterTools,
+          unsettledTools,
+          account,
+          initialFailure: chunk,
+        })
         return
       }
       if (chunk.type === 'block-end') {
@@ -1745,9 +2113,12 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
         const outcome = classifyTurnOutcome(chunk.reason.kind, turn.promptSettled, {
           reused,
           consecutiveErrors: live.consecutiveErrors,
-          retryableBeforeDispatch: !afterTools && !turn.stepHadToolActivity && !turn.hasEmittedChunks
-            && chunk.reason.kind === 'error'
-            && chunk.reason.failure.code === 'RATE_LIMIT',
+          retryableBeforeDispatch:
+            !afterTools &&
+            !turn.stepHadToolActivity &&
+            !turn.hasEmittedChunks &&
+            chunk.reason.kind === 'error' &&
+            chunk.reason.failure.code === 'RATE_LIMIT',
         })
         if (chunk.reason.kind === 'error' && outcome === 'cancelled') {
           live.consecutiveErrors = (live.consecutiveErrors ?? 0) + 1
@@ -1784,22 +2155,46 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     const lockKey = reusableSessionKey(options) ?? `retry:${turn.sessionId}`
     let lastFailedFinish = input.initialFailure
     for (const delay of [0, 2_000, 8_000]) {
-      try { await withAbort(new Promise<void>(resolve => { const timer = setTimeout(resolve, delay); timer.unref?.() }), options.signal) }
-      catch {
-        yield { type: 'finish', reason: { kind: 'aborted', failure: { code: AGY_TURN_ERROR.ABORTED, message: 'Antigravity ACP 自动重试已取消' } } }
+      try {
+        await withAbort(
+          new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, delay)
+            timer.unref?.()
+          }),
+          options.signal,
+        )
+      } catch {
+        yield {
+          type: 'finish',
+          reason: {
+            kind: 'aborted',
+            failure: { code: AGY_TURN_ERROR.ABORTED, message: 'Antigravity ACP 自动重试已取消' },
+          },
+        }
         return
       }
       if (this.#disposed || link.closed) break
       replyOnly ||= this.#bridge.hasPendingForOwner(turn.bridgeOwner)
       const settings = this.#options.readSettings()
-      const active = this.#createActiveTurn({ lockKey, chatKey: reusableSessionKey(options), bridgeOwner: turn.bridgeOwner,
-        link, sessionId: turn.sessionId, live, options, settings, account,
+      const active = this.#createActiveTurn({
+        lockKey,
+        chatKey: reusableSessionKey(options),
+        bridgeOwner: turn.bridgeOwner,
+        link,
+        sessionId: turn.sessionId,
+        live,
+        options,
+        settings,
+        account,
         // [antigravity-acp team 2026-12-14 -06:00] 仅在存在尚未结算的工具调用、挂起桥请求或本步已有工具/权限活动时
         // 开启 `recoveryReplyOnly`（`AGY_RECOVERY_DISPATCH_REFUSED`）。前序步骤所有工具调用都已由 DSH 执行并回填
         // `role: 'tool'` 结果、且失败步自身零输出零工具活动时，下一步发起的新工具调用属于正常后继操作而非未知重放，
         // 放行进入常规 DSH 审批与执行链，避免无故中断多步任务。验证：临时 `.local` 四场景回归探针。
         recoveryReplyOnly: replyOnly,
-        reused: true, configChanged: false, reusePrefixBaseline: true })
+        reused: true,
+        configChanged: false,
+        reusePrefixBaseline: true,
+      })
       const content = buildTransientRetryPrompt(afterTools, replyOnly)
       const retryEmitted: ContentBlock[] = []
       let retryAgain = false
@@ -1813,8 +2208,12 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
             retryEmitted.push(structuredClone(chunk.block))
           }
           if (chunk.type === 'finish') {
-            const retryable = chunk.reason.kind === 'error' && active.turn.retryableUpstreamFailure
-              && !active.turn.hasEmittedChunks && active.turn.promptSettled && delay !== 8_000
+            const retryable =
+              chunk.reason.kind === 'error' &&
+              active.turn.retryableUpstreamFailure &&
+              !active.turn.hasEmittedChunks &&
+              active.turn.promptSettled &&
+              delay !== 8_000
             if (retryable) {
               retryAgain = true
               lastFailedFinish = chunk
@@ -1828,35 +2227,55 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
               const outcome = classifyTurnOutcome(chunk.reason.kind, active.turn.promptSettled, {
                 reused: true,
                 consecutiveErrors: live.consecutiveErrors,
-                retryableBeforeDispatch: !afterTools && !replyOnly && !active.turn.stepHadToolActivity && !active.turn.hasEmittedChunks
-                  && chunk.reason.kind === 'error' && chunk.reason.failure.code === 'RATE_LIMIT',
+                retryableBeforeDispatch:
+                  !afterTools &&
+                  !replyOnly &&
+                  !active.turn.stepHadToolActivity &&
+                  !active.turn.hasEmittedChunks &&
+                  chunk.reason.kind === 'error' &&
+                  chunk.reason.failure.code === 'RATE_LIMIT',
               })
               if (chunk.reason.kind === 'error' && outcome === 'cancelled') {
                 live.consecutiveErrors = (live.consecutiveErrors ?? 0) + 1
                 if (input.reused && !replyOnly) this.#rememberNotice(live, active.turn, options)
               }
-              this.#coordinator.advance(live, options, retryEmitted, active.turn.promptSettled, outcome, { allowFreshRetry: true })
+              this.#coordinator.advance(live, options, retryEmitted, active.turn.promptSettled, outcome, {
+                allowFreshRetry: true,
+              })
               active.checkpointDirty = false
             }
           }
           yield chunk
         }
       } finally {
-        if (!sawFinish && !retryAgain && !active.turn.terminated && (!active.turn.promptSettled || active.turn.quotaProbePending)) {
+        if (
+          !sawFinish &&
+          !retryAgain &&
+          !active.turn.terminated &&
+          (!active.turn.promptSettled || active.turn.quotaProbePending)
+        ) {
           active.turn.abort('消费者提前关闭流，取消未完成的重试回合')
         }
-        if (!sawFinish && !retryAgain && live && active.checkpointDirty && this.#coordinator.getLive(live.key) === live) {
+        if (
+          !sawFinish &&
+          !retryAgain &&
+          live &&
+          active.checkpointDirty &&
+          this.#coordinator.getLive(live.key) === live
+        ) {
           this.#coordinator.drop(live.key, false)
           if (active.turn.promptSettled) void this.#lifecycle.closeSessionQuietly(link, turn.sessionId)
         }
-        if (active.turn.promptSettled || active.turn.terminated || retryAgain) this.#registry.cleanupActive(lockKey, active)
+        if (active.turn.promptSettled || active.turn.terminated || retryAgain)
+          this.#registry.cleanupActive(lockKey, active)
         this.#registry.releaseLinkStream(link)
       }
       if (!retryAgain) return
     }
     this.#bridge.invalidateScope(turn.bridgeOwner, '重试前链路已关闭')
     void this.#lifecycle.closeSessionQuietly(link, turn.sessionId)
-    if (live) this.#coordinator.advance(live, options, [], true, 'failed', { allowFreshRetry: !afterTools && !replyOnly })
+    if (live)
+      this.#coordinator.advance(live, options, [], true, 'failed', { allowFreshRetry: !afterTools && !replyOnly })
     yield lastFailedFinish
   }
 
@@ -1918,12 +2337,24 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
   // before reclaiming the link, rather than invalidating an unrelated idle conversation.
   // Coordinator lookup is independently exercised; full link cleanup is not yet tested.
   #hasSiblingSession(link: AgentLink, sessionId: string): boolean {
-    return this.#registry.hasOtherActiveTurnsOnLink(link, sessionId)
-      || this.#coordinator.hasOtherLiveSessionsOnLink(link, sessionId)
+    return (
+      this.#registry.hasOtherActiveTurnsOnLink(link, sessionId) ||
+      this.#coordinator.hasOtherLiveSessionsOnLink(link, sessionId)
+    )
   }
 
   #resolveCwd(dshSessionId?: string): string {
     return this.#options.resolveSessionCwd?.(dshSessionId)?.trim() || this.#cwd
+  }
+
+  #imageOrigin(options: GenerateOptions) {
+    const id = options.sessionId
+    return {
+      sessionId: id,
+      sessionImageCalls: imageCallIds(options.messages),
+      isIssuedSessionImage: (ref: Parameters<ImageReader>[0]) =>
+        !!id && this.#options.isIssuedSessionImage?.(id, ref) === true,
+    }
   }
 
   #imageOptions(signal?: AbortSignal, link?: AgentLink): ImageContentOptions {
@@ -1954,11 +2385,13 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     handoffImages?: ImageContentOptions,
   ): ImageContentOptions {
     const localCanRead = Boolean(this.#options.readImage) && (this.#options.canReadImages?.() ?? false)
-    const handoffCanRead = Boolean(handoffImages?.readImage)
-      && (handoffImages?.hostCanRead ?? handoffImages?.supported ?? false)
+    const handoffCanRead =
+      Boolean(handoffImages?.readImage) && (handoffImages?.hostCanRead ?? handoffImages?.supported ?? false)
     const readImage = handoffCanRead
       ? handoffImages!.readImage
-      : (localCanRead ? this.#options.readImage : (handoffImages?.readImage ?? this.#options.readImage))
+      : localCanRead
+        ? this.#options.readImage
+        : (handoffImages?.readImage ?? this.#options.readImage)
     const hostCanRead = handoffCanRead || localCanRead
     const linkSupported = link
       ? link.initializeResponse?.agentCapabilities?.promptCapabilities?.image === true
@@ -2125,9 +2558,7 @@ function leadingAssistantOutputMatches(
     blocks.push(...messages[end]!.content)
     end += 1
   }
-  return outputHash(blocks) === expectedOutputHash
-    ? { matched: true, assistantStart: cursor }
-    : { matched: false }
+  return outputHash(blocks) === expectedOutputHash ? { matched: true, assistantStart: cursor } : { matched: false }
 }
 
 function findMatchingAssistantSegmentFromEnd(
@@ -2235,10 +2666,11 @@ function verifyParkedTurnHandoff(
 
   const afterLastAssistant = scope.slice(lastAssistantIndex + 1)
   const hasTaskInput = afterLastAssistant.some((message) => isUserTaskInput(message) || isActionableTurnWakeup(message))
-  const allParkedSettled = !resolved.fromCompactionCheckpoint
-    && requiredParkedIds.size > 0
-    && settledParkedIds.size === requiredParkedIds.size
-    && pendingInScope.size === 0
+  const allParkedSettled =
+    !resolved.fromCompactionCheckpoint &&
+    requiredParkedIds.size > 0 &&
+    settledParkedIds.size === requiredParkedIds.size &&
+    pendingInScope.size === 0
 
   if (!allParkedSettled && !hasTaskInput) {
     return { ok: false }

@@ -420,7 +420,12 @@ export class AcpRuntimeManager implements AsyncDisposable {
     this.#disposed = true
     if (this.#disposePromise) {
       await this.#disposePromise
-      if (this.#inflights.size === 0 && this.#links.size === 0 && this.#retired.size === 0 && this.#recycling.size === 0) {
+      if (
+        this.#inflights.size === 0 &&
+        this.#links.size === 0 &&
+        this.#retired.size === 0 &&
+        this.#recycling.size === 0
+      ) {
         return
       }
     }
@@ -462,7 +467,12 @@ export class AcpRuntimeManager implements AsyncDisposable {
       if (pending.length > 0) {
         await Promise.allSettled(pending)
       }
-      if (this.#inflights.size === 0 && this.#links.size === 0 && this.#retired.size === 0 && this.#recycling.size === 0) {
+      if (
+        this.#inflights.size === 0 &&
+        this.#links.size === 0 &&
+        this.#retired.size === 0 &&
+        this.#recycling.size === 0
+      ) {
         return
       }
     }

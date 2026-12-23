@@ -111,8 +111,8 @@ export function assertRequestedAccountReady(account: ResolvedAccount): void {
   if (!account.dir) return
   if (hasVerifiedIsolatedSignIn(account.dir)) return
   throw new LlmError(
-    `Google 账号「${account.alias}」的隔离目录尚未完成官方登录或隔离校验未通过，`
-    + `请先在「模型账号」页重新登录该账号后再试（目录：${account.dir}）`,
+    `Google 账号「${account.alias}」的隔离目录尚未完成官方登录或隔离校验未通过，` +
+      `请先在「模型账号」页重新登录该账号后再试（目录：${account.dir}）`,
     REQUEST_ACCOUNT_ERROR.AUTH,
   )
 }

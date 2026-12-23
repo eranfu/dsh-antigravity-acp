@@ -12,7 +12,7 @@ import { homedir, tmpdir } from 'node:os'
 import { Context } from '@deepseek-ai/cordis'
 import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type {} from '@deepseek-ai/dsh-llm'
-import { HarnessError, LlmError } from '@deepseek-ai/dsh-llm'
+import { HarnessError, isAgentLoopRequest, LlmError } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-subprocess'
 import { createAgyAuthDriver } from './accounts/agy-auth-driver.js'
@@ -34,9 +34,11 @@ import { createLiveProxiedFetch, resolveHttpsProxy } from './runtime/proxy.js'
 import { redactSensitiveText } from './runtime/redact.js'
 import { AGY_PROVIDER_ID, AntigravityAcpAdapter } from './session/adapter.js'
 import { CatalogStore } from './session/catalog-store.js'
-import { clearReloadState, currentUpgrade, reloadState } from './session/reload-handoff.js'
 import type { RetiredAdapter } from './session/reload-handoff.js'
+import { clearReloadState, currentUpgrade, reloadState } from './session/reload-handoff.js'
+import { bindImageStep, type LiveSession, localHostFailure, sessionImageCaption } from './session/replay-access.js'
 import { createFileSessionStore, readSessionMap } from './session/session-store.js'
+import type { AllowedImageMediaType, SessionPersistenceStatLike, ValidatedImageTuple } from './session/transcript.js'
 import {
   ALLOWED_IMAGE_MEDIA_TYPES,
   collectAdmittedSessionImageTuples,
@@ -47,11 +49,6 @@ import {
   resolveSpillImageLocators,
   validateImageTuple,
   verifySessionArchiveLineage,
-} from './session/transcript.js'
-import type {
-  AllowedImageMediaType,
-  SessionPersistenceStatLike,
-  ValidatedImageTuple,
 } from './session/transcript.js'
 import type { AntigravityPluginConfig } from './settings.js'
 import { liveHostConfig } from './settings.js'
@@ -73,11 +70,85 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   const config = liveHostConfig(rawConfig)
   const cacheDir = resolveCacheDir()
 
+  let attachmentStore: AttachmentStore | undefined
+  let spillStore: HostSpillStore | undefined
+  // [antigravity-acp 2026-12-24 +08:00] A late save failure can outlive a
+  // mount with spaces. Retain its redaction root, not its store or files;
+  // exercise the logger with unmount immediately before rejection.
+  const redactionRoots = new Set<string>()
+  function rememberRoot(store: unknown) {
+    if (!store || typeof store !== 'object') return
+    const root = Reflect.get(store, 'root')
+    if (typeof root === 'string' && root.length >= 2) redactionRoots.add(root)
+  }
+
+  function escapeRegExp(literal: string): string {
+    return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  }
+
+  function scrubHostPathText(message: string): string {
+    let safeHome = ''
+    let safeTmp = ''
+    try {
+      safeHome = homedir()
+    } catch {
+      /* ignore */
+    }
+    try {
+      safeTmp = tmpdir()
+    } catch {
+      /* ignore */
+    }
+    const rawRoots = [
+      ...redactionRoots,
+      spillStore?.root,
+      (attachmentStore as { root?: string } | undefined)?.root,
+      process.env.DSH_HOME,
+      process.env.HOME,
+      process.env.USERPROFILE,
+      process.env.TMPDIR,
+      process.env.TEMP,
+      process.env.TMP,
+      safeHome,
+      safeTmp,
+    ]
+    const rootVariants = new Set<string>()
+    for (const candidate of rawRoots) {
+      if (typeof candidate !== 'string') continue
+      const trimmed = candidate.trim().replace(/[\\/]+$/, '')
+      if (trimmed.length < 2) continue
+      rootVariants.add(trimmed)
+      rootVariants.add(trimmed.replace(/\\/g, '/'))
+      rootVariants.add(trimmed.replace(/\//g, '\\'))
+    }
+    const sortedRoots = [...rootVariants].sort((a, b) => b.length - a.length)
+
+    // Remove quoted paths before replacing a known prefix: a service can
+    // report its parent or a child with spaces, not just its configured root.
+    let scrubbed = message.replace(/(['"`])(?:file:\/\/\/|\/|[a-z]:[\\/]|\\\\)(?:(?!\1)[^\r\n])*\1/gi, '$1<path>$1')
+    for (const root of sortedRoots) {
+      const flags = /^(?:[a-z]:|[\\/]{2})/i.test(root) ? 'gi' : 'g'
+      const re = new RegExp(`${escapeRegExp(root)}(?:[\\\\/][^\\s'"\`:;, )\\]}]*)?`, flags)
+      scrubbed = scrubbed.replace(re, '<path>')
+    }
+    scrubbed = scrubbed
+      .replace(/file:\/\/\/[^\s'"`:;,)\]}]+/gi, '<path>')
+      .replace(/\\\\[A-Za-z0-9._$-]+\\[A-Za-z0-9._$-]+(?:\\[^\s'"`;,)\]}]*)?/g, '<path>')
+      .replace(/\b[A-Za-z]:[\\/][^\s'"`;,)\]}]*/g, '<path>')
+      .replace(
+        /(?<![A-Za-z0-9._~:/-])\/(?:Users|home|var|private|tmp|opt|etc|Volumes|Applications|System|Library|mnt|srv|root|proc|dev|run)(?:\/[^\s'"`:;,)\]}]*)?/g,
+        '<path>',
+      )
+      .replace(/(?<![A-Za-z0-9._~:/-])\/[A-Za-z0-9._~-]+(?:\/[^\s'"`:;,)\]}]+)+/g, '<path>')
+
+    return scrubbed
+  }
+
   const log = {
     info: (message: string) => ctx.logger?.info?.(message),
     warn: (message: string, error?: unknown) => {
       const detail = error ? `: ${error instanceof Error ? error.message : String(error)}` : ''
-      ctx.logger?.warn?.(redactSensitiveText(`${message}${detail}`))
+      ctx.logger?.warn?.(redactSensitiveText(scrubHostPathText(`${message}${detail}`)))
     },
   }
 
@@ -119,9 +190,10 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       const registry = ctx.get('llm') as { listProviders?(): Array<{ id?: unknown }> } | undefined
       const providers = registry?.listProviders?.()
       if (!Array.isArray(providers)) return false
-      return providers.some((entry) => typeof entry?.id === 'string'
-        && entry.id !== AGY_PROVIDER_ID
-        && ACCOUNT_PROVIDER_PATTERN.test(entry.id))
+      return providers.some(
+        (entry) =>
+          typeof entry?.id === 'string' && entry.id !== AGY_PROVIDER_ID && ACCOUNT_PROVIDER_PATTERN.test(entry.id),
+      )
     } catch {
       return false
     }
@@ -165,6 +237,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   })
 
   interface HostSpillStore {
+    root?: string
     saveText(input: {
       owner: { sessionId: string }
       source:
@@ -175,10 +248,10 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     }): Promise<{ locator: string; bytes?: number; retrievalHint?: string }>
   }
 
-  let attachmentStore: AttachmentStore | undefined
-  let spillStore: HostSpillStore | undefined
   let retiredForDrain = false
+  let unloaded = false
   let ownSessionImageToolDef: unknown
+  const issuedSessionImages = new Map<string, Map<string, { session: LiveSession; definition: unknown }>>()
 
   // [dsh-bundle-antigravity-acp 2026-12-15 -06:00] 现象：长回合跨在线热更新继续在 `reload.retired` 退休实例上
   // 续轮时，首次读取图片（如 PTC `read_image` 产出的步间图像块或工具结果图像）抛出 `AGY_IMAGE_UNAVAILABLE`，
@@ -189,13 +262,11 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   // 且仅当旧实例处于 `retiredForDrain` 排空期时回退查询存活的 `reloadRoot.get?.('attachments')`（若宿主确实未挂载
   // 附件服务仍返回 `undefined`，保持 fail-closed）。验证：`.local` 跨热更新退休续轮读图回归探针与 `npm run check`。
   const resolveHostService = <T>(serviceName: string): T | undefined =>
-    ((ctx as unknown as { get?(name: string): T | undefined }).get?.(serviceName))
-    ?? (retiredForDrain
-      ? (reloadRoot as unknown as { get?(name: string): T | undefined }).get?.(serviceName)
-      : undefined)
+    (ctx as unknown as { get?(name: string): T | undefined }).get?.(serviceName) ??
+    (retiredForDrain ? (reloadRoot as unknown as { get?(name: string): T | undefined }).get?.(serviceName) : undefined)
 
-  const resolveAttachmentStore = (): AttachmentStore | undefined => attachmentStore
-    ?? resolveHostService<AttachmentStore>('attachments')
+  const resolveAttachmentStore = (): AttachmentStore | undefined =>
+    attachmentStore ?? resolveHostService<AttachmentStore>('attachments')
 
   // [dsh-bundle-antigravity-acp 2026-12-15 -06:00] 现象：冷重放 150 KB 裁剪时被裁早期对话与中等工具输出
   // 无处按需回查，而直接暴露宿主 `.jsonl` 会绕过归档隔离且撞上超大原始负载，放宽 `agy` 原生 `read_file` hook 又会破坏沙箱与审计。
@@ -206,7 +277,8 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   // 验证：`.local` 临时回归验证 `workspace-write` 下 `LocalSpillStore` 单次 DSH `read` 读取、幂等命中与 `releaseConversation` 清理。
   const hostSpillCache = createColdReplaySpillCache(async ({ sessionId, content, suggestedName }) => {
     const store = spillStore ?? (ctx.get?.('spillStore') as HostSpillStore | undefined)
-    if (!store || !sessionId) return undefined
+    if (!store || !sessionId || unloaded) return undefined
+    rememberRoot(store)
     return store.saveText({
       owner: { sessionId },
       source: {
@@ -218,6 +290,40 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       content,
     })
   })
+  const getSession = (id: string) =>
+    resolveHostService<{ get(id: string): LiveSession | undefined }>('sessions')?.get(id)
+  const local = (session: unknown) => localHostFailure(resolveHostService('workingDirectory'), session)
+  const requireLocal = (session: unknown, exec?: { host?: unknown; parent?: { host?: unknown } }) => {
+    const code = exec?.host !== undefined || exec?.parent?.host !== undefined ? 'HOST_UNSUPPORTED' : local(session)
+    if (code) throw new HarnessError('Local execution host required', code)
+  }
+  const guardRead = async (sessionId: string, session: LiveSession | undefined, signal?: AbortSignal) => {
+    if (
+      !session ||
+      !sessionId ||
+      /^\s|\s$/.test(sessionId) ||
+      session.header?.id !== sessionId ||
+      getSession(sessionId) !== session
+    ) {
+      throw new HarnessError('Live calling session required', 'TOOL_CONTEXT_UNAVAILABLE')
+    }
+    requireLocal(session)
+    const lineage = await verifySessionArchiveLineage({
+      sessionId,
+      liveSession: session,
+      sessionsService: { get: getSession },
+      signal,
+      getWorkspaceRegistry: () => resolveHostService('workspaceRegistry'),
+      getSessionPersistence: () => resolveHostService<SessionPersistenceStatLike>('sessionPersistence'),
+    })
+    return () => {
+      signal?.throwIfAborted()
+      if (unloaded || adapterRef?.disposed) throw new HarnessError('Adapter unavailable', 'TOOL_CONTEXT_UNAVAILABLE')
+      if (lineage.archived || lineage.recheck()) throw new HarnessError('Session unavailable', 'SESSION_ARCHIVED')
+      requireLocal(session)
+    }
+  }
+  const declared = bindImageStep(ctx, getSession, AGY_PROVIDER_ID, scrubHostPathText, isAgentLoopRequest)
 
   const catalog = new CatalogStore({
     cacheDir,
@@ -324,12 +430,52 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       enableNativeImageGeneration: config.enableNativeImageGeneration,
     }),
     canReadImages: () => resolveAttachmentStore() !== undefined,
-    readImage: (ref, signal) => {
+    // [antigravity-acp 2026-12-24 +08:00] Ordinary images must still drain via
+    // the live root during reload. Tool pixels require the original session
+    // and issuing definition through encoding and handoff, not just at execution.
+    // Probed retired readers and revocation during the second attachment read.
+    readImage: async (ref, signal, meta) => {
+      const fromTool = meta?.fromSessionImageTool === true
+      const available = () => !(unloaded && (fromTool || !retiredForDrain)) && !adapterRef?.disposed
+      if (!available()) throw new HarnessError('Adapter unavailable', 'TOOL_CONTEXT_UNAVAILABLE')
       const store = resolveAttachmentStore()
-      if (!store) {
+      if (!store)
         throw LlmError.fromFailure({ message: '宿主附件服务不可用，无法读取图片', code: 'AGY_IMAGE_UNAVAILABLE' })
+      const id = meta?.sessionId
+      const session = fromTool && id ? getSession(id) : undefined
+      const definition = ownSessionImageToolDef
+      const tuple = fromTool ? validateImageTuple(ref) : undefined
+      const key = tuple && formatImageTupleKey(tuple)
+      const gate = fromTool ? await guardRead(id ?? '', session, signal) : undefined
+      const check = () => {
+        signal?.throwIfAborted()
+        if (!available() || (fromTool && resolveAttachmentStore() !== store))
+          throw new HarnessError('Attachment service unavailable', 'TOOL_CONTEXT_UNAVAILABLE')
+        if (!fromTool) return
+        gate?.()
+        const issued = id && key && issuedSessionImages.get(id)?.get(key)
+        if (
+          !definition ||
+          definition !== ownSessionImageToolDef ||
+          !session ||
+          !issued ||
+          issued.session !== session ||
+          issued.definition !== definition
+        )
+          throw new HarnessError('Session image unavailable', 'TOOL_CONTEXT_UNAVAILABLE')
+        if (!key || !collectAdmittedSessionImageTuples(session).has(key))
+          throw new HarnessError('Session image no longer available', 'ATTACHMENT_NOT_IN_SESSION')
       }
-      return store.readImage(ref, signal)
+      check()
+      const image = await store.readImage(ref, signal)
+      check()
+      if (fromTool) {
+        const actual = validateImageTuple(image.ref)
+        if (!actual || formatImageTupleKey(actual) !== key || image.data.byteLength !== ref.bytes)
+          throw new HarnessError('Session image changed', 'ATTACHMENT_CORRUPT')
+        meta?.checks?.add(check)
+      }
+      return image
     },
     spillText: hostSpillCache.spillText,
     resolveImageLocators: (input) =>
@@ -343,82 +489,26 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
         },
         input,
       ),
-    canInvokeSessionImageTool: ({ tools, sessionId: dshSessionId }) => {
-      try {
-        const ownDef = ownSessionImageToolDef
-        if (typeof ownDef !== 'object' || ownDef === null) {
-          return false
-        }
-        if (typeof dshSessionId !== 'string' || dshSessionId.length === 0 || /^\s|\s$/.test(dshSessionId)) {
-          return false
-        }
-        const toolsSvc = resolveHostService<{
-          registrations?: { get?(name: string, scope: unknown): unknown }
-          get?(name: string, scope: unknown): unknown
-        }>('tools')
-        const agentsSvc = resolveHostService<{ get?(id: string): unknown }>('agents')
-        if (
-          !toolsSvc
-          || typeof toolsSvc.get !== 'function'
-          || typeof toolsSvc.registrations?.get !== 'function'
-          || !agentsSvc
-          || typeof agentsSvc.get !== 'function'
-        ) {
-          return false
-        }
-        const agent = agentsSvc.get(dshSessionId)
-        if (typeof agent !== 'object' || agent === null) {
-          return false
-        }
-        if (toolsSvc.registrations.get(READ_SESSION_IMAGE_TOOL_NAME, agent) !== ownDef) {
-          return false
-        }
-        if (!Array.isArray(tools)) {
-          return false
-        }
-        // DSH `0.3.0-rc.4` `LlmAdapter.stream(options: GenerateOptions)` 不携带 `ToolStep`；
-        // 此处按目标会话 `Agent` 作用域核验自有 `ToolDefinition` 引用身份，单步 `ToolStep` 裁剪仍由 `PtcToolRegistry.binding()` 在调用期 fail-closed 拦截。
-        if (tools.some((tool) => tool?.name === READ_SESSION_IMAGE_TOOL_NAME)) {
-          const directEntry = toolsSvc.get(READ_SESSION_IMAGE_TOOL_NAME, agent)
-          const visited = new Set<unknown>()
-          for (
-            let cur: unknown = directEntry;
-            typeof cur === 'object' && cur !== null;
-            cur = (cur as { origin?: unknown }).origin
-          ) {
-            if (cur === ownDef) return true
-            if (visited.has(cur)) return false
-            visited.add(cur)
-          }
-          return false
-        }
-        if (tools.some((tool) => tool?.name === 'run_code')) {
-          const runCodeEntry = toolsSvc.get('run_code', agent)
-          const visited = new Set<unknown>()
-          for (
-            let cur: unknown = runCodeEntry;
-            typeof cur === 'object' && cur !== null;
-            cur = (cur as { origin?: unknown }).origin
-          ) {
-            if (visited.has(cur)) return false
-            visited.add(cur)
-            const offersSym = Object.getOwnPropertySymbols(cur).find(
-              (sym) => sym.description === 'PTC SDK binding lookup',
-            )
-            if (offersSym !== undefined) {
-              const offersFn = (cur as Record<symbol, unknown>)[offersSym]
-              return typeof offersFn === 'function' && offersFn.call(cur, ownDef, agent) === true
-            }
-          }
-        }
-        return false
-      } catch {
-        return false
-      }
+    canInvokeSessionImageTool: ({ tools, sessionId, signal }) =>
+      Boolean(
+        sessionId &&
+          !unloaded &&
+          tools.some((t) => t.name === READ_SESSION_IMAGE_TOOL_NAME) &&
+          declared(sessionId, signal, ownSessionImageToolDef),
+      ),
+    isIssuedSessionImage: (id, ref) => {
+      const tuple = validateImageTuple(ref)
+      return !!tuple && issuedSessionImages.get(id)?.has(formatImageTupleKey(tuple)) === true
     },
-    onReleaseSpillCache: (dshSessionId) => {
-      if (dshSessionId !== undefined) hostSpillCache.deleteSession(dshSessionId)
-      else hostSpillCache.clear()
+    scrubImageError: scrubHostPathText,
+    onReleaseSpillCache: (id) => {
+      if (id !== undefined) {
+        hostSpillCache.deleteSession(id)
+        issuedSessionImages.delete(id)
+      } else {
+        hostSpillCache.clear()
+        issuedSessionImages.clear()
+      }
     },
     log,
   })
@@ -427,6 +517,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   // 弱依赖附件服务：动态感知图像输入能力。
   ctx.inject(['attachments'], (scope) => {
     const store = scope.attachments
+    rememberRoot(store)
     attachmentStore = store
     notifyCatalogChanged()
     scope.effect(() => () => {
@@ -439,8 +530,10 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
 
   // 弱依赖私有落盘服务：用于冷重放被裁历史与中等工具输出的 `0700` 会话私有落盘。
   ctx.inject(['spillStore'], (scope) => {
-    const store = (scope as unknown as { spillStore?: HostSpillStore }).spillStore
-      ?? (scope.get?.('spillStore') as HostSpillStore | undefined)
+    const store =
+      (scope as unknown as { spillStore?: HostSpillStore }).spillStore ??
+      (scope.get?.('spillStore') as HostSpillStore | undefined)
+    rememberRoot(store)
     spillStore = store
     scope.effect(() => () => {
       if (spillStore === store) {
@@ -479,6 +572,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   // 宿主卸载内存活会话（含进程关闭/重启与 live → cold 切换）时仅释放内存句柄、MCP 作用域与
   // ACP 进程侧活跃会话，保留 sessions.json 持久化映射以便重新打开或重启后 session/resume。
   ctx.on('session/disposed', (session) => {
+    issuedSessionImages.delete(String(session.id))
     try {
       adapter.releaseConversation(String(session.id))
     } catch (error) {
@@ -540,7 +634,10 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     const settings = settingsCtx.get('settings') as {
       configure: (opts: { auto: boolean }, fiber: unknown) => () => void
     }
-    settingsCtx.effect(() => settings.configure({ auto: false }, ctx.fiber), 'antigravity-acp: disable automatic settings card')
+    settingsCtx.effect(
+      () => settings.configure({ auto: false }, ctx.fiber),
+      'antigravity-acp: disable automatic settings card',
+    )
   })
 
   // [dsh-bundle-antigravity-acp 2026-12-23 +08:00] 现象：宿主 `read_image(file_path)` 始终在 `<path>`、`PtcImage.path`
@@ -558,7 +655,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     const values: Record<string, unknown> = {}
     for (const key of SESSION_IMAGE_REQUIRED_KEYS) {
       const desc = Object.getOwnPropertyDescriptor(args, key)
-      if (!desc || desc.enumerable !== true || !('value' in desc)) {
+      if (desc?.enumerable !== true || !('value' in desc)) {
         return undefined
       }
       values[key] = desc.value
@@ -570,65 +667,6 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       width: values.width,
       height: values.height,
     })
-  }
-
-  const escapeRegExp = (literal: string): string => literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-
-  const scrubHostPathText = (message: string): string => {
-    let safeHome = ''
-    let safeTmp = ''
-    try { safeHome = homedir() } catch { /* ignore */ }
-    try { safeTmp = tmpdir() } catch { /* ignore */ }
-    const rawRoots = [
-      process.env.DSH_HOME,
-      process.env.HOME,
-      process.env.USERPROFILE,
-      process.env.TMPDIR,
-      process.env.TEMP,
-      process.env.TMP,
-      safeHome,
-      safeTmp,
-    ]
-    const rootVariants = new Set<string>()
-    for (const candidate of rawRoots) {
-      if (typeof candidate !== 'string') continue
-      const trimmed = candidate.trim().replace(/[\\/]+$/, '')
-      if (trimmed.length < 2) continue
-      rootVariants.add(trimmed)
-      rootVariants.add(trimmed.replace(/\\/g, '/'))
-      rootVariants.add(trimmed.replace(/\//g, '\\'))
-    }
-    const sortedRoots = [...rootVariants].sort((a, b) => b.length - a.length)
-
-    let scrubbed = message.replace(/file:\/\/\/[^\s'"`:;,)\]}]+/gi, '<path>')
-    for (const root of sortedRoots) {
-      const re = new RegExp(`${escapeRegExp(root)}(?:[\\\\/][^\\s'"\`:;, )\\]}]*)?`, 'g')
-      scrubbed = scrubbed.replace(re, '<path>')
-    }
-    scrubbed = scrubbed
-      .replace(/\\\\[A-Za-z0-9._$-]+\\[A-Za-z0-9._$-]+(?:\\[^\s'"`;,)\]}]*)?/g, '<path>')
-      .replace(/\b[A-Za-z]:[\\/][^\s'"`;,)\]}]*/g, '<path>')
-      .replace(/(?<![A-Za-z0-9._~:/-])\/(?:Users|home|var|private|tmp|opt|etc|Volumes|Applications|System|Library|mnt|srv|root|proc|dev|run)(?:\/[^\s'"`:;,)\]}]*)?/g, '<path>')
-      .replace(/(?<![A-Za-z0-9._~:/-])\/[A-Za-z0-9._~-]+(?:\/[^\s'"`:;,)\]}]+)+/g, '<path>')
-    return scrubbed
-  }
-
-  const scrubHostPathsInError = (error: unknown, fallbackCode: string): Error => {
-    if (error instanceof Error) {
-      const scrubbed = scrubHostPathText(error.message)
-      if (scrubbed === error.message) {
-        return error
-      }
-      const rawCode = (error as { code?: unknown }).code
-      const code = typeof rawCode === 'string' && rawCode.length > 0 ? rawCode : fallbackCode
-      const cleaned = new HarnessError(scrubbed, code)
-      if (typeof error.name === 'string' && error.name.length > 0) {
-        cleaned.name = error.name
-      }
-      return cleaned
-    }
-    const text = scrubHostPathText(String(error))
-    return new HarnessError(text, fallbackCode)
   }
 
   ctx.plugin({
@@ -725,7 +763,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
           ) => [
             {
               type: 'text' as const,
-              text: `<attachment>${value.image.attachmentId}</attachment>\n<type>image</type>\n<content>\n${value.image.mediaType} image, ${value.image.width}x${value.image.height} px, ${value.image.bytes} bytes\n</content>`,
+              text: sessionImageCaption(value.image),
             },
             {
               type: 'image' as const,
@@ -751,10 +789,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
         ) {
           exec?.signal?.throwIfAborted()
           if (exec?.host !== undefined || exec?.parent?.host !== undefined) {
-            throw new HarnessError(
-              'cannot read session image on a non-local execution host',
-              'HOST_UNSUPPORTED',
-            )
+            throw new HarnessError('cannot read session image on a non-local execution host', 'HOST_UNSUPPORTED')
           }
           const requestedTuple = parseStrictSessionImageArgs(args)
           if (!requestedTuple) {
@@ -768,12 +803,12 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
           const sessionId = session?.header?.id
           const sessionsService = getOptionalService<{ get?(id: string): unknown }>('sessions')
           if (
-            !session
-            || typeof sessionId !== 'string'
-            || sessionId.length === 0
-            || /^\s|\s$/.test(sessionId)
-            || typeof sessionsService?.get !== 'function'
-            || sessionsService.get(sessionId) !== session
+            !session ||
+            typeof sessionId !== 'string' ||
+            sessionId.length === 0 ||
+            /^\s|\s$/.test(sessionId) ||
+            typeof sessionsService?.get !== 'function' ||
+            sessionsService.get(sessionId) !== session
           ) {
             throw new HarnessError(
               'cannot read session image: live calling session could not be verified',
@@ -782,22 +817,15 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
           }
 
           const assertLocalSessionHost = (): void => {
-            const workingDirectory = getOptionalService<{ host?(s: unknown): unknown }>('workingDirectory')
-            let selectedHost: unknown
-            try {
-              selectedHost = workingDirectory?.host?.(session)
-            } catch {
-              throw new HarnessError(
-                'cannot read session image on a non-local execution host',
-                'HOST_UNSUPPORTED',
-              )
+            if (
+              ownSessionImageToolDef !== definition ||
+              unloaded ||
+              adapterRef?.disposed ||
+              getSession(sessionId) !== session
+            ) {
+              throw new HarnessError('Session image tool unavailable', 'TOOL_CONTEXT_UNAVAILABLE')
             }
-            if (selectedHost !== undefined && selectedHost !== null) {
-              throw new HarnessError(
-                'cannot read session image on a non-local execution host',
-                'HOST_UNSUPPORTED',
-              )
-            }
+            requireLocal(session, exec)
           }
           assertLocalSessionHost()
 
@@ -840,28 +868,18 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
             ): Promise<{ inputModalities?: readonly unknown[] } | undefined>
           }>('llm')
           if (
-            typeof provider !== 'string'
-            || provider.length === 0
-            || typeof model !== 'string'
-            || model.length === 0
-            || typeof llm?.resolveModelInfo !== 'function'
+            typeof provider !== 'string' ||
+            provider.length === 0 ||
+            typeof model !== 'string' ||
+            model.length === 0 ||
+            typeof llm?.resolveModelInfo !== 'function'
           ) {
             throw new HarnessError(
               'cannot read session image: current model route could not be resolved',
               'TOOL_CONTEXT_UNAVAILABLE',
             )
           }
-          let info: { inputModalities?: readonly unknown[] } | undefined
-          try {
-            info = await llm.resolveModelInfo(provider, model, exec?.signal)
-          } catch (error) {
-            exec?.signal?.throwIfAborted()
-            if ((error as { code?: unknown } | undefined)?.code === 'SESSION_ARCHIVED' || archiveLineage.recheck()) {
-              throwSessionArchived()
-            }
-            assertLocalSessionHost()
-            throw scrubHostPathsInError(error, 'TOOL_CONTEXT_UNAVAILABLE')
-          }
+          const info = await llm.resolveModelInfo(provider, model, exec?.signal)
           exec?.signal?.throwIfAborted()
           if (archiveLineage.recheck()) {
             throwSessionArchived()
@@ -874,7 +892,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
             )
           }
 
-          const attachments = getOptionalService<AttachmentStore>('attachments') ?? resolveAttachmentStore()
+          const attachments = resolveAttachmentStore()
           if (!attachments || typeof attachments.readImage !== 'function') {
             throw new HarnessError(
               'cannot read session image: no attachment service is mounted',
@@ -886,24 +904,17 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
             throwSessionArchived()
           }
           assertLocalSessionHost()
-          if (!Array.isArray(attachments.imageLimits?.mediaTypes) || !attachments.imageLimits.mediaTypes.includes(admittedRef.mediaType)) {
+          if (
+            !Array.isArray(attachments.imageLimits?.mediaTypes) ||
+            !attachments.imageLimits.mediaTypes.includes(admittedRef.mediaType)
+          ) {
             throw new HarnessError(
               `cannot read session image: ${admittedRef.mediaType} images are not accepted by this deployment`,
               'IMAGE_UNSUPPORTED_FORMAT',
             )
           }
 
-          let stored: Awaited<ReturnType<AttachmentStore['readImage']>>
-          try {
-            stored = await attachments.readImage(admittedRef as unknown as ImageAttachmentRef, exec?.signal)
-          } catch (error) {
-            exec?.signal?.throwIfAborted()
-            if ((error as { code?: unknown } | undefined)?.code === 'SESSION_ARCHIVED' || archiveLineage.recheck()) {
-              throwSessionArchived()
-            }
-            assertLocalSessionHost()
-            throw scrubHostPathsInError(error, 'ATTACHMENT_READ_FAILED')
-          }
+          const stored = await attachments.readImage(admittedRef as unknown as ImageAttachmentRef, exec?.signal)
           exec?.signal?.throwIfAborted()
           if (archiveLineage.recheck()) {
             throwSessionArchived()
@@ -913,16 +924,25 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
           const verifiedCandidate = stored?.ref ?? (stored as unknown as { attachment?: unknown })?.attachment
           const verifiedTuple = validateImageTuple(verifiedCandidate)
           if (
-            !verifiedTuple
-            || formatImageTupleKey(verifiedTuple) !== requestedKey
-            || !(stored?.data instanceof Uint8Array)
-            || stored.data.byteLength !== admittedRef.bytes
+            !verifiedTuple ||
+            formatImageTupleKey(verifiedTuple) !== requestedKey ||
+            !(stored?.data instanceof Uint8Array) ||
+            stored.data.byteLength !== admittedRef.bytes
           ) {
             throw new HarnessError(
               'cannot read session image: stored attachment failed 5-tuple verification',
               'ATTACHMENT_CORRUPT',
             )
           }
+          if (
+            resolveAttachmentStore() !== attachments ||
+            !collectAdmittedSessionImageTuples(session).has(requestedKey)
+          ) {
+            throw new HarnessError('Session image no longer available', 'ATTACHMENT_NOT_IN_SESSION')
+          }
+          const issued = issuedSessionImages.get(sessionId) ?? new Map()
+          issued.set(requestedKey, { session, definition })
+          issuedSessionImages.set(sessionId, issued)
           return {
             image: {
               attachmentId: verifiedTuple.attachmentId,
@@ -953,133 +973,163 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     ephemeralCleaner.dispose()
     unsubAccountTiers()
     accountTierNames.clear()
-    try { await adapter.dispose() }
-    finally {
-      try { await runtime.dispose() }
-      finally {
-        try { await accounts.dispose() }
-        finally {
-          try { await sessionStore.close() }
-          finally { await pluginFetch.close() }
+    try {
+      await adapter.dispose()
+    } finally {
+      try {
+        await runtime.dispose()
+      } finally {
+        try {
+          await accounts.dispose()
+        } finally {
+          try {
+            await sessionStore.close()
+          } finally {
+            await pluginFetch.close()
+          }
         }
       }
     }
   }
   // Release the registration immediately. Cordis awaits the disposer before mounting
   // its replacement, so waiting here for a parked tool round would deadlock HMR.
-  ctx.effect(() => () => {
-    const upgrade = currentUpgrade(reload)
-    if (upgrade) reload.beginSwap(upgrade.done)
-    unregisterAdapter()
-    const clearWarnIfCurrent = () => {
-      if (reload.warn === warnStore) reload.warn = () => {}
-    }
-    const disposeNow = (closeRetired: boolean) => {
-      if (closeRetired) clearReloadState(reloadRoot, reload)
-      return Promise.allSettled([
-        dispose(),
-        ...(closeRetired ? [...reload.retired].map(old => old.close()) : []),
-      ]).then(results => {
-        for (const result of results) if (result.status === 'rejected') log.warn('antigravity-acp: 清理失败', result.reason)
-      }).finally(() => {
-        if (closeRetired) clearWarnIfCurrent()
-      })
-    }
-    const root = ctx[Context.root]
-    if (!upgrade || !adapter.busy || !root) {
-      return disposeNow(!upgrade)
-    }
-    let offEnd: (() => void) | undefined
-    let offDisposed: (() => void) | undefined
-    let offRoot: (() => Promise<void> | void) | undefined
-    let deadline: ReturnType<typeof setTimeout> | undefined
-    let closing: Promise<void> | undefined
-    let inFlightHandoffs = 0
-    // [dsh-bundle-antigravity-acp 2026-12-15 -06:00] 现象：热更新后退休实例启动了一颗固定 30 分钟
-    // 死线且永不随活跃续轮刷新，排空后也从不主动回收；多步长回合（Turn 155 Step 466，09:12:36Z+30m=09:42:36Z）
-    // 在途请求期间撞上死线被 `old.close() → adapter.dispose()` 硬切。选择：按活跃续轮刷新空闲死线，
-    // 在途流期间（`hasActiveStreams`）绝不强切而是延后重排，并在 `!adapter.busy` 时立即回收释放旧 fiber 与子进程。
-    // 验证：`.local/agy-hotreload-regression-261215.mjs`。
-    const idleTimeoutMs = () => config.promptTimeoutMs ?? 1_800_000
-    const drainIfIdle = () => {
-      if (!closing && inFlightHandoffs === 0 && !adapter.busy) {
-        void old.close()
+  ctx.effect(
+    () => () => {
+      unloaded = true
+      issuedSessionImages.clear()
+      const upgrade = currentUpgrade(reload)
+      if (upgrade) reload.beginSwap(upgrade.done)
+      unregisterAdapter()
+      const clearWarnIfCurrent = () => {
+        if (reload.warn === warnStore) reload.warn = () => {}
       }
-    }
-    const touchDeadline = () => {
-      if (closing) return
-      if (deadline !== undefined) clearTimeout(deadline)
-      deadline = setTimeout(() => {
-        deadline = undefined
+      const disposeNow = (closeRetired: boolean) => {
+        if (closeRetired) clearReloadState(reloadRoot, reload)
+        return Promise.allSettled([dispose(), ...(closeRetired ? [...reload.retired].map((old) => old.close()) : [])])
+          .then((results) => {
+            for (const result of results)
+              if (result.status === 'rejected') log.warn('antigravity-acp: 清理失败', result.reason)
+          })
+          .finally(() => {
+            if (closeRetired) clearWarnIfCurrent()
+          })
+      }
+      const root = ctx[Context.root]
+      if (!upgrade || !adapter.busy || !root) {
+        return disposeNow(!upgrade)
+      }
+      let offEnd: (() => void) | undefined
+      let offDisposed: (() => void) | undefined
+      let offRoot: (() => Promise<void> | void) | undefined
+      let deadline: ReturnType<typeof setTimeout> | undefined
+      let closing: Promise<void> | undefined
+      let inFlightHandoffs = 0
+      // [dsh-bundle-antigravity-acp 2026-12-15 -06:00] 现象：热更新后退休实例启动了一颗固定 30 分钟
+      // 死线且永不随活跃续轮刷新，排空后也从不主动回收；多步长回合（Turn 155 Step 466，09:12:36Z+30m=09:42:36Z）
+      // 在途请求期间撞上死线被 `old.close() → adapter.dispose()` 硬切。选择：按活跃续轮刷新空闲死线，
+      // 在途流期间（`hasActiveStreams`）绝不强切而是延后重排，并在 `!adapter.busy` 时立即回收释放旧 fiber 与子进程。
+      // 验证：`.local/agy-hotreload-regression-261215.mjs`。
+      const idleTimeoutMs = () => config.promptTimeoutMs ?? 1_800_000
+      const drainIfIdle = () => {
+        if (!closing && inFlightHandoffs === 0 && !adapter.busy) {
+          void old.close()
+        }
+      }
+      const touchDeadline = () => {
         if (closing) return
-        if (adapter.hasActiveStreams || inFlightHandoffs > 0) {
-          touchDeadline()
-          return
-        }
-        void old.close()
-      }, idleTimeoutMs())
-      deadline.unref?.()
-    }
-    const old: RetiredAdapter = {
-      continueParked: (...args) => {
-        touchDeadline()
-        return adapter.continueParked(...args)
-      },
-      handoffParked: async (...args) => {
-        inFlightHandoffs += 1
-        touchDeadline()
-        try {
-          return await adapter.handoffParked(...args)
-        } finally {
-          inFlightHandoffs -= 1
-          touchDeadline()
-          drainIfIdle()
-        }
-      },
-      finishConversation: (sessionId) => {
-        void adapter.drainRetiredConversation(sessionId).finally(drainIfIdle)
-      },
-      close: (fromRoot = false) => {
-        closing ??= Promise.resolve().then(async () => {
-          adapter.setRetiredHooks(undefined)
-          reload.retired.delete(old)
-          if (deadline !== undefined) {
-            clearTimeout(deadline)
-            deadline = undefined
+        if (deadline !== undefined) clearTimeout(deadline)
+        deadline = setTimeout(() => {
+          deadline = undefined
+          if (closing) return
+          if (adapter.hasActiveStreams || inFlightHandoffs > 0) {
+            touchDeadline()
+            return
           }
-          offEnd?.()
-          offDisposed?.()
-          await dispose()
-          clearWarnIfCurrent()
-          if (!fromRoot) await offRoot?.()
-        }).catch(error => log.warn('antigravity-acp: 退休实例清理失败', error))
-        return closing
-      },
-    }
-    try {
-      const events = root as unknown as {
-        on(event: 'session/event', listener: (session: { id: string }, event: { type: string }) => void, opts?: { global?: boolean }): () => void
-        on(event: 'session/disposed', listener: (session: { id: string }) => void, opts?: { global?: boolean }): () => void
+          void old.close()
+        }, idleTimeoutMs())
+        deadline.unref?.()
       }
-      offEnd = events.on('session/event', (session, event) => {
-        if (event.type === 'turn/end') void adapter.drainRetiredConversation(String(session.id)).finally(drainIfIdle)
-      }, { global: true })
-      offDisposed = events.on('session/disposed', session => {
-        void adapter.drainRetiredConversation(String(session.id)).finally(drainIfIdle)
-      }, { global: true })
-      // Manual retirement already owns closing; unregistering this effect must not await itself.
-      offRoot = root.effect(() => () => closing ? undefined : old.close(true), 'antigravity-acp: retired drain')
-    } catch (error) {
-      offEnd?.()
-      offDisposed?.()
-      log.warn('antigravity-acp: 根作用域不可用，退回立即清理', error)
-      return disposeNow(true)
-    }
-    adapter.setRetiredHooks({ onActivity: touchDeadline, onIdle: drainIfIdle })
-    touchDeadline()
-    retiredForDrain = true
-    reload.retired.add(old)
-    adapter.retire('插件受管升级，旧实例进入挂起回合移交')
-    drainIfIdle()
-  }, 'antigravity-acp: lifecycle teardown')
+      const old: RetiredAdapter = {
+        continueParked: (...args) => {
+          touchDeadline()
+          return adapter.continueParked(...args)
+        },
+        handoffParked: async (...args) => {
+          inFlightHandoffs += 1
+          touchDeadline()
+          try {
+            return await adapter.handoffParked(...args)
+          } finally {
+            inFlightHandoffs -= 1
+            touchDeadline()
+            drainIfIdle()
+          }
+        },
+        finishConversation: (sessionId) => {
+          void adapter.drainRetiredConversation(sessionId).finally(drainIfIdle)
+        },
+        close: (fromRoot = false) => {
+          closing ??= Promise.resolve()
+            .then(async () => {
+              adapter.setRetiredHooks(undefined)
+              reload.retired.delete(old)
+              if (deadline !== undefined) {
+                clearTimeout(deadline)
+                deadline = undefined
+              }
+              offEnd?.()
+              offDisposed?.()
+              await dispose()
+              clearWarnIfCurrent()
+              if (!fromRoot) await offRoot?.()
+            })
+            .catch((error) => log.warn('antigravity-acp: 退休实例清理失败', error))
+          return closing
+        },
+      }
+      try {
+        const events = root as unknown as {
+          on(
+            event: 'session/event',
+            listener: (session: { id: string }, event: { type: string }) => void,
+            opts?: { global?: boolean },
+          ): () => void
+          on(
+            event: 'session/disposed',
+            listener: (session: { id: string }) => void,
+            opts?: { global?: boolean },
+          ): () => void
+        }
+        offEnd = events.on(
+          'session/event',
+          (session, event) => {
+            if (event.type === 'turn/end')
+              void adapter.drainRetiredConversation(String(session.id)).finally(drainIfIdle)
+          },
+          { global: true },
+        )
+        offDisposed = events.on(
+          'session/disposed',
+          (session) => {
+            void adapter.drainRetiredConversation(String(session.id)).finally(drainIfIdle)
+          },
+          { global: true },
+        )
+        // Manual retirement already owns closing; unregistering this effect must not await itself.
+        offRoot = root.effect(() => () => (closing ? undefined : old.close(true)), 'antigravity-acp: retired drain')
+      } catch (error) {
+        offEnd?.()
+        offDisposed?.()
+        log.warn('antigravity-acp: 根作用域不可用，退回立即清理', error)
+        return disposeNow(true)
+      }
+      adapter.setRetiredHooks({ onActivity: touchDeadline, onIdle: drainIfIdle })
+      touchDeadline()
+      retiredForDrain = true
+      reload.retired.add(old)
+      adapter.retire('插件受管升级，旧实例进入挂起回合移交')
+      drainIfIdle()
+    },
+    'antigravity-acp: lifecycle teardown',
+  )
 }

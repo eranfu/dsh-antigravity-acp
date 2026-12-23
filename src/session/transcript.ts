@@ -3,15 +3,16 @@
  * 合并原 prompt-transcript.ts 与 image-content.ts。
  */
 import { createHash } from 'node:crypto'
-import type { ContentBlock as DshContentBlock, ImageBlock, RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
-import type { AttachmentStore, ImageAttachmentRef, StoredImageAttachment } from '@deepseek-ai/dsh-attachment'
 import type { ContentBlock } from '@agentclientprotocol/sdk'
+import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
+import type { ContentBlock as DshContentBlock, ImageBlock, RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { McpCallToolResult } from '../bridge/mcp-types.js'
-import { createAgyLlmError, withAbort } from '../core/abort.js'
 // [dsh-bundle-antigravity-acp 2026-12-20 -06:00] The 2.4.6 merge moved tool-args
 // to the bridge; the relative-import probe exposed the stale cold-replay path.
 // Reuse the moved renderer rather than duplicating it; runtime replay is checked separately.
 import { renderToolSignatures } from '../bridge/tool-args.js'
+import { createAgyLlmError, withAbort } from '../core/abort.js'
+import { type ImageOrigin, type ImageReader, imageAccess, imageCallIds, localHostFailure } from './replay-access.js'
 import { isActionableTurnWakeup, isUserTaskInput, messageSourceKind } from './session-reuse.js'
 
 const MESSAGE_OPEN_PREFIX = '<dsh-message role="'
@@ -29,11 +30,13 @@ export const CURRENT_REQUEST_OPEN = '<dsh-current-request>'
 export const CURRENT_REQUEST_CLOSE = '</dsh-current-request>'
 export const MID_TURN_EVENTS_OPEN = '<dsh-mid-turn-events>'
 export const MID_TURN_EVENTS_CLOSE = '</dsh-mid-turn-events>'
-export const MID_TURN_EVENTS_NOTICE_TEXT = '以下是本步工具执行期间 DSH 投递的宿主事件与上下文通知（例如子智能体完成汇报、后台任务结果、技能内容或环境更新），它们并非上述工具自身的返回内容，请一并阅读并处理：'
+export const MID_TURN_EVENTS_NOTICE_TEXT =
+  '以下是本步工具执行期间 DSH 投递的宿主事件与上下文通知（例如子智能体完成汇报、后台任务结果、技能内容或环境更新），它们并非上述工具自身的返回内容，请一并阅读并处理：'
 export const COMPACTION_SCOPE_OPEN = '<dsh-compaction-scope>'
 export const COMPACTION_SCOPE_CLOSE = '</dsh-compaction-scope>'
 
-export const OFFLOADED_MEDIA_HINT_TEXT = '[DSH 图像查看提示：仅当你无法直接看到图像像素且结果被 agy 卸载为 `[Resource offloaded to file://.../.system_generated/steps/.../media_*]` 时，才调用原生 `read_file` 只读打开该落盘图片路径查看像素，不要重复调用 DSH `read_image`。]'
+export const OFFLOADED_MEDIA_HINT_TEXT =
+  '[DSH 图像查看提示：仅当你无法直接看到图像像素且结果被 agy 卸载为 `[Resource offloaded to file://.../.system_generated/steps/.../media_*]` 时，才调用原生 `read_file` 只读打开该落盘图片路径查看像素，不要重复调用 DSH `read_image`。]'
 
 export const TOOL_POLICY_TEXT = [
   'You are a helpful AI assistant operating inside DeepSeek Harness (DSH). Follow the session instructions and use only the tools declared in this session.',
@@ -139,9 +142,9 @@ export const WAKEUP_EVENT_CURRENT_REQUEST_NOTICE_TEXT = [
   '请结合上文任务上下文直接处理并回应以下最新事件，不要重复执行历史中已经完成的操作：',
 ].join('\n')
 
-export type ImageReader = (ref: ImageAttachmentRef, signal?: AbortSignal) => Promise<StoredImageAttachment>
+export type { ImageReader }
 
-export interface ImageContentOptions {
+export interface ImageContentOptions extends ImageOrigin {
   readImage?: ImageReader
   supported: boolean
   /** 宿主附件服务当前是否可读图（热更新移交时与实际 `AgentLink` 的 `promptCapabilities.image` 解耦判定）。 */
@@ -165,8 +168,11 @@ export function hasPriorConversation(messages: readonly RequestMessage[]): boole
  * - 若已有当前 provider 的回复（或无 provider 标注的历史/测试消息），返回 `true` 继续走映射恢复校验。
  */
 function matchesOwnedProvider(candidate: unknown, provider: string | readonly string[]): boolean {
-  return typeof candidate === 'string' && candidate !== ''
-    && (Array.isArray(provider) ? provider.includes(candidate) : candidate === provider)
+  return (
+    typeof candidate === 'string' &&
+    candidate !== '' &&
+    (Array.isArray(provider) ? provider.includes(candidate) : candidate === provider)
+  )
 }
 
 export function hasPriorProviderConversation(
@@ -218,9 +224,9 @@ const CLOSING_DSH_JSON_ESCAPE_RE = /<\/(dsh-[a-z0-9_-]*\s*>)/gi
 // 验证：`.local` 临时回归覆盖纯文本 `system`/`user`/`developer` 直出、闭合标签逃逸拦截与 150 KB 预算收敛。
 export function encodeMessage(message: RequestMessage): string {
   if (
-    (message.role === 'system' || message.role === 'user' || message.role === 'developer')
-    && message.content.length > 0
-    && message.content.every((block) => block.type === 'text')
+    (message.role === 'system' || message.role === 'user' || message.role === 'developer') &&
+    message.content.length > 0 &&
+    message.content.every((block) => block.type === 'text')
   ) {
     const plain = message.content
       .map((block) => (block as { readonly type: 'text'; readonly text: string }).text)
@@ -229,9 +235,10 @@ export function encodeMessage(message: RequestMessage): string {
       return `${MESSAGE_OPEN_PREFIX}${message.role}${MESSAGE_OPEN_SUFFIX}\n${plain}\n${MESSAGE_CLOSE}`
     }
   }
-  const payload = message.role === 'tool'
-    ? { toolCallId: message.toolCallId, isError: message.isError === true, content: message.content }
-    : message.content
+  const payload =
+    message.role === 'tool'
+      ? { toolCallId: message.toolCallId, isError: message.isError === true, content: message.content }
+      : message.content
   const json = JSON.stringify(payload).replace(CLOSING_DSH_JSON_ESCAPE_RE, '\\u003c/$1')
   return `${MESSAGE_OPEN_PREFIX}${message.role}${MESSAGE_OPEN_SUFFIX}${json}${MESSAGE_CLOSE}`
 }
@@ -250,11 +257,14 @@ function findPostAssistantWakeupStart(messages: readonly RequestMessage[]): numb
   if (messages[lastAssistantIdx]!.content.some((block) => block.type === 'tool-call')) return -1
   const afterAssistant = messages.slice(lastAssistantIdx + 1)
   if (afterAssistant.some((message) => isUserTaskInput(message))) return -1
-  if (afterAssistant.some((message) => (
-    message.role === 'tool'
-    || messageSourceKind(message) === 'orchestrator-handoff'
-    || messageSourceKind(message) === 'ptc-mode'
-  ))) {
+  if (
+    afterAssistant.some(
+      (message) =>
+        message.role === 'tool' ||
+        messageSourceKind(message) === 'orchestrator-handoff' ||
+        messageSourceKind(message) === 'ptc-mode',
+    )
+  ) {
     return -1
   }
   const firstWakeupOffset = afterAssistant.findIndex((message) => isActionableTurnWakeup(message))
@@ -265,7 +275,11 @@ export function currentRequestHasToolActivity(messages: readonly RequestMessage[
   if (findPostAssistantWakeupStart(messages) >= 0) return false
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i]!
-    if (message.role === 'tool' || (message.role === 'assistant' && message.content.some(block => block.type === 'tool-call'))) return true
+    if (
+      message.role === 'tool' ||
+      (message.role === 'assistant' && message.content.some((block) => block.type === 'tool-call'))
+    )
+      return true
     if (isUserTaskInput(message)) break
   }
   return false
@@ -376,8 +390,8 @@ function buildCompactedMidTurnStepAnchor(messages: readonly RequestMessage[]): s
   for (const message of tail) {
     const kind = messageSourceKind(message)
     if (
-      message.role === 'user'
-      && (kind === 'orchestrator-handoff' || kind === 'ptc-mode' || isActionableTurnWakeup(message))
+      message.role === 'user' &&
+      (kind === 'orchestrator-handoff' || kind === 'ptc-mode' || isActionableTurnWakeup(message))
     ) {
       anchors.push(clampUtf8Text(renderMessageBody(message), 1600))
     } else if (message.role === 'developer') {
@@ -431,23 +445,21 @@ export function currentRequestBlock(messages: readonly RequestMessage[]): Conten
   const latestTaskIdx = messages.findLastIndex(isUserTaskInput)
   const lastAssistantIdx = messages.findLastIndex((message) => message.role === 'assistant')
   if (latestTaskIdx >= 0 && latestTaskIdx > lastAssistantIdx) {
-    const postAssistantTasks = messages
-      .slice(lastAssistantIdx + 1)
-      .filter((message) => isUserTaskInput(message))
-    const hasTrailingTools = messages
-      .slice(latestTaskIdx + 1)
-      .some((message) => message.role === 'tool')
+    const postAssistantTasks = messages.slice(lastAssistantIdx + 1).filter((message) => isUserTaskInput(message))
+    const hasTrailingTools = messages.slice(latestTaskIdx + 1).some((message) => message.role === 'tool')
     const rendered = excerptPlainTextByUtf8(
       postAssistantTasks.map((message) => renderMessageBody(message)).join('\n\n'),
       MAX_CURRENT_REQUEST_BODY_BYTES,
       CURRENT_REQUEST_EXCERPT_MARKER,
     )
-    return textBlock([
-      CURRENT_REQUEST_OPEN,
-      hasTrailingTools ? MID_TURN_CURRENT_REQUEST_NOTICE_TEXT : CURRENT_REQUEST_NOTICE_TEXT,
-      rendered,
-      CURRENT_REQUEST_CLOSE,
-    ].join('\n'))
+    return textBlock(
+      [
+        CURRENT_REQUEST_OPEN,
+        hasTrailingTools ? MID_TURN_CURRENT_REQUEST_NOTICE_TEXT : CURRENT_REQUEST_NOTICE_TEXT,
+        rendered,
+        CURRENT_REQUEST_CLOSE,
+      ].join('\n'),
+    )
   }
 
   const wakeupStart = findPostAssistantWakeupStart(messages)
@@ -458,24 +470,23 @@ export function currentRequestBlock(messages: readonly RequestMessage[]): Conten
       MAX_CURRENT_REQUEST_BODY_BYTES,
       CURRENT_REQUEST_EXCERPT_MARKER,
     )
-    return textBlock([
-      CURRENT_REQUEST_OPEN,
-      WAKEUP_EVENT_CURRENT_REQUEST_NOTICE_TEXT,
-      rendered,
-      CURRENT_REQUEST_CLOSE,
-    ].join('\n'))
+    return textBlock(
+      [CURRENT_REQUEST_OPEN, WAKEUP_EVENT_CURRENT_REQUEST_NOTICE_TEXT, rendered, CURRENT_REQUEST_CLOSE].join('\n'),
+    )
   }
 
   const latestCompactionIdx = messages.findLastIndex(isCompactionSummary)
   if (latestCompactionIdx >= 0 && latestCompactionIdx > latestTaskIdx) {
     if (!isCompactionMidTurnContinuation(messages)) return undefined
     const anchor = buildCompactedMidTurnStepAnchor(messages)
-    return textBlock([
-      CURRENT_REQUEST_OPEN,
-      COMPACTION_MID_TURN_CONTINUATION_NOTICE_TEXT,
-      ...(anchor ? [anchor] : []),
-      CURRENT_REQUEST_CLOSE,
-    ].join('\n'))
+    return textBlock(
+      [
+        CURRENT_REQUEST_OPEN,
+        COMPACTION_MID_TURN_CONTINUATION_NOTICE_TEXT,
+        ...(anchor ? [anchor] : []),
+        CURRENT_REQUEST_CLOSE,
+      ].join('\n'),
+    )
   }
   if (latestTaskIdx < 0) {
     if (!hasPriorConversation(messages)) {
@@ -486,12 +497,9 @@ export function currentRequestBlock(messages: readonly RequestMessage[]): Conten
           MAX_CURRENT_REQUEST_BODY_BYTES,
           CURRENT_REQUEST_EXCERPT_MARKER,
         )
-        return textBlock([
-          CURRENT_REQUEST_OPEN,
-          WAKEUP_EVENT_CURRENT_REQUEST_NOTICE_TEXT,
-          rendered,
-          CURRENT_REQUEST_CLOSE,
-        ].join('\n'))
+        return textBlock(
+          [CURRENT_REQUEST_OPEN, WAKEUP_EVENT_CURRENT_REQUEST_NOTICE_TEXT, rendered, CURRENT_REQUEST_CLOSE].join('\n'),
+        )
       }
     }
     return undefined
@@ -506,12 +514,14 @@ export function currentRequestBlock(messages: readonly RequestMessage[]): Conten
     MAX_CURRENT_REQUEST_BODY_BYTES,
     CURRENT_REQUEST_EXCERPT_MARKER,
   )
-  return textBlock([
-    CURRENT_REQUEST_OPEN,
-    hasInProgressSteps ? MID_TURN_CURRENT_REQUEST_NOTICE_TEXT : CURRENT_REQUEST_NOTICE_TEXT,
-    rendered,
-    CURRENT_REQUEST_CLOSE,
-  ].join('\n'))
+  return textBlock(
+    [
+      CURRENT_REQUEST_OPEN,
+      hasInProgressSteps ? MID_TURN_CURRENT_REQUEST_NOTICE_TEXT : CURRENT_REQUEST_NOTICE_TEXT,
+      rendered,
+      CURRENT_REQUEST_CLOSE,
+    ].join('\n'),
+  )
 }
 
 function buildHeaderBlocks(
@@ -535,19 +545,27 @@ async function imageContent(block: ImageBlock, options: ImageContentOptions): Pr
   if (options.signal?.aborted) throw createAgyLlmError('图像读取已取消', 'AGY_ABORTED')
   if (block.offloaded) return textBlock(OFFLOADED_IMAGE_PLACEHOLDER_TEXT)
   if (!options.supported || !options.readImage) {
-    throw createAgyLlmError('当前 ACP 连接或 DSH 附件服务不支持图像读取，无法发送这张图片；请连接支持图像的 ACP 服务后重试', 'AGY_IMAGE_UNAVAILABLE')
+    throw createAgyLlmError(
+      '当前 ACP 连接或 DSH 附件服务不支持图像读取，无法发送这张图片；请连接支持图像的 ACP 服务后重试',
+      'AGY_IMAGE_UNAVAILABLE',
+    )
   }
-  const stored = await withAbort(options.readImage(block.attachment, options.signal), options.signal, '图像读取已取消')
+  const stored = await withAbort(
+    options.readImage(block.attachment, options.signal, options),
+    options.signal,
+    '图像读取已取消',
+  )
   if (
-    stored.ref.attachmentId !== block.attachment.attachmentId
-    || stored.ref.mediaType !== block.attachment.mediaType
-    || !(stored.data instanceof Uint8Array)
-    || stored.data.byteLength !== block.attachment.bytes
-    || stored.data.byteLength === 0
-    || !['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(stored.ref.mediaType)
+    stored.ref.attachmentId !== block.attachment.attachmentId ||
+    stored.ref.mediaType !== block.attachment.mediaType ||
+    !(stored.data instanceof Uint8Array) ||
+    stored.data.byteLength !== block.attachment.bytes ||
+    stored.data.byteLength === 0 ||
+    !['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(stored.ref.mediaType)
   ) {
     throw createAgyLlmError('DSH 附件读取结果与图像引用不一致，已停止发送', 'AGY_INVALID_IMAGE')
   }
+  for (const check of options.checks ?? []) check()
   return { type: 'image', mimeType: stored.ref.mediaType, data: Buffer.from(stored.data).toString('base64') }
 }
 
@@ -560,8 +578,12 @@ async function appendMessageContent(
     if (options.signal?.aborted) throw createAgyLlmError('图像读取已取消', 'AGY_ABORTED')
     content.push(textBlock(encodeMessage(message)))
     for (const block of message.content) {
-      if (block.type === 'image') content.push(await imageContent(block, options))
-      else if (block.type === 'file') throw createAgyLlmError('文件引用必须先由 DSH 投影为可读文本', 'AGY_UNSUPPORTED_CONTENT')
+      if (block.type === 'image')
+        content.push(
+          await imageContent(block, block.offloaded ? options : imageAccess(message, options, block.attachment)),
+        )
+      else if (block.type === 'file')
+        throw createAgyLlmError('文件引用必须先由 DSH 投影为可读文本', 'AGY_UNSUPPORTED_CONTENT')
     }
   }
 }
@@ -611,19 +633,13 @@ const MAX_CACHED_SPILLS_PER_SESSION = 16
  * - `undefined` 或落盘拒绝自动从缓存摘除，不污染后续重试；
  * - 会话卸载（`releaseConversation`）或插件销毁时精确清理，防跨会话泄漏与内存增长。
  */
-export function createColdReplaySpillCache(
-  writer: ColdReplaySpillWriter | undefined,
-): ColdReplaySpillCache {
+export function createColdReplaySpillCache(writer: ColdReplaySpillWriter | undefined): ColdReplaySpillCache {
   const bySession = new Map<string, Map<string, Promise<ColdReplaySpillRef | undefined>>>()
   return {
     spillText: async (input) => {
       if (!writer || !input.sessionId) return undefined
       const suggestedName = input.suggestedName ?? 'cold-replay-history.txt'
-      const digest = createHash('sha256')
-        .update(suggestedName)
-        .update('\0')
-        .update(input.content, 'utf8')
-        .digest('hex')
+      const digest = createHash('sha256').update(suggestedName).update('\0').update(input.content, 'utf8').digest('hex')
       let sessionMap = bySession.get(input.sessionId)
       const hit = sessionMap?.get(digest)
       if (hit) return hit
@@ -710,11 +726,11 @@ export function validateImageTuple(raw: unknown): ValidatedImageTuple | undefine
     return undefined
   }
   if (
-    !isCanonicalAttachmentId(attachmentId)
-    || !isAllowedImageMediaType(mediaType)
-    || !isPositiveSafeInteger(bytes)
-    || !isPositiveSafeInteger(width)
-    || !isPositiveSafeInteger(height)
+    !isCanonicalAttachmentId(attachmentId) ||
+    !isAllowedImageMediaType(mediaType) ||
+    !isPositiveSafeInteger(bytes) ||
+    !isPositiveSafeInteger(width) ||
+    !isPositiveSafeInteger(height)
   ) {
     return undefined
   }
@@ -1012,7 +1028,7 @@ export async function resolveSpillImageLocators(
   input: SpillImageLocatorInput,
 ): Promise<ReadonlyMap<string, SpillImageLocatorEntry>> {
   const resolved = new Map<string, SpillImageLocatorEntry>()
-  if (!input.canReadSessionImage || input.candidates.length === 0) {
+  if (input.canReadSessionImage !== true || input.candidates.length === 0) {
     return resolved
   }
   if (typeof input.sessionId !== 'string' || input.sessionId.length === 0 || /^\s|\s$/.test(input.sessionId)) {
@@ -1032,12 +1048,11 @@ export async function resolveSpillImageLocators(
   if (!liveSession || typeof liveSession !== 'object') return resolved
   if (headerId !== input.sessionId) return resolved
 
+  // [dsh-bundle-antigravity-acp 2026-12-24 +08:00] 域矩阵复现缺服务或 null 被误判为本地并预读像素。
+  // 仅实际 host(session) 返回 undefined 能证明本地；提示只核验元数据，像素留到工具调用时校验。探针覆盖 11 种拒绝域和本地零预读。
   const isLocalExecutionHost = (): boolean => {
-    if (!deps.getWorkingDirectory) return true
     try {
-      const wd = deps.getWorkingDirectory()
-      const selectedHost = wd?.host?.(liveSession)
-      return selectedHost === undefined || selectedHost === null
+      return localHostFailure(deps.getWorkingDirectory?.(), liveSession) === undefined
     } catch {
       return false
     }
@@ -1052,12 +1067,17 @@ export async function resolveSpillImageLocators(
     ...(deps.getSessionPersistence ? { getSessionPersistence: deps.getSessionPersistence } : {}),
     ...(input.signal ? { signal: input.signal } : {}),
   })
-  if (archiveLineage.archived) {
+  if (archiveLineage.archived || archiveLineage.recheck() || !isLocalExecutionHost()) {
     return resolved
   }
 
-  const store = deps.getAttachments()
-  if (!store || typeof store.readImage !== 'function') return resolved
+  let store: AttachmentStore | undefined
+  try {
+    store = deps.getAttachments()
+    if (!store || typeof store.readImage !== 'function') return resolved
+  } catch {
+    return resolved
+  }
 
   const admitted = collectAdmittedSessionImageTuples(liveSession)
   if (admitted.size === 0) return resolved
@@ -1076,32 +1096,15 @@ export async function resolveSpillImageLocators(
     }
     const cleanRef = admitted.get(key)
     if (!cleanRef) continue
-    if (!Array.isArray(store.imageLimits?.mediaTypes) || !store.imageLimits.mediaTypes.includes(cleanRef.mediaType)) {
+    let allowedMediaTypes: unknown
+    try {
+      allowedMediaTypes = store.imageLimits?.mediaTypes
+    } catch {
       continue
     }
-
-    let verified = false
-    try {
-      const stored = await store.readImage(cleanRef as unknown as ImageAttachmentRef, input.signal)
-      input.signal?.throwIfAborted()
-      if (archiveLineage.recheck() || !isLocalExecutionHost()) {
-        resolved.clear()
-        return resolved
-      }
-      const sref = stored?.ref ?? (stored as unknown as { attachment?: unknown })?.attachment
-      const sTuple = validateImageTuple(sref)
-      verified = Boolean(
-        sTuple
-        && formatImageTupleKey(sTuple) === key
-        && stored?.data instanceof Uint8Array
-        && stored.data.byteLength === cleanRef.bytes,
-      )
-    } catch (err) {
-      input.signal?.throwIfAborted()
-      void err
-      verified = false
+    if (!Array.isArray(allowedMediaTypes) || !allowedMediaTypes.includes(cleanRef.mediaType)) {
+      continue
     }
-    if (!verified) continue
 
     resolved.set(key, { canReadSessionImage: true })
   }
@@ -1138,10 +1141,11 @@ export interface SpillLineRange {
 }
 
 interface ColdReplaySpillContext {
-  readonly locator?: string
+  readonly spilled?: boolean
   readonly lineRanges?: ReadonlyMap<number, SpillLineRange>
   readonly directoryEndLine?: number
   readonly estimateAllSpillable?: boolean
+  readonly imageLocators?: ReadonlyMap<string, SpillImageLocatorEntry>
 }
 
 interface ToolCallMeta {
@@ -1155,7 +1159,8 @@ interface ExistingSpillInfo {
   readonly notice: string
 }
 
-const EXISTING_SPILL_NOTICE_RE = /\((?:[^\r\n()]*?\b)?Full(?: (?:formatted|grep|sorted))? result stored at: ((?:[^\r\n()]|\([^\r\n()]*\))+)\)/g
+const EXISTING_SPILL_NOTICE_RE =
+  /\((?:[^\r\n()]*?\b)?Full(?: (?:formatted|grep|sorted))? result stored at: ((?:[^\r\n()]|\([^\r\n()]*\))+)\)/g
 const SESSION_SPILL_DIR_RE = /[/\\]session-[0-9a-f]{12}[/\\]/g
 const SPILL_CLOSING_TAG_ESCAPE_RE = /<\/(?=\s*(?:dsh-[A-Za-z0-9_*-]*|system-reminder)(?:[\s>/]|$))/gi
 
@@ -1188,13 +1193,12 @@ function splitSpillLocatorFromNoticeTail(tail: string): string {
     dotSpace = tail.indexOf('. ', lastBackslash + 1)
   } else {
     SESSION_SPILL_DIR_RE.lastIndex = 0
-    let lastSessionMatch: RegExpExecArray | undefined
-    let m: RegExpExecArray | null
-    while ((m = SESSION_SPILL_DIR_RE.exec(tail)) !== null) {
+    let lastSessionMatch: RegExpMatchArray | undefined
+    for (const m of tail.matchAll(SESSION_SPILL_DIR_RE)) {
       lastSessionMatch = m
     }
     if (lastSessionMatch) {
-      const fileStart = lastSessionMatch.index + lastSessionMatch[0].length
+      const fileStart = (lastSessionMatch.index ?? 0) + lastSessionMatch[0].length
       dotSpace = tail.indexOf('. ', fileStart)
     } else {
       const dshHint = /\. Use (?:read|grep)\b/.exec(tail)
@@ -1232,8 +1236,7 @@ function splitSpillLocatorFromNoticeTail(tail: string): string {
 export function extractExistingSpillInfo(text: string): ExistingSpillInfo | undefined {
   EXISTING_SPILL_NOTICE_RE.lastIndex = 0
   let lastValid: ExistingSpillInfo | undefined
-  let match: RegExpExecArray | null
-  while ((match = EXISTING_SPILL_NOTICE_RE.exec(text)) !== null) {
+  for (const match of text.matchAll(EXISTING_SPILL_NOTICE_RE)) {
     const candidate = splitSpillLocatorFromNoticeTail(match[1] ?? '')
     if (candidate.length > 0 && !/[\r\n\0]/.test(candidate) && !candidate.includes('</')) {
       lastValid = { locator: candidate, notice: match[0] }
@@ -1254,16 +1257,13 @@ function extractMessageSpillInfo(message: RequestMessage): ExistingSpillInfo | u
 }
 
 export function sanitizeSpillText(raw: string): string {
-  return raw
-    .replace(/\r\n?/g, '\n')
-    .replace(SPILL_CLOSING_TAG_ESCAPE_RE, '<\\/')
+  return raw.replace(/\r\n?/g, '\n').replace(SPILL_CLOSING_TAG_ESCAPE_RE, '<\\/')
 }
 
 function sanitizeInlineSummary(raw: string, maxBytes: number): string {
-  const collapsed = sanitizeSpillText(raw)
-    .replace(/\s+/g, ' ')
-    .replaceAll('"', "'")
-    .trim()
+  // Do not copy absolute paths into generated metadata, even when a root contains spaces.
+  if (/(?:^|[\s='"([,:])(?:\/|[a-z]:[\\/]|\\\\|file:\/\/)/i.test(raw)) return '[path omitted]'
+  const collapsed = sanitizeSpillText(raw).replace(/\s+/g, ' ').replaceAll('"', "'").trim()
   return clampUtf8Text(collapsed, maxBytes)
 }
 
@@ -1304,9 +1304,10 @@ function summarizeToolArgs(rawArgs: string, maxBytes = 96): string {
       const parts: string[] = []
       for (const key of keys.slice(0, 3)) {
         const val = rec[key]
-        const rendered = typeof val === 'string'
-          ? `'${clampUtf8Text(val.replace(/\s+/g, ' ').replaceAll("'", "\\'"), 48)}'`
-          : clampUtf8Text(JSON.stringify(val) ?? String(val), 36)
+        const rendered =
+          typeof val === 'string'
+            ? `'${clampUtf8Text(val.replace(/\s+/g, ' ').replaceAll("'", "\\'"), 48)}'`
+            : clampUtf8Text(JSON.stringify(val) ?? String(val), 36)
         parts.push(`${key}=${rendered}`)
       }
       if (keys.length > 3) parts.push('…')
@@ -1386,11 +1387,11 @@ function formatSpillImagePlaceholder(
   const dimsPart = validWidth !== undefined && validHeight !== undefined ? ` dims=${validWidth}x${validHeight}` : ''
 
   if (
-    validId !== undefined
-    && validMedia !== undefined
-    && validBytes !== undefined
-    && validWidth !== undefined
-    && validHeight !== undefined
+    validId !== undefined &&
+    validMedia !== undefined &&
+    validBytes !== undefined &&
+    validWidth !== undefined &&
+    validHeight !== undefined
   ) {
     const tuple: ValidatedImageTuple = {
       attachmentId: validId,
@@ -1401,7 +1402,7 @@ function formatSpillImagePlaceholder(
     }
     const resolved = imageLocators?.get(formatImageTupleKey(tuple))
     if (resolved?.canReadSessionImage === true) {
-      return `[image attachment=${validId} mediaType=${validMedia} bytes=${validBytes} dims=${validWidth}x${validHeight} -> ${READ_SESSION_IMAGE_TOOL_NAME}(attachment_id="${validId}", media_type="${validMedia}", bytes=${validBytes}, width=${validWidth}, height=${validHeight})]`
+      return `[image attachment=${validId} mediaType=${validMedia} bytes=${validBytes} dims=${validWidth}x${validHeight} -> ${formatImageHint(tuple)}]`
     }
   }
   return `[image attachment=${idText} mediaType=${mediaText} bytes=${bytesText}${dimsPart} localObject=unavailable]`
@@ -1502,11 +1503,7 @@ function buildColdReplaySpillDocument(
     cursor = endLine + 2
   }
 
-  const outLines: string[] = [
-    ...COLD_REPLAY_SPILL_HEADER_LINES,
-    '',
-    '## Directory (#M<idx> -> Lx-Ly)',
-  ]
+  const outLines: string[] = [...COLD_REPLAY_SPILL_HEADER_LINES, '', '## Directory (#M<idx> -> Lx-Ly)']
   for (const entry of entries) {
     const range = lineRanges.get(entry.index)!
     outLines.push(`- #M${entry.index} L${range.startLine}-L${range.endLine} ${entry.dirMeta}`)
@@ -1522,17 +1519,68 @@ function buildColdReplaySpillDocument(
   return { content: outLines.join('\n'), lineRanges, directoryEndLine }
 }
 
-function resolveSpillRange(
-  index: number,
-  spillCtx: ColdReplaySpillContext | undefined,
-): SpillLineRange | undefined {
-  if (!spillCtx?.locator) return undefined
+function formatImageHint(tuple: ValidatedImageTuple): string {
+  return `${READ_SESSION_IMAGE_TOOL_NAME}(attachment_id="${tuple.attachmentId}", media_type="${tuple.mediaType}", bytes=${tuple.bytes}, width=${tuple.width}, height=${tuple.height})`
+}
+
+function collectMessageImageHints(message: RequestMessage, spillCtx: ColdReplaySpillContext | undefined): string[] {
+  if (message.role !== 'user' && message.role !== 'tool') return []
+  if (!spillCtx?.imageLocators) return []
+  const hints: string[] = []
+  const seen = new Set<string>()
+  for (const block of message.content) {
+    if (!block || block.type !== 'image') continue
+    const tuple = validateImageTuple((block as { readonly attachment?: unknown }).attachment)
+    if (!tuple) continue
+    const key = formatImageTupleKey(tuple)
+    if (seen.has(key)) continue
+    seen.add(key)
+    const resolved = spillCtx.imageLocators.get(key)
+    if (resolved?.canReadSessionImage === true) {
+      hints.push(formatImageHint(tuple))
+      // A single image batch must not consume the whole ledger. The private document retains every tuple.
+      if (hints.length === 2) break
+    }
+  }
+  return hints
+}
+
+function stripStructuredSpillNoticesFromText(text: string): string {
+  return text.replace(EXISTING_SPILL_NOTICE_RE, (fullMatch, tail: string) => {
+    const candidate = splitSpillLocatorFromNoticeTail(tail ?? '')
+    if (candidate.length > 0 && !/[\r\n\0]/.test(candidate) && !candidate.includes('</')) {
+      return '[prior spill notice omitted]'
+    }
+    return fullMatch
+  })
+}
+
+function stripMixedImageSpillNotices(messages: readonly RequestMessage[]): readonly RequestMessage[] {
+  return messages.map((message) => {
+    if (!message || message.role !== 'tool' || !messageHasImageBlock(message)) return message
+    let blockMutated = false
+    const nextContent = message.content.map((block) => {
+      if (block.type !== 'text') return block
+      const replaced = stripStructuredSpillNoticesFromText(block.text)
+      if (replaced === block.text) return block
+      blockMutated = true
+      return { ...block, text: replaced }
+    })
+    if (!blockMutated) return message
+    return { ...message, content: nextContent } as RequestMessage
+  })
+}
+
+function resolveSpillRange(index: number, spillCtx: ColdReplaySpillContext | undefined): SpillLineRange | undefined {
+  if (!spillCtx?.spilled) return undefined
   const exact = spillCtx.lineRanges?.get(index)
   if (exact) return exact
   if (spillCtx.estimateAllSpillable) return { startLine: 10000, endLine: 99999 }
   return undefined
 }
 
+// [dsh-bundle-antigravity-acp 2026-12-24 +08:00] 混合图文裁剪探针发现旧提示外发宿主路径，读图参数却仅在私有文件中。
+// 裁剪前仅剥离混合结果的结构化通知；生成的标记只引用行段和获准的读图参数。路径哨兵、落盘失败及禁用工具均有回归覆盖。
 function elidedToolMessage(
   index: number,
   message: RequestMessage,
@@ -1540,38 +1588,38 @@ function elidedToolMessage(
   toolCallMeta: ReadonlyMap<string, ToolCallMeta>,
   spillCtx?: ColdReplaySpillContext,
 ): RequestMessage {
-  const meta = message.role === 'tool' && typeof message.toolCallId === 'string'
-    ? toolCallMeta.get(message.toolCallId)
-    : undefined
+  const meta =
+    message.role === 'tool' && typeof message.toolCallId === 'string' ? toolCallMeta.get(message.toolCallId) : undefined
   const toolName = sanitizeInlineSummary(meta?.toolName ?? 'tool', 48)
   const argsPart = meta?.argsSummary ? `(${meta.argsSummary})` : '()'
   const status = message.role === 'tool' && message.isError === true ? 'settled_error' : 'settled_ok'
   const hasImage = messageHasImageBlock(message)
   const origSpill = extractMessageSpillInfo(message)
-  const range = (!origSpill || hasImage) ? resolveSpillRange(index, spillCtx) : undefined
+  const range = !origSpill || hasImage ? resolveSpillRange(index, spillCtx) : undefined
+  const imageHints = collectMessageImageHints(message, spillCtx)
+  const imagePart = imageHints.length > 0 ? `同会话图片可通过 ${imageHints.join(', ')} 按需查看；` : ''
 
   let locationGuidance: string
-  if (spillCtx?.locator && range) {
-    const lineCount = range.endLine - range.startLine + 1
-    locationGuidance = `完整输出已落盘至 ${spillCtx.locator} #M${index} L${range.startLine}-L${range.endLine} —— 如需核对请用 DSH read(file_path="${spillCtx.locator}", offset=${range.startLine}, limit=${lineCount}) 只读读取，严禁重放该工具调用。`
-  } else if (origSpill) {
-    locationGuidance = `完整输出保留于原路径 stored at: ${origSpill.locator} —— 如需核对请用 DSH read(file_path="${origSpill.locator}", offset, limit) 只读读取，严禁重放该工具调用。`
+  if (range) {
+    locationGuidance = `历史记录段 #M${index} L${range.startLine}-L${range.endLine}。${imagePart}严禁重放该工具调用。`
   } else {
-    locationGuidance = '切勿重放已完成或带副作用的操作；如仅需核对历史输出，请使用只读会话历史或只读查看工具确认。'
+    locationGuidance = `${imagePart}切勿重放已完成或带副作用的操作；如仅需核对历史输出，请使用只读会话历史或只读查看工具确认。`
   }
 
   return {
     ...message,
-    content: [{
-      type: 'text',
-      text: `[DSH 冷重放字节预算：已省略工具结果 #M${index} ${toolName}${argsPart} | ${status} | [SETTLED — DO NOT REPLAY]（原约 ${originalBytes}B）。${locationGuidance}]`,
-    }],
+    content: [
+      {
+        type: 'text',
+        text: `[DSH 冷重放字节预算：已省略工具结果 #M${index} ${toolName}${argsPart} | ${status} | [SETTLED — DO NOT REPLAY]（原约 ${originalBytes}B）。${locationGuidance}]`,
+      },
+    ],
   } as RequestMessage
 }
 
 interface LedgerCandidateRow {
   readonly index: number
-  readonly priority: number // 2 = substantive request or orig spill path, 1 = normal tool/wakeup
+  readonly priority: number // 3 = admitted session image 5-tuple, 2 = substantive request / origSpill / image, 1 = normal tool/wakeup
   readonly text: string
 }
 
@@ -1584,9 +1632,10 @@ function buildDroppedLedgerMarker(
   maxMarkerBytes: number,
 ): RequestMessage {
   const count = droppedIndices.length
-  const header = span === 'before'
-    ? `[DSH 冷重放字节预算：此处已省略 ${count} 条更早消息。以下台账中的历史工具操作均已结算 [SETTLED — DO NOT REPLAY]，严禁重复执行；如需核对原文请用 DSH read(file_path, offset, limit) 只读按行读取：]`
-    : `[DSH 冷重放字节预算：此处已省略本轮较早的 ${count} 条已结算步骤与中间消息。以下台账中的本轮工具操作均已结算 [SETTLED — DO NOT REPLAY]，严禁重复执行；如需核对原文请用 DSH read(file_path, offset, limit) 只读按行读取：]`
+  const header =
+    span === 'before'
+      ? `[DSH 冷重放字节预算：此处已省略 ${count} 条更早消息。以下台账中的历史工具操作均已结算 [SETTLED — DO NOT REPLAY]，严禁重复执行：]`
+      : `[DSH 冷重放字节预算：此处已省略本轮较早的 ${count} 条已结算步骤与中间消息。以下台账中的本轮工具操作均已结算 [SETTLED — DO NOT REPLAY]，严禁重复执行：]`
 
   const rows: LedgerCandidateRow[] = []
   for (const idx of droppedIndices) {
@@ -1599,33 +1648,21 @@ function buildDroppedLedgerMarker(
       const status = msg.isError === true ? 'settled_error' : 'settled_ok'
       const hasImage = messageHasImageBlock(msg)
       const origSpill = extractMessageSpillInfo(msg)
-      const range = (!origSpill || hasImage) ? resolveSpillRange(idx, spillCtx) : undefined
-      const rowPriority = origSpill || hasImage ? 2 : 1
-      if (spillCtx?.locator && range) {
-        const lineCount = range.endLine - range.startLine + 1
-        rows.push({
-          index: idx,
-          priority: rowPriority,
-          text: `- #M${idx} [tool] ${toolName}${argsPart} | ${status} | [SETTLED — DO NOT REPLAY] | ${spillCtx.locator} L${range.startLine}-L${range.endLine} -> DSH read(offset=${range.startLine}, limit=${lineCount})`,
-        })
-      } else if (origSpill) {
-        rows.push({
-          index: idx,
-          priority: 2,
-          text: `- #M${idx} [tool] ${toolName}${argsPart} | ${status} | [SETTLED — DO NOT REPLAY] | stored at: ${origSpill.locator} -> DSH read(offset, limit)`,
-        })
-      } else {
-        rows.push({
-          index: idx,
-          priority: rowPriority,
-          text: `- #M${idx} [tool] ${toolName}${argsPart} | ${status} | [SETTLED — DO NOT REPLAY]`,
-        })
-      }
+      const range = !origSpill || hasImage ? resolveSpillRange(idx, spillCtx) : undefined
+      const imageHints = collectMessageImageHints(msg, spillCtx)
+      const rowPriority = imageHints.length > 0 ? 3 : origSpill || hasImage ? 2 : 1
+      const rangeSuffix = range ? ` | L${range.startLine}-L${range.endLine}` : ''
+      const imageSuffix = imageHints.length > 0 ? ` -> ${imageHints.join(', ')}` : ''
+      rows.push({
+        index: idx,
+        priority: rowPriority,
+        text: `- #M${idx} [tool] ${toolName}${argsPart} | ${status} | [SETTLED — DO NOT REPLAY]${rangeSuffix}${imageSuffix}`,
+      })
     } else if (
-      isSubstantiveTaskInput(msg)
-      || isCompactionSummary(msg)
-      || isActionableTurnWakeup(msg)
-      || messageHasImageBlock(msg)
+      isSubstantiveTaskInput(msg) ||
+      isCompactionSummary(msg) ||
+      isActionableTurnWakeup(msg) ||
+      messageHasImageBlock(msg)
     ) {
       const label = isCompactionSummary(msg)
         ? 'summary'
@@ -1634,45 +1671,48 @@ function buildDroppedLedgerMarker(
           : 'image'
       const summary = summarizeMessageForLedger(msg, 120)
       const range = resolveSpillRange(idx, spillCtx)
-      if (spillCtx?.locator && range) {
-        const lineCount = range.endLine - range.startLine + 1
-        rows.push({
-          index: idx,
-          priority: 2,
-          text: `- #M${idx} [${label}] "${summary}" | ${spillCtx.locator} L${range.startLine}-L${range.endLine} -> DSH read(offset=${range.startLine}, limit=${lineCount})`,
-        })
-      } else {
-        rows.push({
-          index: idx,
-          priority: 2,
-          text: `- #M${idx} [${label}] "${summary}"`,
-        })
-      }
+      const imageHints = collectMessageImageHints(msg, spillCtx)
+      const rowPriority = imageHints.length > 0 ? 3 : 2
+      const rangeSuffix = range ? ` | L${range.startLine}-L${range.endLine}` : ''
+      const imageSuffix = imageHints.length > 0 ? ` -> ${imageHints.join(', ')}` : ''
+      rows.push({
+        index: idx,
+        priority: rowPriority,
+        text: `- #M${idx} [${label}] "${summary}"${rangeSuffix}${imageSuffix}`,
+      })
     }
   }
 
   if (rows.length === 0) {
-    const fallback = span === 'before'
-      ? `[DSH 冷重放字节预算：此处已省略 ${count} 条更早的辅助上下文消息，仅保留系统约束、近期对话与当前请求。${spillCtx?.locator ? `如需核对被裁原文可只读查看 ${spillCtx.locator}。` : '如需核对更早细节，请使用只读会话历史工具查看。'}]`
-      : `[DSH 冷重放字节预算：此处已省略本轮较早的 ${count} 条辅助上下文消息，仅保留近期轨迹与当前请求。切勿重放本轮已完成或带副作用的操作。]`
+    const fallback =
+      span === 'before'
+        ? `[DSH 冷重放字节预算：此处已省略 ${count} 条更早的辅助上下文消息，仅保留系统约束、近期对话与当前请求。如需核对更早细节，请使用只读会话历史工具查看。]`
+        : `[DSH 冷重放字节预算：此处已省略本轮较早的 ${count} 条辅助上下文消息，仅保留近期轨迹与当前请求。切勿重放本轮已完成或带副作用的操作。]`
     return {
       role: 'user',
       content: [{ type: 'text', text: fallback }],
     } as unknown as RequestMessage
   }
 
+  const dirRangeSuffix = spillCtx?.directoryEndLine ? `，目录 L1-L${spillCtx.directoryEndLine}` : ''
+  const omitted = (n: number) => `- ...（另有 ${n} 条已结算历史步骤，严禁重放${dirRangeSuffix}）`
   const headerBytes = utf8Bytes(header) + 64
-  const budgetForRows = Math.max(256, maxMarkerBytes - headerBytes)
+  const budgetForRows = Math.max(
+    0,
+    maxMarkerBytes - headerBytes - (rows.length > 1 ? utf8Bytes(omitted(rows.length)) + 1 : 0),
+  )
   const selectedIndices = new Set<number>()
   let usedBytes = 0
 
-  // 1) 优先保留原 spill 路径与实质用户请求行
-  for (let i = 0; i < rows.length; i += 1) {
-    if (rows[i]!.priority < 2) continue
-    const rowBytes = utf8Bytes(rows[i]!.text) + 1
-    if (usedBytes + rowBytes <= budgetForRows || selectedIndices.size === 0) {
-      selectedIndices.add(i)
-      usedBytes += rowBytes
+  // 1) 先保留同会话可读图片，再保留实质用户请求与预落盘标记行。
+  for (const priority of [3, 2]) {
+    for (let i = 0; i < rows.length; i += 1) {
+      if (rows[i]!.priority !== priority) continue
+      const rowBytes = utf8Bytes(rows[i]!.text) + 1
+      if (usedBytes + rowBytes <= budgetForRows) {
+        selectedIndices.add(i)
+        usedBytes += rowBytes
+      }
     }
   }
   // 2) 其次从最近与最旧双向纳入普通已结算工具行
@@ -1691,31 +1731,11 @@ function buildDroppedLedgerMarker(
     usedBytes += rowBytes
   }
 
-  const dirRangeSuffix = spillCtx?.directoryEndLine ? ` L1-L${spillCtx.directoryEndLine}` : ''
   const orderedLines: string[] = [header]
-  let omittedRows = 0
   for (let i = 0; i < rows.length; i += 1) {
-    if (selectedIndices.has(i)) {
-      if (omittedRows > 0) {
-        orderedLines.push(
-          spillCtx?.locator
-            ? `- ...（另有 ${omittedRows} 条已结算历史步骤 [SETTLED — DO NOT REPLAY]，完整目录见 ${spillCtx.locator}${dirRangeSuffix}）`
-            : `- ...（另有 ${omittedRows} 条已结算历史步骤 [SETTLED — DO NOT REPLAY]，严禁重放）`,
-        )
-        omittedRows = 0
-      }
-      orderedLines.push(rows[i]!.text)
-    } else {
-      omittedRows += 1
-    }
+    if (selectedIndices.has(i)) orderedLines.push(rows[i]!.text)
   }
-  if (omittedRows > 0) {
-    orderedLines.push(
-      spillCtx?.locator
-        ? `- ...（另有 ${omittedRows} 条已结算历史步骤 [SETTLED — DO NOT REPLAY]，完整目录见 ${spillCtx.locator}${dirRangeSuffix}）`
-        : `- ...（另有 ${omittedRows} 条已结算历史步骤 [SETTLED — DO NOT REPLAY]，严禁重放）`,
-    )
-  }
+  if (selectedIndices.size < rows.length) orderedLines.push(omitted(rows.length - selectedIndices.size))
 
   return {
     role: 'user',
@@ -1804,7 +1824,8 @@ function isBaselineAgentInstructions(message: RequestMessage): boolean {
 
 const SUMMARY_EXCERPT_MARKER = '\n\n[... DSH 冷重放字节预算：摘要/请求中段已节选，保留头尾关键目标与最新进展 ...]\n\n'
 const GENERIC_EXCERPT_MARKER = '\n\n[... DSH 冷重放字节预算：长上下文中段已节选，保留头尾关键约束与状态 ...]\n\n'
-const TOOL_OUTPUT_EXCERPT_MARKER = '\n\n[... DSH 冷重放字节预算：工具输出中段已节选，保留头尾关键输出；切勿借此重放已完成或带副作用的操作 ...]\n\n'
+const TOOL_OUTPUT_EXCERPT_MARKER =
+  '\n\n[... DSH 冷重放字节预算：工具输出中段已节选，保留头尾关键输出；切勿借此重放已完成或带副作用的操作 ...]\n\n'
 const MIN_EXCERPT_ENCODED_BYTES = 1_024
 const SYSTEM_MESSAGE_SOFT_CAP_BYTES = 48_000
 const SYSTEM_MESSAGE_MIN_CAP_BYTES = 16_000
@@ -1861,10 +1882,10 @@ function isContinuationAnchorSection(name: string | undefined, text: string): bo
   if (name === 'team-continuation-anchor') return true
   const trimmed = text.trimStart()
   return (
-    trimmed.startsWith('Before acting, separate (1) actual user decisions, (2) applicable project hard constraints')
-    || trimmed.startsWith('The source still owns active or queued work.')
-    || trimmed.startsWith('The source was not safe to import automatically.')
-    || trimmed.startsWith('This profile can share conversations.')
+    trimmed.startsWith('Before acting, separate (1) actual user decisions, (2) applicable project hard constraints') ||
+    trimmed.startsWith('The source still owns active or queued work.') ||
+    trimmed.startsWith('The source was not safe to import automatically.') ||
+    trimmed.startsWith('This profile can share conversations.')
   )
 }
 
@@ -1901,9 +1922,9 @@ function extractRuntimeSnapshotSections(message: RequestMessage, body: string): 
   const pairs: { name?: string; text: string }[] = []
 
   if (
-    rawSections
-    && rawSections.length > 0
-    && rawSections.every((item) => item && typeof (item as { text?: unknown }).text === 'string')
+    rawSections &&
+    rawSections.length > 0 &&
+    rawSections.every((item) => item && typeof (item as { text?: unknown }).text === 'string')
   ) {
     for (const item of rawSections as readonly { readonly name?: unknown; readonly text: string }[]) {
       if (item.text.trim().length === 0) continue
@@ -1968,12 +1989,12 @@ function extractRuntimeSnapshotSections(message: RequestMessage, body: string): 
       seenLargeOrAnchor = true
       return { kind: 'team-guidance', name, text: pair.text }
     }
-    const namedCompactHeader = typeof pair.name === 'string'
-      && /^(?:working-directory|sandbox|approval|subagent|harness|app):/.test(pair.name)
-      && utf8Bytes(pair.text) <= 1_200
-    const positionalCompactHeader = !seenLargeOrAnchor
-      && utf8Bytes(pair.text) <= 800
-      && !/^#\s+\S/.test(pair.text.trimStart())
+    const namedCompactHeader =
+      typeof pair.name === 'string' &&
+      /^(?:working-directory|sandbox|approval|subagent|harness|app):/.test(pair.name) &&
+      utf8Bytes(pair.text) <= 1_200
+    const positionalCompactHeader =
+      !seenLargeOrAnchor && utf8Bytes(pair.text) <= 800 && !/^#\s+\S/.test(pair.text.trimStart())
     if (namedCompactHeader || positionalCompactHeader) {
       return { kind: 'header', name, text: pair.text }
     }
@@ -2047,9 +2068,8 @@ function excerptRuntimeSnapshotToMaxBytes(
   const guidanceIndices = sections.map((s, i) => (s.kind === 'team-guidance' ? i : -1)).filter((i) => i >= 0)
   const secondaryIndices = sections.map((s, i) => (s.kind === 'secondary' ? i : -1)).filter((i) => i >= 0)
 
-  const sumBytes = (indices: readonly number[]): number => (
+  const sumBytes = (indices: readonly number[]): number =>
     indices.reduce((sum, idx) => sum + utf8Bytes(sections[idx]!.text), 0)
-  )
   const headerTotal = sumBytes(headerIndices)
   const contTotal = sumBytes(contIndices)
   const guidanceTotal = sumBytes(guidanceIndices)
@@ -2064,9 +2084,10 @@ function excerptRuntimeSnapshotToMaxBytes(
     if (headerIndices.length > 0 && headerCap > 0) {
       for (const idx of headerIndices) {
         const raw = sections[idx]!.text
-        const share = headerTotal > 0
-          ? Math.max(48, Math.floor((utf8Bytes(raw) / headerTotal) * headerCap))
-          : Math.floor(headerCap / headerIndices.length)
+        const share =
+          headerTotal > 0
+            ? Math.max(48, Math.floor((utf8Bytes(raw) / headerTotal) * headerCap))
+            : Math.floor(headerCap / headerIndices.length)
         const text = clampUtf8Text(raw, share)
         renderedByIdx[idx] = text
         usedHeader += utf8Bytes(text)
@@ -2083,12 +2104,11 @@ function excerptRuntimeSnapshotToMaxBytes(
       const contCap = Math.min(contTotal, maxContShare)
       for (const idx of contIndices) {
         const raw = sections[idx]!.text
-        const share = contTotal > 0
-          ? Math.max(240, Math.floor((utf8Bytes(raw) / contTotal) * contCap))
-          : Math.floor(contCap / contIndices.length)
-        const text = utf8Bytes(raw) <= share
-          ? raw
-          : excerptPlainTextByUtf8(raw, share, GENERIC_EXCERPT_MARKER)
+        const share =
+          contTotal > 0
+            ? Math.max(240, Math.floor((utf8Bytes(raw) / contTotal) * contCap))
+            : Math.floor(contCap / contIndices.length)
+        const text = utf8Bytes(raw) <= share ? raw : excerptPlainTextByUtf8(raw, share, GENERIC_EXCERPT_MARKER)
         renderedByIdx[idx] = text
         usedCont += utf8Bytes(text)
       }
@@ -2099,17 +2119,19 @@ function excerptRuntimeSnapshotToMaxBytes(
     if (guidanceIndices.length > 0) {
       let usedSecondary = 0
       if (secondaryIndices.length > 0 && rem >= 8_000) {
-        const minGuidanceReserve = Math.min(guidanceTotal, Math.floor(rem * 0.80))
+        const minGuidanceReserve = Math.min(guidanceTotal, Math.floor(rem * 0.8))
         const secCap = Math.min(secondaryTotal, Math.max(0, rem - minGuidanceReserve))
         if (secCap >= secondaryIndices.length * 96) {
           for (const idx of secondaryIndices) {
             const raw = sections[idx]!.text
-            const share = secondaryTotal > 0
-              ? Math.max(96, Math.floor((utf8Bytes(raw) / secondaryTotal) * secCap))
-              : Math.floor(secCap / secondaryIndices.length)
-            const text = share >= 640
-              ? excerptPlainTextByUtf8(raw, share, GENERIC_EXCERPT_MARKER)
-              : clampUtf8Text(raw.split('\n')[0] ?? raw, share)
+            const share =
+              secondaryTotal > 0
+                ? Math.max(96, Math.floor((utf8Bytes(raw) / secondaryTotal) * secCap))
+                : Math.floor(secCap / secondaryIndices.length)
+            const text =
+              share >= 640
+                ? excerptPlainTextByUtf8(raw, share, GENERIC_EXCERPT_MARKER)
+                : clampUtf8Text(raw.split('\n')[0] ?? raw, share)
             renderedByIdx[idx] = text
             usedSecondary += utf8Bytes(text)
           }
@@ -2118,17 +2140,19 @@ function excerptRuntimeSnapshotToMaxBytes(
       const guidanceCap = Math.max(128, rem - usedSecondary)
       for (const idx of guidanceIndices) {
         const raw = sections[idx]!.text
-        const share = guidanceTotal > 0
-          ? Math.max(128, Math.floor((utf8Bytes(raw) / guidanceTotal) * guidanceCap))
-          : Math.floor(guidanceCap / guidanceIndices.length)
+        const share =
+          guidanceTotal > 0
+            ? Math.max(128, Math.floor((utf8Bytes(raw) / guidanceTotal) * guidanceCap))
+            : Math.floor(guidanceCap / guidanceIndices.length)
         renderedByIdx[idx] = excerptTeamGuidanceTextByUtf8(raw, share)
       }
     } else if (secondaryIndices.length > 0 && rem > 0) {
       for (const idx of secondaryIndices) {
         const raw = sections[idx]!.text
-        const share = secondaryTotal > 0
-          ? Math.max(128, Math.floor((utf8Bytes(raw) / secondaryTotal) * rem))
-          : Math.floor(rem / secondaryIndices.length)
+        const share =
+          secondaryTotal > 0
+            ? Math.max(128, Math.floor((utf8Bytes(raw) / secondaryTotal) * rem))
+            : Math.floor(rem / secondaryIndices.length)
         renderedByIdx[idx] = excerptPlainTextByUtf8(raw, share, GENERIC_EXCERPT_MARKER)
       }
     }
@@ -2152,12 +2176,14 @@ function buildExcerptMarkerWithSpill(
   message: RequestMessage,
   spillCtx: ColdReplaySpillContext | undefined,
 ): string {
+  const hasImage = messageHasImageBlock(message)
   const origSpill = extractMessageSpillInfo(message)
-  if (origSpill && !messageHasImageBlock(message)) return baseMarker
-  const range = resolveSpillRange(index, spillCtx)
-  if (!spillCtx?.locator || !range) return baseMarker
-  const lineCount = range.endLine - range.startLine + 1
-  return `\n\n[... DSH 冷重放字节预算：中段已节选，完整原文见 ${spillCtx.locator} #M${index} L${range.startLine}-L${range.endLine}（可用 DSH read(file_path="${spillCtx.locator}", offset=${range.startLine}, limit=${lineCount}) 只读查看） ...]\n\n`
+  const range = !origSpill || hasImage ? resolveSpillRange(index, spillCtx) : undefined
+  const imageHints = collectMessageImageHints(message, spillCtx)
+  if (!range && imageHints.length === 0) return baseMarker
+  const rangePart = range ? `（历史记录段 #M${index} L${range.startLine}-L${range.endLine}）` : ''
+  const imagePart = imageHints.length > 0 ? `；同会话图片可通过 ${imageHints.join(', ')} 按需查看` : ''
+  return `\n\n[... DSH 冷重放字节预算：中段已节选${rangePart}${imagePart} ...]\n\n`
 }
 
 function excerptMessageTextBlocksToMaxBytes(
@@ -2174,14 +2200,9 @@ function excerptMessageTextBlocksToMaxBytes(
   }
   if (textBlocks.length === 0) return undefined
 
-  const origSpill = extractMessageSpillInfo(message)
-  const preservedSpillFooter = origSpill
-    ? `\n\n(Full result stored at: ${origSpill.locator}. Use read with offset/limit, or grep this path to search within it.)`
-    : ''
-
   const shellCandidate = {
     ...message,
-    content: [...nonTextBlocks, { type: 'text', text: `${marker}${preservedSpillFooter}` }],
+    content: [...nonTextBlocks, { type: 'text', text: marker }],
   } as RequestMessage
   const shellBytes = encodedMessageTextBytes(shellCandidate)
   let avail = targetMaxBytes - shellBytes
@@ -2195,12 +2216,7 @@ function excerptMessageTextBlocksToMaxBytes(
     const tailBudget = avail - headBudget
     const head = sliceHeadCodePointsByUtf8(cps, headBudget)
     const tail = sliceTailCodePointsByUtf8(cps, tailBudget, head.endIndex)
-    const needsFooter = Boolean(
-      origSpill && !head.text.includes(origSpill.locator) && !tail.includes(origSpill.locator),
-    )
-    const text = needsFooter
-      ? `${head.text}${marker}${tail}${preservedSpillFooter}`
-      : `${head.text}${marker}${tail}`
+    const text = `${head.text}${marker}${tail}`
     const candidate = {
       ...message,
       content: [...nonTextBlocks, { type: 'text', text }],
@@ -2303,7 +2319,12 @@ function fitMessagesToBudgetCore(
 ): BudgetCoreOutcome {
   const sizes = messages.map((message) => encodedMessageTextBytes(message))
   const originalBytes = fixedBytes + sizes.reduce((sum, size) => sum + size, 0)
-  const report: FullPromptBudgetReport = { originalBytes, finalBytes: originalBytes, elidedToolResults: 0, droppedMessages: 0 }
+  const report: FullPromptBudgetReport = {
+    originalBytes,
+    finalBytes: originalBytes,
+    elidedToolResults: 0,
+    droppedMessages: 0,
+  }
   const toolCallMeta = buildToolCallMetaMap(messages)
   const maxMarkerBytes = Number.isFinite(budget)
     ? Math.min(14_000, Math.max(512, Math.floor(Math.max(1_024, budget - fixedBytes) * 0.22)))
@@ -2332,7 +2353,11 @@ function fitMessagesToBudgetCore(
   let latestIndex = -1
   if (wakeupStart >= 0) {
     latestIndex = wakeupStart
-  } else if (latestCompactionIdx >= 0 && latestCompactionIdx > latestTaskIdx && isCompactionMidTurnContinuation(messages)) {
+  } else if (
+    latestCompactionIdx >= 0 &&
+    latestCompactionIdx > latestTaskIdx &&
+    isCompactionMidTurnContinuation(messages)
+  ) {
     latestIndex = latestCompactionIdx
   } else if (latestTaskIdx >= 0) {
     latestIndex = latestTaskIdx
@@ -2348,8 +2373,11 @@ function fitMessagesToBudgetCore(
     }
     if (latestIndex < 0) latestIndex = 0
     // 宿主通知可能穿插在最新工具批次中；回退锚定不能切开该批次。
-    if (finalAssistantIndex >= 0 && finalAssistantIndex < latestIndex
-      && messages.slice(finalAssistantIndex + 1).some((message) => message.role === 'tool')) {
+    if (
+      finalAssistantIndex >= 0 &&
+      finalAssistantIndex < latestIndex &&
+      messages.slice(finalAssistantIndex + 1).some((message) => message.role === 'tool')
+    ) {
       latestIndex = finalAssistantIndex
     }
   }
@@ -2474,7 +2502,11 @@ function fitMessagesToBudgetCore(
     const map = new Map<string, number[]>()
     for (let index = startInclusive; index < endExclusive; index += 1) {
       const candidate = working[index]
-      if (candidate?.role === 'tool' && typeof candidate.toolCallId === 'string' && candidate.toolCallId.trim() !== '') {
+      if (
+        candidate?.role === 'tool' &&
+        typeof candidate.toolCallId === 'string' &&
+        candidate.toolCallId.trim() !== ''
+      ) {
         const list = map.get(candidate.toolCallId)
         if (list) list.push(index)
         else map.set(candidate.toolCallId, [index])
@@ -2514,11 +2546,11 @@ function fitMessagesToBudgetCore(
     const message = working[index]
     if (!message) return false
     return (
-      message.role === 'system'
-      || index === newestSnapshot
-      || protectedInstructionIndices.has(index)
-      || isCompactionSummary(message)
-      || isSubstantiveTaskInput(message)
+      message.role === 'system' ||
+      index === newestSnapshot ||
+      protectedInstructionIndices.has(index) ||
+      isCompactionSummary(message) ||
+      isSubstantiveTaskInput(message)
     )
   }
 
@@ -2705,10 +2737,7 @@ function fitMessagesToBudgetCore(
   if (overBudget() && latestIndex >= 0 && working[latestIndex] && working[latestIndex]!.role !== 'system') {
     const curSize = workingSizes[latestIndex] ?? 0
     if (curSize > LATEST_REQUEST_SOFT_CAP_BYTES) {
-      const target = Math.max(
-        LATEST_REQUEST_SOFT_CAP_BYTES,
-        curSize - neededBytes(),
-      )
+      const target = Math.max(LATEST_REQUEST_SOFT_CAP_BYTES, curSize - neededBytes())
       const excerpted = isRuntimeSnapshot(messages[latestIndex]!)
         ? excerptRuntimeSnapshotToMaxBytes(messages[latestIndex]!, target)
         : excerptMessageTextBlocksToMaxBytes(
@@ -2726,7 +2755,8 @@ function fitMessagesToBudgetCore(
   for (let index = 0; index < latestIndex && overBudget(); index += 1) {
     const message = working[index]
     if (!message || message.role === 'system') continue
-    const highPriorityAnchor = isCompactionSummary(message) || protectedInstructionIndices.has(index) || index === newestSnapshot
+    const highPriorityAnchor =
+      isCompactionSummary(message) || protectedInstructionIndices.has(index) || index === newestSnapshot
     if (highPriorityAnchor) continue
     if (message.role === 'assistant' || message.role === 'tool') continue
     const curSize = workingSizes[index] ?? 0
@@ -2773,20 +2803,22 @@ function fitMessagesToBudgetCore(
     const curSize = workingSizes[largestIdx] ?? 0
     const isSnap = largestIdx === newestSnapshot || isRuntimeSnapshot(origMsg)
     const isSys = targetMsg.role === 'system'
-    const floorBytes = isSnap && curSize > RUNTIME_SNAPSHOT_MIN_CAP_BYTES + 512
-      ? RUNTIME_SNAPSHOT_MIN_CAP_BYTES
-      : isSys && curSize > SYSTEM_MESSAGE_MIN_CAP_BYTES + 512
-        ? SYSTEM_MESSAGE_MIN_CAP_BYTES
-        : MIN_EXCERPT_ENCODED_BYTES
-    const targetBytes = Math.max(
-      floorBytes,
-      Math.max(Math.floor(curSize * 0.55), curSize - neededBytes()),
-    )
+    const floorBytes =
+      isSnap && curSize > RUNTIME_SNAPSHOT_MIN_CAP_BYTES + 512
+        ? RUNTIME_SNAPSHOT_MIN_CAP_BYTES
+        : isSys && curSize > SYSTEM_MESSAGE_MIN_CAP_BYTES + 512
+          ? SYSTEM_MESSAGE_MIN_CAP_BYTES
+          : MIN_EXCERPT_ENCODED_BYTES
+    const targetBytes = Math.max(floorBytes, Math.max(Math.floor(curSize * 0.55), curSize - neededBytes()))
     let shrunk = false
     if (targetMsg.role === 'assistant') {
       shrunk = replace(
         largestIdx,
-        compactAssistantMessage(targetMsg, Math.max(128, Math.floor(targetBytes * 0.25)), Math.max(384, Math.floor(targetBytes * 0.6))),
+        compactAssistantMessage(
+          targetMsg,
+          Math.max(128, Math.floor(targetBytes * 0.25)),
+          Math.max(384, Math.floor(targetBytes * 0.6)),
+        ),
       )
     } else if (isSnap) {
       const excerpted = excerptRuntimeSnapshotToMaxBytes(origMsg, targetBytes)
@@ -2795,17 +2827,28 @@ function fitMessagesToBudgetCore(
       const excerpted = excerptMessageTextBlocksToMaxBytes(origMsg, targetBytes, GENERIC_EXCERPT_MARKER)
       if (excerpted) shrunk = replace(largestIdx, excerpted)
     } else {
-      const baseMarker = targetMsg.role === 'tool'
-        ? TOOL_OUTPUT_EXCERPT_MARKER
-        : (isCompactionSummary(origMsg) || isSubstantiveTaskInput(origMsg) ? SUMMARY_EXCERPT_MARKER : GENERIC_EXCERPT_MARKER)
+      const baseMarker =
+        targetMsg.role === 'tool'
+          ? TOOL_OUTPUT_EXCERPT_MARKER
+          : isCompactionSummary(origMsg) || isSubstantiveTaskInput(origMsg)
+            ? SUMMARY_EXCERPT_MARKER
+            : GENERIC_EXCERPT_MARKER
       const marker = buildExcerptMarkerWithSpill(baseMarker, largestIdx, origMsg, spillCtx)
       const excerpted = excerptMessageTextBlocksToMaxBytes(origMsg, targetBytes, marker)
       if (excerpted) {
         shrunk = replace(largestIdx, excerpted)
         if (shrunk) excerptedSpecs.set(largestIdx, { targetMaxBytes: targetBytes, baseMarker })
       }
-      if (!shrunk && targetMsg.role === 'tool' && (finalAssistantIndex < 0 || largestIdx < finalAssistantIndex) && targetBytes <= MIN_EXCERPT_ENCODED_BYTES + 512) {
-        shrunk = replace(largestIdx, elidedToolMessage(largestIdx, origMsg, sizes[largestIdx] ?? curSize, toolCallMeta, spillCtx))
+      if (
+        !shrunk &&
+        targetMsg.role === 'tool' &&
+        (finalAssistantIndex < 0 || largestIdx < finalAssistantIndex) &&
+        targetBytes <= MIN_EXCERPT_ENCODED_BYTES + 512
+      ) {
+        shrunk = replace(
+          largestIdx,
+          elidedToolMessage(largestIdx, origMsg, sizes[largestIdx] ?? curSize, toolCallMeta, spillCtx),
+        )
         if (shrunk) {
           excerptedSpecs.delete(largestIdx)
           if (!elidedIndices.has(largestIdx)) {
@@ -2844,7 +2887,12 @@ function fitMessagesToBudgetCore(
         replace(index, compactAssistantMessage(msg, 96, 192))
       } else if (msg.role === 'tool') {
         const origMsg = messages[index]!
-        if (replace(index, elidedToolMessage(index, origMsg, sizes[index] ?? workingSizes[index] ?? 0, toolCallMeta, spillCtx))) {
+        if (
+          replace(
+            index,
+            elidedToolMessage(index, origMsg, sizes[index] ?? workingSizes[index] ?? 0, toolCallMeta, spillCtx),
+          )
+        ) {
           excerptedSpecs.delete(index)
           if (!elidedIndices.has(index)) {
             elidedIndices.add(index)
@@ -2858,7 +2906,8 @@ function fitMessagesToBudgetCore(
     for (let index = 0; index < working.length && overBudget(); index += 1) {
       if (index === latestIndex || index === newestSnapshot || protectedInstructionIndices.has(index)) continue
       const msg = working[index]
-      if (!msg || msg.role === 'system' || msg.role === 'assistant' || msg.role === 'tool' || isCompactionSummary(msg)) continue
+      if (!msg || msg.role === 'system' || msg.role === 'assistant' || msg.role === 'tool' || isCompactionSummary(msg))
+        continue
       drop(index)
     }
   }
@@ -2890,7 +2939,12 @@ function fitMessagesToBudgetCore(
         replace(index, compactAssistantMessage(msg, 96, 192))
       } else if (msg.role === 'tool') {
         const origMsg = messages[index]!
-        if (replace(index, elidedToolMessage(index, origMsg, sizes[index] ?? workingSizes[index] ?? 0, toolCallMeta, spillCtx))) {
+        if (
+          replace(
+            index,
+            elidedToolMessage(index, origMsg, sizes[index] ?? workingSizes[index] ?? 0, toolCallMeta, spillCtx),
+          )
+        ) {
           excerptedSpecs.delete(index)
           if (!elidedIndices.has(index)) {
             elidedIndices.add(index)
@@ -2918,17 +2972,24 @@ function fitMessagesToBudgetCore(
   const droppedBeforeIndices = [...droppedBeforeSet].sort((a, b) => a - b)
   const droppedMidTurnIndices = [...droppedMidTurnSet].sort((a, b) => a - b)
   const activeMarkerCount = (droppedBeforeIndices.length > 0 ? 1 : 0) + (droppedMidTurnIndices.length > 0 ? 1 : 0)
-  const remainingForMarkers = activeMarkerCount > 0 && Number.isFinite(budget)
-    ? Math.max(256, Math.floor((budget - total) / activeMarkerCount))
-    : maxMarkerBytes
-  const finalMarkerCap = Math.min(maxMarkerBytes, remainingForMarkers)
+  const remainingForMarkers =
+    activeMarkerCount > 0 && Number.isFinite(budget)
+      ? Math.max(256, Math.floor((budget - total) / activeMarkerCount))
+      : maxMarkerBytes
+  // [antigravity-acp 2026-12-24 +08:00] A short image followed by 167 KB of
+  // user history lost its only locator in the rc.4 cold prompt. neededBytes
+  // already charged both rendered markers. Re-capping their exact sizes
+  // reserves headers twice; shrink only if the measured sum still overflows.
+  const finalMarkerCap = overBudget() ? Math.min(maxMarkerBytes, remainingForMarkers) : maxMarkerBytes
 
-  const beforeMarkerMsg = droppedBeforeIndices.length > 0
-    ? buildDroppedLedgerMarker('before', droppedBeforeIndices, messages, toolCallMeta, spillCtx, finalMarkerCap)
-    : undefined
-  const midTurnMarkerMsg = droppedMidTurnIndices.length > 0
-    ? buildDroppedLedgerMarker('mid-turn', droppedMidTurnIndices, messages, toolCallMeta, spillCtx, finalMarkerCap)
-    : undefined
+  const beforeMarkerMsg =
+    droppedBeforeIndices.length > 0
+      ? buildDroppedLedgerMarker('before', droppedBeforeIndices, messages, toolCallMeta, spillCtx, finalMarkerCap)
+      : undefined
+  const midTurnMarkerMsg =
+    droppedMidTurnIndices.length > 0
+      ? buildDroppedLedgerMarker('mid-turn', droppedMidTurnIndices, messages, toolCallMeta, spillCtx, finalMarkerCap)
+      : undefined
 
   const result: RequestMessage[] = []
   let beforeMarkerInserted = false
@@ -2974,17 +3035,15 @@ export function fitMessagesToBudget(
   fixedBytes: number,
   budget: number,
 ): { messages: RequestMessage[]; report: FullPromptBudgetReport } {
-  return fitMessagesToBudgetCore(messages, fixedBytes, budget, undefined).fitted
+  return fitMessagesToBudgetCore(stripMixedImageSpillNotices(messages), fixedBytes, budget, undefined).fitted
 }
-
-const PLACEHOLDER_SPILL_LOCATOR = `/__dsh_cold_replay_spill_placeholder__/${'x'.repeat(160)}/cold-replay-history.txt`
 
 function materializeOutcomeWithSpill(
   messages: readonly RequestMessage[],
   fixedBytes: number,
   outcome: BudgetCoreOutcome,
   spillCtx: ColdReplaySpillContext | undefined,
-): { messages: RequestMessage[]; report: FullPromptBudgetReport } {
+): { messages: RequestMessage[]; report: FullPromptBudgetReport } | undefined {
   const renderedWorking: (RequestMessage | undefined)[] = [...outcome.working]
   for (const idx of outcome.elidedIndices) {
     const orig = messages[idx]
@@ -2996,29 +3055,33 @@ function materializeOutcomeWithSpill(
     if (!orig || renderedWorking[idx] === undefined) continue
     const marker = buildExcerptMarkerWithSpill(spec.baseMarker, idx, orig, spillCtx)
     const excerpted = excerptMessageTextBlocksToMaxBytes(orig, spec.targetMaxBytes, marker)
-    if (excerpted) renderedWorking[idx] = excerpted
+    // Never expose an estimated line number if the actual marker doesn't fit.
+    if (!excerpted) return undefined
+    renderedWorking[idx] = excerpted
   }
 
-  const beforeMarkerMsg = outcome.droppedBeforeIndices.length > 0
-    ? buildDroppedLedgerMarker(
-        'before',
-        outcome.droppedBeforeIndices,
-        messages,
-        outcome.toolCallMeta,
-        spillCtx,
-        outcome.maxMarkerBytes,
-      )
-    : undefined
-  const midTurnMarkerMsg = outcome.droppedMidTurnIndices.length > 0
-    ? buildDroppedLedgerMarker(
-        'mid-turn',
-        outcome.droppedMidTurnIndices,
-        messages,
-        outcome.toolCallMeta,
-        spillCtx,
-        outcome.maxMarkerBytes,
-      )
-    : undefined
+  const beforeMarkerMsg =
+    outcome.droppedBeforeIndices.length > 0
+      ? buildDroppedLedgerMarker(
+          'before',
+          outcome.droppedBeforeIndices,
+          messages,
+          outcome.toolCallMeta,
+          spillCtx,
+          outcome.maxMarkerBytes,
+        )
+      : undefined
+  const midTurnMarkerMsg =
+    outcome.droppedMidTurnIndices.length > 0
+      ? buildDroppedLedgerMarker(
+          'mid-turn',
+          outcome.droppedMidTurnIndices,
+          messages,
+          outcome.toolCallMeta,
+          spillCtx,
+          outcome.maxMarkerBytes,
+        )
+      : undefined
 
   const result: RequestMessage[] = []
   let beforeInserted = false
@@ -3059,8 +3122,12 @@ async function fitMessagesWithOptionalSpill(
     'sessionId' | 'spillText' | 'onSpillError' | 'canReadSessionImage' | 'resolveImageLocators' | 'signal'
   >,
 ): Promise<{ messages: RequestMessage[]; report: FullPromptBudgetReport }> {
+  messages = stripMixedImageSpillNotices(messages)
   const canSpill = Boolean(options.spillText && options.sessionId)
-  if (!canSpill || !Number.isFinite(budget)) {
+  const canResolveImages = Boolean(
+    options.resolveImageLocators && options.sessionId && options.canReadSessionImage === true,
+  )
+  if ((!canSpill && !canResolveImages) || !Number.isFinite(budget)) {
     return fitMessagesToBudgetCore(messages, fixedBytes, budget, undefined).fitted
   }
 
@@ -3073,38 +3140,10 @@ async function fitMessagesWithOptionalSpill(
     }
   }
 
-  const estimateOutcome = fitMessagesToBudgetCore(messages, fixedBytes, budget, {
-    locator: PLACEHOLDER_SPILL_LOCATOR,
-    directoryEndLine: 999,
-    estimateAllSpillable: true,
-  })
-
-  const spillIndices: number[] = []
-  for (let idx = 0; idx < messages.length; idx += 1) {
-    const orig = messages[idx]
-    if (!orig) continue
-    const cur = estimateOutcome.working[idx]
-    if (cur === orig) continue
-    if (estimateOutcome.supersededIndices.has(idx)) continue
-    if (orig.role === 'system' || idx === estimateOutcome.newestSnapshot || isRuntimeSnapshot(orig)) continue
-    if (orig.role === 'tool' && extractMessageSpillInfo(orig) !== undefined && !messageHasImageBlock(orig)) continue
-    if (orig.role === 'assistant' && cur !== undefined && !assistantLostSubstantiveContent(orig, cur)) continue
-    spillIndices.push(idx)
-  }
-
-  if (spillIndices.length === 0) {
-    return materializeOutcomeWithSpill(messages, fixedBytes, estimateOutcome, undefined)
-  }
-
   let imageLocators: ReadonlyMap<string, SpillImageLocatorEntry> | undefined
-  if (
-    options.resolveImageLocators
-    && options.sessionId
-    && options.canReadSessionImage === true
-  ) {
+  if (canResolveImages && options.resolveImageLocators && options.sessionId) {
     const candidateMap = new Map<string, ValidatedImageTuple>()
-    for (const idx of spillIndices) {
-      const msg = messages[idx]
+    for (const msg of messages) {
       if (!msg || (msg.role !== 'user' && msg.role !== 'tool')) continue
       for (const block of msg.content) {
         if (block?.type !== 'image') continue
@@ -3121,37 +3160,56 @@ async function fitMessagesWithOptionalSpill(
           ...(options.signal ? { signal: options.signal } : {}),
         })
       } catch {
+        options.signal?.throwIfAborted()
         imageLocators = undefined
       }
     }
   }
 
-  const { content: spillDoc, lineRanges, directoryEndLine } = buildColdReplaySpillDocument(
-    messages,
-    spillIndices,
-    estimateOutcome.toolCallMeta,
-    imageLocators,
-  )
-
-  let realLocator: string | undefined
-  try {
-    const saved = await options.spillText!({
-      sessionId: options.sessionId!,
-      content: spillDoc,
-      suggestedName: 'cold-replay-history.txt',
-    })
-    if (saved && typeof saved.locator === 'string' && saved.locator.trim() !== '') {
-      realLocator = saved.locator.trim()
+  const inline = imageLocators ? { imageLocators } : undefined
+  if (!options.spillText || !options.sessionId) {
+    return fitMessagesToBudgetCore(messages, fixedBytes, budget, inline).fitted
+  }
+  const estimateOutcome = fitMessagesToBudgetCore(messages, fixedBytes, budget, {
+    ...inline,
+    spilled: true,
+    directoryEndLine: 999,
+    estimateAllSpillable: true,
+  })
+  const spillIndices: number[] = []
+  for (let idx = 0; idx < messages.length; idx += 1) {
+    const orig = messages[idx]
+    if (!orig) continue
+    const cur = estimateOutcome.working[idx]
+    if (cur === orig) continue
+    if (estimateOutcome.supersededIndices.has(idx)) continue
+    if (orig.role === 'system' || idx === estimateOutcome.newestSnapshot || isRuntimeSnapshot(orig)) continue
+    if (orig.role === 'tool' && extractMessageSpillInfo(orig) !== undefined && !messageHasImageBlock(orig)) continue
+    if (orig.role === 'assistant' && cur !== undefined && !assistantLostSubstantiveContent(orig, cur)) continue
+    spillIndices.push(idx)
+  }
+  let realCtx: ColdReplaySpillContext | undefined = inline
+  if (spillIndices.length > 0) {
+    const built = buildColdReplaySpillDocument(messages, spillIndices, estimateOutcome.toolCallMeta, imageLocators)
+    try {
+      const saved = (await options.spillText({
+        sessionId: options.sessionId,
+        content: built.content,
+        suggestedName: 'cold-replay-history.txt',
+      })) as { readonly locator?: unknown; readonly path?: unknown } | undefined
+      const hasSavedTarget =
+        (typeof saved?.locator === 'string' && saved.locator.trim() !== '') ||
+        (typeof saved?.path === 'string' && saved.path.trim() !== '')
+      if (hasSavedTarget) {
+        realCtx = { ...inline, spilled: true, lineRanges: built.lineRanges, directoryEndLine: built.directoryEndLine }
+      }
+    } catch (error) {
+      options.onSpillError?.(error)
     }
-  } catch (error) {
-    options.onSpillError?.(error)
   }
 
-  const realCtx: ColdReplaySpillContext | undefined = realLocator
-    ? { locator: realLocator, lineRanges, directoryEndLine }
-    : undefined
   const materialized = materializeOutcomeWithSpill(messages, fixedBytes, estimateOutcome, realCtx)
-  if (materialized.report.finalBytes <= budget) {
+  if (materialized && materialized.report.finalBytes <= budget) {
     return materialized
   }
   return fitMessagesToBudgetCore(messages, fixedBytes, budget, realCtx).fitted
@@ -3217,9 +3275,8 @@ export async function buildFullPrompt(
   const content = buildHeaderBlocks(system, tools, options.enableNativeImageGeneration)
   const latestTaskIdx = messages.findLastIndex(isUserTaskInput)
   const latestCompactionIdx = messages.findLastIndex(isCompactionSummary)
-  const compactedMidTurn = latestCompactionIdx >= 0
-    && latestCompactionIdx > latestTaskIdx
-    && isCompactionMidTurnContinuation(messages)
+  const compactedMidTurn =
+    latestCompactionIdx >= 0 && latestCompactionIdx > latestTaskIdx && isCompactionMidTurnContinuation(messages)
   const taskMidTurn = !compactedMidTurn && isMidTurnColdReplay(messages)
   if (hasPriorConversation(messages)) {
     const historyNotice = compactedMidTurn
@@ -3230,8 +3287,10 @@ export async function buildFullPrompt(
     content.push(textBlock(`${HISTORY_OPEN}${historyNotice}${HISTORY_CLOSE}`))
   }
   const current = currentRequestBlock(messages)
-  const fixedBytes = [...content, ...(current ? [current] : [])]
-    .reduce((sum, block) => sum + (block.type === 'text' ? utf8Bytes(block.text) : 0), 0)
+  const fixedBytes = [...content, ...(current ? [current] : [])].reduce(
+    (sum, block) => sum + (block.type === 'text' ? utf8Bytes(block.text) : 0),
+    0,
+  )
   const fitted = await fitMessagesWithOptionalSpill(
     messages,
     fixedBytes,
@@ -3242,13 +3301,16 @@ export async function buildFullPrompt(
     },
   )
   if (
-    fitted.report.finalBytes < fitted.report.originalBytes
-    || fitted.report.elidedToolResults > 0
-    || fitted.report.droppedMessages > 0
+    fitted.report.finalBytes < fitted.report.originalBytes ||
+    fitted.report.elidedToolResults > 0 ||
+    fitted.report.droppedMessages > 0
   ) {
     options.onBudget?.(fitted.report)
   }
-  await appendMessageContent(content, fitted.messages, options)
+  await appendMessageContent(content, fitted.messages, {
+    ...options,
+    sessionImageCalls: options.sessionImageCalls ?? imageCallIds(messages),
+  })
   if (current) content.push(current)
   return content
 }
@@ -3259,20 +3321,23 @@ export async function buildDeltaPrompt(
 ): Promise<ContentBlock[]> {
   const budget = options.byteBudget ?? FULL_PROMPT_BYTE_BUDGET
   const originalBytes = messages.reduce((sum, message) => sum + encodedMessageTextBytes(message), 0)
-  let toSend: readonly RequestMessage[] = messages
+  let toSend: readonly RequestMessage[] = stripMixedImageSpillNotices(messages)
   if (Number.isFinite(budget) && originalBytes > budget) {
     const fitted = await fitMessagesWithOptionalSpill(messages, 0, budget, options)
     toSend = fitted.messages
     if (
-      fitted.report.finalBytes < fitted.report.originalBytes
-      || fitted.report.elidedToolResults > 0
-      || fitted.report.droppedMessages > 0
+      fitted.report.finalBytes < fitted.report.originalBytes ||
+      fitted.report.elidedToolResults > 0 ||
+      fitted.report.droppedMessages > 0
     ) {
       options.onBudget?.(fitted.report)
     }
   }
   const content: ContentBlock[] = []
-  await appendMessageContent(content, toSend, options)
+  await appendMessageContent(content, toSend, {
+    ...options,
+    sessionImageCalls: options.sessionImageCalls ?? imageCallIds(messages),
+  })
   return content
 }
 
@@ -3328,9 +3393,10 @@ export async function buildCompactionDeltaPrompt(
   const shadowedPrefix = messages.slice(0, -1)
   const content: ContentBlock[] = []
 
-  const isTruncated = options.truncatedPrefix !== undefined
-    ? options.truncatedPrefix
-    : (options.sourceSentCount !== undefined && shadowedPrefix.length < options.sourceSentCount)
+  const isTruncated =
+    options.truncatedPrefix !== undefined
+      ? options.truncatedPrefix
+      : options.sourceSentCount !== undefined && shadowedPrefix.length < options.sourceSentCount
 
   if (isTruncated) {
     let lastShadowed: RequestMessage | undefined
@@ -3351,9 +3417,10 @@ export async function buildCompactionDeltaPrompt(
   }
 
   const scopeBytes = content.reduce((sum, block) => sum + (block.type === 'text' ? utf8Bytes(block.text) : 0), 0)
-  const deltaBatch = options.extraUndeliveredMessages && options.extraUndeliveredMessages.length > 0
-    ? [...options.extraUndeliveredMessages, trailing]
-    : [trailing]
+  const deltaBatch =
+    options.extraUndeliveredMessages && options.extraUndeliveredMessages.length > 0
+      ? [...options.extraUndeliveredMessages, trailing]
+      : [trailing]
   const fitted = await fitMessagesWithOptionalSpill(deltaBatch, scopeBytes, FULL_PROMPT_BYTE_BUDGET, options)
   await appendMessageContent(content, fitted.messages, options)
   return content
@@ -3397,16 +3464,21 @@ export async function buildMidTurnHostContent(
 ): Promise<McpCallToolResult['content']> {
   if (messages.length === 0) return []
   const encoded = messages.map((message) => encodeMessage(message)).join('\n')
-  const content: McpCallToolResult['content'] = [{
-    type: 'text',
-    text: `${MID_TURN_EVENTS_OPEN}\n${MID_TURN_EVENTS_NOTICE_TEXT}\n${encoded}\n${MID_TURN_EVENTS_CLOSE}`,
-  }]
+  const content: McpCallToolResult['content'] = [
+    {
+      type: 'text',
+      text: `${MID_TURN_EVENTS_OPEN}\n${MID_TURN_EVENTS_NOTICE_TEXT}\n${encoded}\n${MID_TURN_EVENTS_CLOSE}`,
+    },
+  ]
   let hasImage = false
   for (const message of messages) {
     for (const block of message.content) {
       if (options.signal?.aborted) throw createAgyLlmError('图像读取已取消', 'AGY_ABORTED')
       if (block.type === 'image') {
-        const image = await imageContent(block, options)
+        const image = await imageContent(
+          block,
+          block.offloaded ? options : imageAccess(message, options, block.attachment),
+        )
         if (image.type === 'image') {
           content.push({ type: 'image', data: image.data, mimeType: image.mimeType })
           hasImage = true

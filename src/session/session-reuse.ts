@@ -90,14 +90,7 @@ const USER_TASK_INPUT_KINDS = new Set<string>([
   'remote-hub-collaboration',
 ])
 
-const HOST_CONTEXT_FORMS = new Set<string>([
-  'instructions',
-  'catalog',
-  'snapshot',
-  'notice',
-  'recall',
-  'context',
-])
+const HOST_CONTEXT_FORMS = new Set<string>(['instructions', 'catalog', 'snapshot', 'notice', 'recall', 'context'])
 
 // [dsh-bundle-antigravity-acp 2026-12-14 -06:00] 现象：工具目录变更注入（`tool-registry`）与
 // `agent-message` 被动上下文形态（`form: 'context'`，区别于真实派工 `form: 'relay'`）若落入已闭合
@@ -125,13 +118,7 @@ const PASSIVE_CONTEXT_SOURCE_KINDS = new Set<string>([
   'tool-registry',
 ])
 
-const PASSIVE_CONTEXT_FORMS = new Set<string>([
-  'instructions',
-  'catalog',
-  'snapshot',
-  'recall',
-  'context',
-])
+const PASSIVE_CONTEXT_FORMS = new Set<string>(['instructions', 'catalog', 'snapshot', 'recall', 'context'])
 
 /**
  * 判断一条 `role === 'user'` 消息是否为真实任务/轮次输入（而非宿主或插件注入的环境上下文/事件通知）。
@@ -170,7 +157,12 @@ export function isActionableTurnWakeup(message: RequestMessage): boolean {
 
 export function messageValue(message: RequestMessage): unknown {
   return message.role === 'tool'
-    ? { role: message.role, content: message.content, toolCallId: message.toolCallId, isError: message.isError === true }
+    ? {
+        role: message.role,
+        content: message.content,
+        toolCallId: message.toolCallId,
+        isError: message.isError === true,
+      }
     : { role: message.role, content: message.content }
 }
 
@@ -205,12 +197,16 @@ export function ownedProvidersForOptions(options: Pick<GenerateOptions, 'provide
 export function routeFingerprint(
   options: Pick<GenerateOptions, 'provider' | 'model' | 'reasoningEffort' | 'system'>,
 ): string {
-  return createHash('sha256').update(stableJson({
-    provider: requestedRoute(options) ?? options.provider,
-    model: options.model,
-    effort: options.reasoningEffort?.toString(),
-    system: options.system ?? '',
-  })).digest('hex')
+  return createHash('sha256')
+    .update(
+      stableJson({
+        provider: requestedRoute(options) ?? options.provider,
+        model: options.model,
+        effort: options.reasoningEffort?.toString(),
+        system: options.system ?? '',
+      }),
+    )
+    .digest('hex')
 }
 
 /**
@@ -219,14 +215,16 @@ export function routeFingerprint(
  * 思考档位是 ACP 的运行时 `config_option`，可在复用或 `session/resume` 时通过
  * `session/set_config_option` 原位切换，无需重开会话或全量重放历史。
  */
-export function routeBaseFingerprint(
-  options: Pick<GenerateOptions, 'provider' | 'model' | 'system'>,
-): string {
-  return createHash('sha256').update(stableJson({
-    provider: requestedRoute(options) ?? options.provider,
-    model: options.model,
-    system: options.system ?? '',
-  })).digest('hex')
+export function routeBaseFingerprint(options: Pick<GenerateOptions, 'provider' | 'model' | 'system'>): string {
+  return createHash('sha256')
+    .update(
+      stableJson({
+        provider: requestedRoute(options) ?? options.provider,
+        model: options.model,
+        system: options.system ?? '',
+      }),
+    )
+    .digest('hex')
 }
 
 /**
@@ -236,13 +234,15 @@ export function routeBaseFingerprint(
  * 切换模型或档位均可在原 ACP 会话上通过 `session/set_config_option` 原位续聊（免重放）；
  * 当 system 本身变化且历史合法时，协调器走 `reset-fresh` 保留历史重建 ACP 会话。
  */
-export function routeSystemFingerprint(
-  options: Pick<GenerateOptions, 'provider' | 'system'>,
-): string {
-  return createHash('sha256').update(stableJson({
-    provider: requestedRoute(options) ?? options.provider,
-    system: options.system ?? '',
-  })).digest('hex')
+export function routeSystemFingerprint(options: Pick<GenerateOptions, 'provider' | 'system'>): string {
+  return createHash('sha256')
+    .update(
+      stableJson({
+        provider: requestedRoute(options) ?? options.provider,
+        system: options.system ?? '',
+      }),
+    )
+    .digest('hex')
 }
 
 /** 仅用于诊断日志：汇总 `messages` 中所有 `role === 'system'` 消息的内容摘要。 */
@@ -253,9 +253,9 @@ export function toolsDigest(tools: GenerateOptions['tools'] | undefined): string
 }
 
 export function systemMessagesDigest(messages: readonly RequestMessage[]): string {
-  return createHash('sha256').update(stableJson(
-    messages.filter((message) => message.role === 'system').map((message) => message.content),
-  )).digest('hex')
+  return createHash('sha256')
+    .update(stableJson(messages.filter((message) => message.role === 'system').map((message) => message.content)))
+    .digest('hex')
 }
 
 /** 判断消息序列是否包含宿主上下文压缩产生的 `compact-checkpoint`。 */
@@ -298,7 +298,9 @@ function hasPrunedToolText(content: readonly ContentBlock[]): boolean {
 }
 
 function hasOffloadedImageBlock(content: readonly ContentBlock[]): boolean {
-  return content.some((block) => block.type === 'image' && (block as { readonly offloaded?: unknown }).offloaded === true)
+  return content.some(
+    (block) => block.type === 'image' && (block as { readonly offloaded?: unknown }).offloaded === true,
+  )
 }
 
 /**
@@ -306,10 +308,11 @@ function hasOffloadedImageBlock(content: readonly ContentBlock[]): boolean {
  * 用于约束跨进程重启后 `coreSkeletonHash` 校验仅对真实宿主缩减生效，防止普通内容篡改绕过。
  */
 export function hasPrunedOrOffloadedMutation(messages: readonly RequestMessage[]): boolean {
-  return messages.some((message) => (
-    (message.role === 'tool' && (hasPrunedToolText(message.content) || hasOffloadedImageBlock(message.content)))
-    || (message.role === 'user' && hasOffloadedImageBlock(message.content))
-  ))
+  return messages.some(
+    (message) =>
+      (message.role === 'tool' && (hasPrunedToolText(message.content) || hasOffloadedImageBlock(message.content))) ||
+      (message.role === 'user' && hasOffloadedImageBlock(message.content)),
+  )
 }
 
 /**
@@ -336,8 +339,8 @@ export function historyMessageMatches(original: RequestMessage, candidate: Reque
     if ((original.isError === true) !== (candidate.isError === true)) return false
 
     if (
-      original.content.length === candidate.content.length
-      && original.content.every((block, index) => contentBlockMatchesWithOffload(block, candidate.content[index]!))
+      original.content.length === candidate.content.length &&
+      original.content.every((block, index) => contentBlockMatchesWithOffload(block, candidate.content[index]!))
     ) {
       return true
     }
@@ -418,8 +421,12 @@ export function prefixHash(messages: readonly RequestMessage[], count: number = 
 }
 
 export function prefixMatches(messages: readonly RequestMessage[], sentCount: number, sentHash: string): boolean {
-  return Number.isSafeInteger(sentCount) && sentCount >= 0 && sentCount <= messages.length
-    && prefixHash(messages, sentCount) === sentHash
+  return (
+    Number.isSafeInteger(sentCount) &&
+    sentCount >= 0 &&
+    sentCount <= messages.length &&
+    prefixHash(messages, sentCount) === sentHash
+  )
 }
 
 /** 提取排除 `role === 'developer'` 后的对话主干消息（`system / user / assistant / tool`）。 */
@@ -799,8 +806,8 @@ export function hasPairedCrossTurnToolSteps(
   const firstTaskInputIndex = fresh.findIndex((message) => isUserTaskInput(message))
   if (firstTaskInputIndex < 0) {
     if (
-      options?.allowMissingExpectedOutput === true
-      && (expectedOutputHash === undefined || expectedOutputHash === EMPTY_OUTPUT_HASH)
+      options?.allowMissingExpectedOutput === true &&
+      (expectedOutputHash === undefined || expectedOutputHash === EMPTY_OUTPUT_HASH)
     ) {
       return hasPairedToolStepsInSegment(fresh, { requireAllSettled: true })
     }
@@ -830,8 +837,8 @@ export function hasPairedCrossTurnToolSteps(
   }
   const beforeTaskInput = fresh.slice(0, firstTaskInputIndex)
   if (
-    beforeTaskInput.some((message) => message.role === 'tool')
-    && !hasPairedToolStepsInSegment(beforeTaskInput, { requireAllSettled: false })
+    beforeTaskInput.some((message) => message.role === 'tool') &&
+    !hasPairedToolStepsInSegment(beforeTaskInput, { requireAllSettled: false })
   ) {
     return false
   }
@@ -1014,9 +1021,10 @@ export class ContinuationState {
     while (histIdx < this.#history.length && prefIdx < prefix.length) {
       const entry = this.#history[histIdx]!
       const message = prefix[prefIdx]!
-      const matched = (entry.role === 'system' && message.role === 'system')
-        || (messageId(message) === entry.id && stableJson(messageValue(message)) === entry.value)
-        || historyMessageMatches(entry.message, message)
+      const matched =
+        (entry.role === 'system' && message.role === 'system') ||
+        (messageId(message) === entry.id && stableJson(messageValue(message)) === entry.value) ||
+        historyMessageMatches(entry.message, message)
       if (matched) {
         histIdx += 1
         prefIdx += 1

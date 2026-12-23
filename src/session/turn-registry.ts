@@ -11,9 +11,9 @@
 
 import { withAbort } from '../core/abort.js'
 import type { AgentLink } from '../protocol/agent-link.js'
+import type { ReloadState } from './reload-handoff.js'
 import type { ContinuationState } from './session-reuse.js'
 import type { PromptTurn } from './turn-runner.js'
-import type { ReloadState } from './reload-handoff.js'
 
 export interface ActiveConversation {
   turn: PromptTurn
@@ -69,7 +69,6 @@ export class TurnRegistry {
   getByKey(lockKey: string): ActiveConversation | undefined {
     return this.#turnsByKey.get(lockKey)
   }
-
 
   activeValues(): IterableIterator<ActiveConversation> {
     return this.#turnsBySession.values()
@@ -131,7 +130,10 @@ export class TurnRegistry {
   async acquireConversationLock(key: string, signal?: AbortSignal): Promise<() => void> {
     if (this.#reload && this.#acquireReloadLock && !this.#reload.locks.has(key)) {
       const releaseShared = await this.#acquireReloadLock(key, signal)
-      const releaseLocal = await this.#acquireLocalLock(key, signal).catch(error => { releaseShared(); throw error })
+      const releaseLocal = await this.#acquireLocalLock(key, signal).catch((error) => {
+        releaseShared()
+        throw error
+      })
       let released = false
       return () => {
         if (released) return
@@ -242,7 +244,10 @@ export class TurnRegistry {
     try {
       await Promise.race([
         active.turn.settled(),
-        new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); timer.unref?.() }),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs)
+          timer.unref?.()
+        }),
       ])
     } finally {
       if (timer) clearTimeout(timer)

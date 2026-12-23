@@ -5,8 +5,8 @@
  * 透出上游错误通告；本模块将其结构化映射为 DSH `LlmFailure`，避免误判为成功回复或令 `/goal` 空转。
  */
 import type { LlmFailure } from '@deepseek-ai/dsh-llm'
-import { redactSensitiveText } from '../runtime/redact.js'
 import { AGY_TURN_ERROR, AGY_TURN_UNEXPECTED } from '../core/errors.js'
+import { redactSensitiveText } from '../runtime/redact.js'
 
 export { AGY_TURN_ERROR, AGY_TURN_UNEXPECTED }
 
@@ -29,7 +29,10 @@ export function mayStillBecomeUpstreamErrorNotice(text: string, toolCallSeen: bo
   if (trimmedStart.length === 0) return text.length <= MAX_BUFFERED_NOTICE_CHARS
   if (text.length > MAX_BUFFERED_NOTICE_CHARS) return false
   if (/^⚠\s+agent executor error\s*:/i.test(trimmedStart)) {
-    return trimmedStart.split(/\r?\n/).slice(1).every((line) => line.trim() === '' || mayStillBeExecutorTrailer(line))
+    return trimmedStart
+      .split(/\r?\n/)
+      .slice(1)
+      .every((line) => line.trim() === '' || mayStillBeExecutorTrailer(line))
   }
   if (/\r?\n\s*\S/.test(trimmedStart)) return false
   if (trimmedStart.startsWith('⚠')) return true
@@ -96,7 +99,10 @@ export function classifyUpstreamErrorNotice(text: string, toolCallSeen: boolean)
     // Tested with framed ACP text, not a live account.
     if (!isQuota && code && code !== '429') {
       const failure: LlmFailure & { upstreamStatus?: string } = {
-        code, status: Number(code), message: redactSensitiveText(text), ...(status ? { upstreamStatus: status } : {}),
+        code,
+        status: Number(code),
+        message: redactSensitiveText(text),
+        ...(status ? { upstreamStatus: status } : {}),
       }
       return failure
     }
