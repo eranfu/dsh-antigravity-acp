@@ -4,6 +4,26 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 2.5.0 · 2026-12-24（无破坏适配 DSH `v0.4.0-alpha.1`，同时兼容 DSH `0.3.x` 与 `0.4.x`）
+
+- **兼容：放宽宿主版本区间并升级开发期类型基线至 DSH `0.4.0-alpha.1` / `cordis@4.2.2-alpha.3`**（[package.json](../package.json)、[package-lock.json](../package-lock.json)、[README.md](../README.md)、[docs/reference.md](reference.md)）：
+  - `engines.dsh` 与 `@deepseek-ai/dsh-{llm,subprocess,typert-protocol}` `peerDependencies` 统一放宽至 `>=0.3.0-rc.1 <0.5.0-0`（`@deepseek-ai/cordis` 为 `>=4.2.0 <5.0.0-0`），确保同时支持 DSH `0.3.x` 与 `0.4.x`（含 `0.4.0-alpha.1`），无破坏性变更。
+  - `devDependencies` 升级至 `@deepseek-ai/dsh-*@0.4.0-alpha.1` 与 `@deepseek-ai/cordis@4.2.2-alpha.3`，编译期严格对齐 `EventOptions`、`dsh-llm@0.4.0-alpha.1` 新增字段与 `cordis` 关联服务契约。
+- **适配：客户端 `remote:*` / `remote.*` 关联服务双键自适应，移除静态关联键耦合**（[src/client/index.tsx](../src/client/index.tsx)、[src/client/remote.ts](../src/client/remote.ts)、[src/index.ts](../src/index.ts)、[src/remote/service.ts](../src/remote/service.ts)、[src/client/model-menu.tsx](../src/client/model-menu.tsx)）：
+  - `clientPlugin.inject` 收敛为稳定顶层服务键 `['slots', 'remote', 'theme', 'uiResponsive']`，不再硬编码 `remote.settings` 或 `remote:settings`。
+  - `readRemoteFace` 与新增的 `createSettingsRemoteFacade` 统一通过非抛出 `ctx.get()` 优先解析规范冒号键（`remote:antigravity` / `remote:settings`，DSH `0.4.x`，不依赖将在后续版本移除的 P19 点号过渡兼容），并在 DSH `0.3.x` 上无缝回退点号键（`remote.antigravity` / `remote.settings`），避免触碰未声明的 `ctx.remote.*` 属性。
+- **验证**：已用实机 DSH `0.3.0-rc.4` `evaluatePluginCompatibility` 与 `0.4.0-alpha.1` semver 校验双端放行；`npm run check`（27 套件，365 passed / 4 skipped）与 `CI=true npm run check`（26 套件通过 / 1 跳过，363 passed / 6 skipped）全部通过；已补充 `0.4.x` 冒号键 / `0.3.x` 点号键双路径与未注入属性保护回归测试（[tests/manifest-compat.test.ts](../tests/manifest-compat.test.ts)、[tests/client-bundle.test.ts](../tests/client-bundle.test.ts)、[tests/client-remote-mount.test.ts](../tests/client-remote-mount.test.ts)、[tests/client-ui.test.ts](../tests/client-ui.test.ts)）。
+
+## 2.4.10 · 2026-12-23（修复 Windows 官方 CLI 一键安装前端超时并新增实时下载进度条）
+
+- **修复：对齐前端 `installCli` RPC 超时上限并放宽 Windows Defender 重命名重试窗口**（[src/client/remote.ts](../src/client/remote.ts)、[src/runtime/agy-cli-install.ts](../src/runtime/agy-cli-install.ts)）：
+  - 将客户端等待 `installCli` 的超时上限（`INSTALL_CLI_TIMEOUT_MS`）从 `180s`（3 分钟）提升至 `16.5` 分钟（严格大于宿主 `60s` manifest + `15m` 下载上限与落盘重试余量），解决 Windows 333 MB 未压缩 `agy.exe` 在慢速网络下载超过 3 分钟时前端提前误报 `Host request timed out; please retry` 的问题。
+  - 将 Windows 安装落盘的 `renameWithRetry` 窗口从 `6 次 / 100ms`（约 2.1s）放宽至 `10 次 / 250ms`（约 13.75s），提升对 Windows Defender 实时扫描大体积 `.exe` 短锁的容错。
+- **新增：官方 `agy` CLI 下载实时可视化进度条与重连进度回放**（[src/shared/rpc-contract.ts](../src/shared/rpc-contract.ts)、[src/runtime/agy-cli-install.ts](../src/runtime/agy-cli-install.ts)、[src/remote/service.ts](../src/remote/service.ts)、[src/index.ts](../src/index.ts)、[src/client/settings/AccountsTab.tsx](../src/client/settings/AccountsTab.tsx)、[locale/zh.json](../locale/zh.json)、[locale/en.json](../locale/en.json)）：
+  - 扩展 `AntigravityEvent` 支持 `cli-install-progress` 与严格校验的结构化 `CliInstallProgress`（`manifest` / `downloading` / `verifying` / `writing`、版本号、已下载/总字节、百分比与下载速率），每 500ms 节流推送并在宿主缓存当前在途快照供页面刷新或跨标签重连时立即回放。
+  - 在设置页「账号」标签复用 `dsh-provider-ui` 的 `QuotaProgressBar`（`tone="brand"`）渲染实时进度条卡片，展示当前阶段、百分比、已下载/总大小与下载速率（MB/s），支持中英文切换，安装完成或失败后自动收起。
+- **验证**：`npm run check`（27 套件，364 passed / 4 skipped）与 `CI=true npm run check`（26 套件通过 / 1 跳过，362 passed / 6 skipped）全部通过；已补充共享契约、Windows 流式进度上报、`watchEvents` 重连回放与前端 `QuotaProgressBar` 渲染回归测试（[tests/settings-and-shared.test.ts](../tests/settings-and-shared.test.ts)、[tests/agy-cli-install.test.ts](../tests/agy-cli-install.test.ts)、[tests/remote-and-plugin.test.ts](../tests/remote-and-plugin.test.ts)、[tests/client-ui.test.ts](../tests/client-ui.test.ts)）。
+
 ## 2.4.9 · 2026-12-23（原生回读落盘文本带内拒绝、Windows 官方 CLI 一键安装与 `agy 1.6.3` 基线同步）
 
 - **修复：收窄原生读取的 `force_ask` 范围到插件实际可能放行的两类会话图片（#37）**（[src/runtime/custom-agent.ts](../src/runtime/custom-agent.ts)、[src/session/media-path-guard.ts](../src/session/media-path-guard.ts)、[src/shared/media-patterns.ts](../src/shared/media-patterns.ts)、[docs/claims.md](claims.md) #79、[docs/reference.md](reference.md)）：

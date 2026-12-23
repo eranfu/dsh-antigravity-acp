@@ -1,6 +1,6 @@
 {
   "name": "dsh-bundle-antigravity-acp",
-  "version": "2.4.9-team.3",
+  "version": "2.5.0-team.1",
   "description": "DeepSeek Harness host bundle that talks to the official Antigravity ACP server over stdio (Agent Client Protocol v1).",
   "displayName": "Antigravity ACP",
   "keywords": [
@@ -33,7 +33,7 @@
   },
   "engines": {
     "node": "^24.22.3 || >=26.13.1",
-    "dsh": ">=0.3.0-rc.1 <0.4.0-0"
+    "dsh": ">=0.3.0-rc.1 <0.5.0-0"
   },
   "dsh": {
     "bundle": {
@@ -71,11 +71,11 @@
     "prepublishOnly": "node -e \"if (process.env.GITHUB_ACTIONS !== 'true' && process.env.ALLOW_LOCAL_PUBLISH !== '1') { console.error('Refusing local npm publish: push a v* git tag to let .github/workflows/publish.yml publish with provenance (or set ALLOW_LOCAL_PUBLISH=1 to override).'); process.exit(1); }\""
   },
   "peerDependencies": {
-    "@deepseek-ai/schemastery": "^3.20.0",
-    "@deepseek-ai/cordis": ">=4.2.0 <5",
-    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.1 <0.4.0-0",
-    "@deepseek-ai/dsh-subprocess": ">=0.3.0-rc.1 <0.4.0-0",
-    "@deepseek-ai/dsh-typert-protocol": ">=0.3.0-rc.1 <0.4.0-0"
+    "@deepseek-ai/cordis": ">=4.2.0 <5.0.0-0",
+    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.1 <0.5.0-0",
+    "@deepseek-ai/dsh-subprocess": ">=0.3.0-rc.1 <0.5.0-0",
+    "@deepseek-ai/dsh-typert-protocol": ">=0.3.0-rc.1 <0.5.0-0",
+    "@deepseek-ai/schemastery": "^3.20.0"
   },
   "dependencies": {
     "undici": "8.12.2"
@@ -83,13 +83,12 @@
   "devDependencies": {
     "@agentclientprotocol/sdk": "1.4.0",
     "@biomejs/biome": "^2.6.11",
-    "@deepseek-ai/cordis": "4.2.0",
-    "@deepseek-ai/dsh-attachment": "0.3.0-rc.1",
-    "@deepseek-ai/dsh-llm": "0.3.0-rc.1",
-    "@deepseek-ai/dsh-session": "0.3.0-rc.1",
-    "@deepseek-ai/schemastery": "3.20.0",
-    "@deepseek-ai/dsh-subprocess": "0.3.0-rc.1",
-    "@deepseek-ai/dsh-typert-protocol": "0.3.0-rc.1",
+    "@deepseek-ai/cordis": "4.2.2-alpha.3",
+    "@deepseek-ai/dsh-attachment": "0.4.0-alpha.1",
+    "@deepseek-ai/dsh-llm": "0.4.0-alpha.1",
+    "@deepseek-ai/dsh-session": "0.4.0-alpha.1",
+    "@deepseek-ai/dsh-subprocess": "0.4.0-alpha.1",
+    "@deepseek-ai/dsh-typert-protocol": "0.4.0-alpha.1",
     "@modelcontextprotocol/sdk": "1.32.1",
     "@types/node": "^24.19.5",
     "@types/react": "~19.3.3",
@@ -100,7 +99,8 @@
     "react-dom": "^19.3.1",
     "rolldown": "^1.2.14",
     "typescript": "^5.9.3",
-    "vitest": "^5.0.4"
+    "vitest": "^5.0.4",
+    "@deepseek-ai/schemastery": "3.20.0"
   },
   "license": "MIT"
 }

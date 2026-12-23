@@ -1,5 +1,5 @@
 /**
- * `remote.antigravity` 宿主 Typert RPC 服务。
+ * `remote:antigravity` 宿主 Typert RPC 服务。
  *
  * - 复用 `src/shared/rpc-contract.ts` 单一声明式契约（12 个一元方法 + `watchEvents` 实时事件流）；
  * - 复用 `src/shared/retry.ts` 的 HMR 冲突重试与 `src/storage/dir-lock.ts` 的按目录存储锁；
@@ -18,6 +18,7 @@ import {
   type AccountsResult,
   ANTIGRAVITY_REMOTE_INVOCATIONS,
   type AntigravityEvent,
+  type CliInstallProgress,
   type ImportRefreshTokenRequest,
   type InstallCliResult,
   type ListModelsRequest,
@@ -76,7 +77,7 @@ export function registerAntigravityRemote(ctx: Context): void {
     scope.effect(() => {
       const candidate: unknown = scope.get('typert')
       if (!isRegistrar(candidate)) {
-        ctx.logger?.warn?.('antigravity-acp: typert 服务不可用，remote.antigravity 未注册')
+        ctx.logger?.warn?.('antigravity-acp: typert 服务不可用，remote:antigravity 未注册')
         return () => undefined
       }
       const registrar = candidate
@@ -93,19 +94,19 @@ export function registerAntigravityRemote(ctx: Context): void {
             invocations: [...ANTIGRAVITY_REMOTE_INVOCATIONS],
           })
           ctx.logger?.info?.(
-            `antigravity-acp: 已注册 remote.${REMOTE_SERVICE_NAME}（${ANTIGRAVITY_REMOTE_INVOCATIONS.length} 个方法）`,
+            `antigravity-acp: 已注册 remote:${REMOTE_SERVICE_NAME}（${ANTIGRAVITY_REMOTE_INVOCATIONS.length} 个方法）`,
           )
           return dispose
         },
         release: (dispose) => dispose(),
         onFirstConflict: () => {
-          ctx.logger?.info?.('antigravity-acp: remote.antigravity 暂被上一实例占用（HMR 重载中），等待其释放后补注册')
+          ctx.logger?.info?.('antigravity-acp: remote:antigravity 暂被上一实例占用（HMR 重载中），等待其释放后补注册')
         },
         onExhausted: (error) => {
-          ctx.logger?.warn?.('antigravity-acp: remote.antigravity 注册失败（重试次数已耗尽）', error)
+          ctx.logger?.warn?.('antigravity-acp: remote:antigravity 注册失败（重试次数已耗尽）', error)
         },
         onFatal: (error) => {
-          ctx.logger?.warn?.('antigravity-acp: remote.antigravity 注册失败', error)
+          ctx.logger?.warn?.('antigravity-acp: remote:antigravity 注册失败', error)
         },
       })
     }, 'antigravity-acp: remote registration')
@@ -115,7 +116,7 @@ export function registerAntigravityRemote(ctx: Context): void {
 export interface AntigravityRemoteOptions {
   accounts: AccountsManager
   listModels: (force: boolean) => Promise<ModelsResult>
-  installCli: () => Promise<InstallCliResult>
+  installCli: (onProgress?: (progress: CliInstallProgress, stage: string) => void) => Promise<InstallCliResult>
   resolveCli?: () => { run: CliRun; cliPath: string } | undefined
   /** 从活跃 ACP `session/new` 的 `_meta.antigravity.tier.name` 补齐 `agy usage --json` 缺失的套餐名。 */
   readPlanName?: (accountId: string) => string | undefined
@@ -136,6 +137,7 @@ export class AntigravityRemoteService extends TypertRemoteService {
   private readonly _eventListeners = new Set<(event: AntigravityEvent) => void>()
   private readonly _disposeController = new AbortController()
   private _installInflight: Promise<InstallCliResult> | undefined
+  private _lastInstallProgressEvent: AntigravityEvent | undefined
   private readonly _options: AntigravityRemoteOptions
 
   constructor(ctx: Context, options: AntigravityRemoteOptions) {
@@ -213,6 +215,9 @@ export class AntigravityRemoteService extends TypertRemoteService {
     }
 
     this._eventListeners.add(push)
+    if (this._lastInstallProgressEvent) {
+      push(this._lastInstallProgressEvent)
+    }
     lifecycleSignal.addEventListener('abort', onAbort, { once: true })
     try {
       while (!lifecycleSignal.aborted) {
@@ -286,17 +291,36 @@ export class AntigravityRemoteService extends TypertRemoteService {
 
   async installCli(): Promise<InstallCliResult> {
     if (this._installInflight) return this._installInflight
-    const run = this._options.installCli()
+    const run = this._options.installCli((progress, stage) => {
+      const event: AntigravityEvent = {
+        kind: 'cli-install-progress',
+        message: stage,
+        installProgress: progress,
+        timestamp: Date.now(),
+      }
+      this._lastInstallProgressEvent = event
+      this.emitEvent(event)
+    })
     this._installInflight = run
+    let installed = false
     try {
       const result = await run
+      installed = result.installed
       if (result.installed) {
+        this._lastInstallProgressEvent = undefined
         this.emitEvent({ kind: 'accounts-changed', timestamp: Date.now() })
         this.emitEvent({ kind: 'models-changed', timestamp: Date.now() })
       }
       return result
     } finally {
-      if (this._installInflight === run) this._installInflight = undefined
+      if (this._installInflight === run) {
+        this._installInflight = undefined
+        const hadProgress = this._lastInstallProgressEvent !== undefined
+        this._lastInstallProgressEvent = undefined
+        if (!installed && hadProgress) {
+          this.emitEvent({ kind: 'cli-install-progress', timestamp: Date.now() })
+        }
+      }
     }
   }
 

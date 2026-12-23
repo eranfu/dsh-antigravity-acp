@@ -3,7 +3,7 @@
  *
  * 不导入 Node 原生模块，不注册 `settings.section` / `plugins.bundle.config` 或依赖 `remote.settings`。
  * - 通过 `dsh-provider-ui@1.2.3` 注册输入框额度药丸和模型菜单选项及子面板；
- * - `remote.antigravity` 不写进 `inject`，采用共享 `startConflictRetry` 挂载并启动 `watchEvents` 实时流。
+ * - `remote:antigravity` / `remote.antigravity` 不写进 `inject`，采用共享 `startConflictRetry` 挂载并启动 `watchEvents` 实时流。
  */
 import {
   type Disposer,
@@ -21,7 +21,12 @@ import { PACKAGE_NAME } from '../shared/rpc-contract.js'
 import { type ClientLocaleServiceLike, registerClientLocales, resolveProviderUiMessages } from './i18n.js'
 import { AgYModelMenuOption, AgYModelMenuPane, MODEL_MENU_PANE_KEY } from './model-menu.js'
 import { AgYQuotaPill, type ModelDirectoryStoreLike } from './quota-view.js'
-import { type ClientContextLike, createAntigravityClientApi, mountAntigravityRemote } from './remote.js'
+import {
+  type ClientContextLike,
+  createAntigravityClientApi,
+  createSettingsRemoteFacade,
+  mountAntigravityRemote,
+} from './remote.js'
 
 interface ClientCordisContext extends ClientContextLike, DshClientContext {
   slots: DshSlotRegistry
@@ -44,6 +49,7 @@ const clientPlugin = {
     ctx.effect(() => registerClientLocales(getLocale()), 'antigravity-acp: locales')
 
     const api = createAntigravityClientApi(ctx)
+    const settingsRemote = createSettingsRemoteFacade(ctx)
 
     ctx.effect(
       () =>
@@ -70,7 +76,7 @@ const clientPlugin = {
       const renderQuotaPill = (props: DshComposerSlotProps) => {
         const sessionId = props.sessionId
         const store = sessionId ? scope.modelDirectories?.directoryFor(sessionId)?.store : undefined
-        return <AgYQuotaPill store={store} api={api} remote={ctx.remote} locale={getLocale()} />
+        return <AgYQuotaPill store={store} api={api} remote={settingsRemote} locale={getLocale()} />
       }
       renderQuotaPill.displayName = 'AntigravityBoundQuotaPill'
 
