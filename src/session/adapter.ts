@@ -77,8 +77,15 @@ import {
   currentRequestBlock,
   hasPriorProviderConversation,
   lastAssistantFromOtherProvider,
+  READ_SESSION_IMAGE_TOOL_NAME,
 } from './transcript.js'
-import type { ColdReplaySpillCache, ColdReplaySpillWriter, ImageReader, ImageContentOptions } from './transcript.js'
+import type {
+  ColdReplaySpillCache,
+  ColdReplaySpillWriter,
+  ImageContentOptions,
+  ImageReader,
+  SpillImageLocatorResolver,
+} from './transcript.js'
 import { TurnRegistry } from './turn-registry.js'
 import type { ActiveConversation } from './turn-registry.js'
 import { AGY_TURN_ERROR, isModelNotFoundErrorText, PromptTurn } from './turn-runner.js'
@@ -161,6 +168,10 @@ export interface AntigravityAdapterOptions {
   canReadImages?: () => boolean
   /** 将冷重放被裁消息与中等工具输出写入会话私有 `0700` `cold-replay-history.txt`（缺席或抛错平滑降级）。 */
   spillText?: ColdReplaySpillWriter
+  /** 在冷重放落盘前按同会话 5 元组准入与归档祖先链门禁解析图像定位引导。 */
+  resolveImageLocators?: SpillImageLocatorResolver
+  /** 当请求工具列表仅暴露 PTC `run_code` 时，按目标会话作用域核验指定工具是否在 PTC 绑定中可用。 */
+  hasPtcToolBinding?: (toolName: string, dshSessionId?: string) => boolean
   /** 会话卸载（`releaseConversation`）或适配器销毁时联动清理外层 spill 幂等缓存。 */
   onReleaseSpillCache?: (dshSessionId?: string) => void
   log?: AdapterLog
@@ -1452,10 +1463,17 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     let promptContent: PromptContent
     try {
       const imageOpts = this.#resolveTurnImageOptions(options.signal, link)
+      const hasRunCode = tools.some((tool) => tool?.name === 'run_code')
+      const resolveToolAvailable = (toolName: string): boolean => {
+        if (tools.some((tool) => tool?.name === toolName)) return true
+        return hasRunCode && this.#options.hasPtcToolBinding?.(toolName, options.sessionId) === true
+      }
       const spillOpts = options.sessionId && this.#options.spillText
         ? {
             sessionId: options.sessionId,
             spillText: this.#spillCache.spillText,
+            canReadSessionImage: resolveToolAvailable(READ_SESSION_IMAGE_TOOL_NAME),
+            ...(this.#options.resolveImageLocators ? { resolveImageLocators: this.#options.resolveImageLocators } : {}),
             onSpillError: (err: unknown) => {
               this.#options.log?.warn('antigravity-acp: 冷重放历史私有落盘失败，平滑降级为内联防重放台账', err)
             },

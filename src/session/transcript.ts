@@ -4,7 +4,7 @@
  */
 import { createHash } from 'node:crypto'
 import type { ContentBlock as DshContentBlock, ImageBlock, RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
-import type { ImageAttachmentRef, StoredImageAttachment } from '@deepseek-ai/dsh-attachment'
+import type { AttachmentStore, ImageAttachmentRef, StoredImageAttachment } from '@deepseek-ai/dsh-attachment'
 import type { ContentBlock } from '@agentclientprotocol/sdk'
 import type { McpCallToolResult } from '../bridge/mcp-types.js'
 import { createAgyLlmError, withAbort } from '../core/abort.js'
@@ -667,6 +667,424 @@ export function createColdReplaySpillCache(
   }
 }
 
+export const READ_SESSION_IMAGE_TOOL_NAME = 'read_session_image'
+
+export const ALLOWED_IMAGE_MEDIA_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const
+export type AllowedImageMediaType = (typeof ALLOWED_IMAGE_MEDIA_TYPES)[number]
+
+export interface ValidatedImageTuple {
+  readonly attachmentId: string
+  readonly mediaType: AllowedImageMediaType
+  readonly bytes: number
+  readonly width: number
+  readonly height: number
+}
+
+export function isCanonicalAttachmentId(value: unknown): value is string {
+  return typeof value === 'string' && value.length === 71 && /^sha256:[a-f0-9]{64}$/.test(value)
+}
+
+export function isPositiveSafeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+}
+
+export function isAllowedImageMediaType(value: unknown): value is AllowedImageMediaType {
+  return typeof value === 'string' && (ALLOWED_IMAGE_MEDIA_TYPES as readonly string[]).includes(value)
+}
+
+export function validateImageTuple(raw: unknown): ValidatedImageTuple | undefined {
+  if (typeof raw !== 'object' || raw === null) return undefined
+  let attachmentId: unknown
+  let mediaType: unknown
+  let bytes: unknown
+  let width: unknown
+  let height: unknown
+  try {
+    const rec = raw as Record<string, unknown>
+    attachmentId = rec.attachmentId
+    mediaType = rec.mediaType
+    bytes = rec.bytes
+    width = rec.width
+    height = rec.height
+  } catch {
+    return undefined
+  }
+  if (
+    !isCanonicalAttachmentId(attachmentId)
+    || !isAllowedImageMediaType(mediaType)
+    || !isPositiveSafeInteger(bytes)
+    || !isPositiveSafeInteger(width)
+    || !isPositiveSafeInteger(height)
+  ) {
+    return undefined
+  }
+  return {
+    attachmentId,
+    mediaType,
+    bytes,
+    width,
+    height,
+  }
+}
+
+export function formatImageTupleKey(tuple: ValidatedImageTuple): string {
+  return `${tuple.attachmentId}|${tuple.mediaType}|${tuple.bytes}|${tuple.width}x${tuple.height}`
+}
+
+export interface SessionPersistenceStatLike {
+  stat?(
+    id: string,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<{ readonly header?: { readonly id?: unknown; readonly parentSession?: unknown } } | undefined>
+}
+
+export interface SessionArchiveLineageCheck {
+  readonly archived: boolean
+  readonly recheck: () => boolean
+}
+
+const FAIL_CLOSED_ARCHIVE_LINEAGE: SessionArchiveLineageCheck = {
+  archived: true,
+  recheck: () => true,
+}
+
+/**
+ * 校验当前会话及其完整 `parentSession` 祖先链是否处于活动未归档状态（fail-closed）：
+ * - `workspaceRegistry === undefined` 时宿主未挂载工作区归档注册表，返回 `{ archived: false, recheck }`（若中途挂载则 `recheck()` 立即转 fail-closed）；
+ * - 在任何 `await` 前快照 `archivedSessionIds`（拒绝非对象、空串/空白、非字符串以及数组重复项），并提供 `recheck()` 在 `stat`/`resolveModelInfo`/`readImage` 后核验数组引用与集合内容均未发生变更；
+ * - 沿 `parentSession` 逐级向上回溯（深度上限 256，环路 fail-closed）：若中间父会话已从内存 `sessions` 卸载，使用 O(1) `sessionPersistence.stat(parentId)` 读取单会话头（零 `list()` 全目录枚举、零写租约）；任何悬空、损坏、不可读或非合法字符串的 `parentSession` 一律 fail-closed（`true`）。
+ */
+export async function verifySessionArchiveLineage(input: {
+  readonly sessionId: string
+  readonly liveSession: unknown
+  readonly sessionsService: { get?(id: string): unknown } | undefined
+  readonly getWorkspaceRegistry: () => unknown
+  readonly getSessionPersistence?: () => SessionPersistenceStatLike | undefined
+  readonly signal?: AbortSignal
+}): Promise<SessionArchiveLineageCheck> {
+  const { sessionId, liveSession, sessionsService, getWorkspaceRegistry, getSessionPersistence, signal } = input
+  signal?.throwIfAborted()
+  let initialRegistry: unknown
+  try {
+    initialRegistry = getWorkspaceRegistry()
+  } catch {
+    return FAIL_CLOSED_ARCHIVE_LINEAGE
+  }
+  if (initialRegistry === undefined) {
+    return {
+      archived: false,
+      recheck: () => {
+        try {
+          return getWorkspaceRegistry() !== undefined
+        } catch {
+          return true
+        }
+      },
+    }
+  }
+  if (initialRegistry === null || typeof initialRegistry !== 'object') {
+    return FAIL_CLOSED_ARCHIVE_LINEAGE
+  }
+
+  let source: unknown
+  try {
+    source = (initialRegistry as { archivedSessionIds?: unknown }).archivedSessionIds
+  } catch {
+    return FAIL_CLOSED_ARCHIVE_LINEAGE
+  }
+  if (
+    source === undefined
+    || source === null
+    || typeof source === 'string'
+    || typeof (source as Iterable<unknown>)[Symbol.iterator] !== 'function'
+  ) {
+    return FAIL_CLOSED_ARCHIVE_LINEAGE
+  }
+
+  const isArraySource = Array.isArray(source)
+  const archived = new Set<string>()
+  let count = 0
+  try {
+    for (const item of source as Iterable<unknown>) {
+      if (typeof item !== 'string' || item.length === 0 || /^\s|\s$/.test(item)) {
+        return FAIL_CLOSED_ARCHIVE_LINEAGE
+      }
+      archived.add(item)
+      count += 1
+    }
+  } catch {
+    return FAIL_CLOSED_ARCHIVE_LINEAGE
+  }
+  if (isArraySource && archived.size !== count) {
+    return FAIL_CLOSED_ARCHIVE_LINEAGE
+  }
+
+  const recheck = (): boolean => {
+    try {
+      const curRegistry = getWorkspaceRegistry()
+      if (curRegistry === undefined || curRegistry === null || typeof curRegistry !== 'object') {
+        return true
+      }
+      const current = (curRegistry as { archivedSessionIds?: unknown }).archivedSessionIds
+      if (
+        current === undefined
+        || current === null
+        || typeof current === 'string'
+        || typeof (current as Iterable<unknown>)[Symbol.iterator] !== 'function'
+      ) {
+        return true
+      }
+      if (isArraySource) {
+        if (!Array.isArray(current) || current !== source || current.length !== archived.size) {
+          return true
+        }
+        const seen = new Set<string>()
+        for (const item of current) {
+          if (typeof item !== 'string' || !archived.has(item) || seen.has(item)) return true
+          seen.add(item)
+        }
+        return seen.size !== archived.size
+      }
+      if (Array.isArray(current)) return true
+      const seen = new Set<string>()
+      for (const item of current as Iterable<unknown>) {
+        if (typeof item !== 'string' || !archived.has(item)) return true
+        seen.add(item)
+      }
+      return seen.size !== archived.size
+    } catch {
+      return true
+    }
+  }
+
+  if (typeof sessionId !== 'string' || sessionId.length === 0 || /^\s|\s$/.test(sessionId)) {
+    return FAIL_CLOSED_ARCHIVE_LINEAGE
+  }
+  if (!liveSession || typeof liveSession !== 'object') {
+    return FAIL_CLOSED_ARCHIVE_LINEAGE
+  }
+
+  let curId = sessionId
+  let curHeader: { readonly id?: unknown; readonly parentSession?: unknown } | undefined
+  try {
+    curHeader = (liveSession as { header?: { id?: unknown; parentSession?: unknown } }).header
+  } catch {
+    return FAIL_CLOSED_ARCHIVE_LINEAGE
+  }
+  if (!curHeader || typeof curHeader !== 'object') {
+    return FAIL_CLOSED_ARCHIVE_LINEAGE
+  }
+  if (curHeader.id !== undefined && curHeader.id !== curId) {
+    return FAIL_CLOSED_ARCHIVE_LINEAGE
+  }
+
+  const visited = new Set<string>()
+  for (let depth = 0; depth < 256; depth += 1) {
+    signal?.throwIfAborted()
+    if (archived.has(curId) || visited.has(curId)) {
+      return FAIL_CLOSED_ARCHIVE_LINEAGE
+    }
+    visited.add(curId)
+
+    let parentRaw: unknown
+    try {
+      parentRaw = curHeader.parentSession
+    } catch {
+      return FAIL_CLOSED_ARCHIVE_LINEAGE
+    }
+    if (parentRaw === undefined) {
+      if (recheck()) return FAIL_CLOSED_ARCHIVE_LINEAGE
+      return { archived: false, recheck }
+    }
+    if (typeof parentRaw !== 'string' || parentRaw.length === 0 || /^\s|\s$/.test(parentRaw)) {
+      return FAIL_CLOSED_ARCHIVE_LINEAGE
+    }
+    if (archived.has(parentRaw)) {
+      return FAIL_CLOSED_ARCHIVE_LINEAGE
+    }
+
+    let liveParent: unknown
+    try {
+      liveParent = typeof sessionsService?.get === 'function' ? sessionsService.get(parentRaw) : undefined
+    } catch {
+      return FAIL_CLOSED_ARCHIVE_LINEAGE
+    }
+
+    let nextHeader: { readonly id?: unknown; readonly parentSession?: unknown } | undefined
+    if (liveParent !== undefined && liveParent !== null) {
+      if (typeof liveParent !== 'object') return FAIL_CLOSED_ARCHIVE_LINEAGE
+      try {
+        nextHeader = (liveParent as { header?: { id?: unknown; parentSession?: unknown } }).header
+      } catch {
+        return FAIL_CLOSED_ARCHIVE_LINEAGE
+      }
+      if (!nextHeader || typeof nextHeader !== 'object') return FAIL_CLOSED_ARCHIVE_LINEAGE
+      if (nextHeader.id !== undefined && nextHeader.id !== parentRaw) return FAIL_CLOSED_ARCHIVE_LINEAGE
+    } else {
+      let persistence: SessionPersistenceStatLike | undefined
+      try {
+        persistence = getSessionPersistence?.()
+      } catch {
+        return FAIL_CLOSED_ARCHIVE_LINEAGE
+      }
+      if (typeof persistence?.stat !== 'function') {
+        return FAIL_CLOSED_ARCHIVE_LINEAGE
+      }
+      let snap: { readonly header?: { readonly id?: unknown; readonly parentSession?: unknown } } | undefined
+      try {
+        snap = await persistence.stat(parentRaw, signal ? { signal } : undefined)
+      } catch (err) {
+        signal?.throwIfAborted()
+        void err
+        return FAIL_CLOSED_ARCHIVE_LINEAGE
+      }
+      signal?.throwIfAborted()
+      if (recheck()) return FAIL_CLOSED_ARCHIVE_LINEAGE
+      const snapHeader = snap?.header
+      if (!snapHeader || typeof snapHeader !== 'object' || snapHeader.id !== parentRaw) {
+        return FAIL_CLOSED_ARCHIVE_LINEAGE
+      }
+      nextHeader = snapHeader
+    }
+
+    curId = parentRaw
+    curHeader = nextHeader
+  }
+
+  return FAIL_CLOSED_ARCHIVE_LINEAGE
+}
+
+export function collectAdmittedSessionImageTuples(session: unknown): Map<string, ValidatedImageTuple> {
+  const admitted = new Map<string, ValidatedImageTuple>()
+  if (typeof session !== 'object' || session === null) return admitted
+  try {
+    const derive = (session as { deriveMessages?(): unknown }).deriveMessages
+    if (typeof derive !== 'function') return admitted
+    const messages = derive.call(session)
+    if (!Array.isArray(messages)) return admitted
+    for (const msg of messages) {
+      const content = (msg as { content?: unknown } | undefined)?.content
+      if (!Array.isArray(content)) continue
+      for (const block of content) {
+        if ((block as { type?: unknown } | undefined)?.type !== 'image') continue
+        const tuple = validateImageTuple((block as { attachment?: unknown }).attachment)
+        if (tuple) admitted.set(formatImageTupleKey(tuple), tuple)
+      }
+    }
+  } catch {
+    admitted.clear()
+  }
+  return admitted
+}
+
+export interface SpillImageLocatorEntry {
+  readonly canReadSessionImage: boolean
+}
+
+export interface SpillImageLocatorInput {
+  readonly sessionId: string
+  readonly candidates: readonly ValidatedImageTuple[]
+  readonly canReadSessionImage: boolean
+  readonly signal?: AbortSignal
+}
+
+export type SpillImageLocatorResolver = (
+  input: SpillImageLocatorInput,
+) => Promise<ReadonlyMap<string, SpillImageLocatorEntry>>
+
+export interface SpillImageLocatorDeps {
+  readonly getSessions: () => { get?(id: string): unknown } | undefined
+  readonly getWorkspaceRegistry: () => unknown
+  readonly getSessionPersistence?: () => SessionPersistenceStatLike | undefined
+  readonly getAttachments: () => AttachmentStore | undefined
+}
+
+export async function resolveSpillImageLocators(
+  deps: SpillImageLocatorDeps,
+  input: SpillImageLocatorInput,
+): Promise<ReadonlyMap<string, SpillImageLocatorEntry>> {
+  const resolved = new Map<string, SpillImageLocatorEntry>()
+  if (!input.canReadSessionImage || input.candidates.length === 0) {
+    return resolved
+  }
+  if (typeof input.sessionId !== 'string' || input.sessionId.length === 0 || /^\s|\s$/.test(input.sessionId)) {
+    return resolved
+  }
+  const sessions = deps.getSessions()
+  if (typeof sessions?.get !== 'function') return resolved
+  const liveSession = sessions.get(input.sessionId)
+  if (!liveSession || typeof liveSession !== 'object') return resolved
+  const headerId = (liveSession as { header?: { id?: unknown } }).header?.id
+  if (typeof headerId === 'string' && headerId !== input.sessionId) return resolved
+
+  const archiveLineage = await verifySessionArchiveLineage({
+    sessionId: input.sessionId,
+    liveSession,
+    sessionsService: sessions,
+    getWorkspaceRegistry: deps.getWorkspaceRegistry,
+    ...(deps.getSessionPersistence ? { getSessionPersistence: deps.getSessionPersistence } : {}),
+    ...(input.signal ? { signal: input.signal } : {}),
+  })
+  if (archiveLineage.archived) {
+    return resolved
+  }
+
+  const store = deps.getAttachments()
+  if (!store || typeof store.readImage !== 'function') return resolved
+
+  const admitted = collectAdmittedSessionImageTuples(liveSession)
+  if (admitted.size === 0) return resolved
+
+  const uniqueCandidates = new Map<string, ValidatedImageTuple>()
+  for (const candidate of input.candidates) {
+    const valid = validateImageTuple(candidate)
+    if (valid) uniqueCandidates.set(formatImageTupleKey(valid), valid)
+  }
+
+  for (const key of uniqueCandidates.keys()) {
+    input.signal?.throwIfAborted()
+    if (archiveLineage.recheck()) {
+      resolved.clear()
+      return resolved
+    }
+    const cleanRef = admitted.get(key)
+    if (!cleanRef) continue
+    if (!Array.isArray(store.imageLimits?.mediaTypes) || !store.imageLimits.mediaTypes.includes(cleanRef.mediaType)) {
+      continue
+    }
+
+    let verified = false
+    try {
+      const stored = await store.readImage(cleanRef as unknown as ImageAttachmentRef, input.signal)
+      input.signal?.throwIfAborted()
+      if (archiveLineage.recheck()) {
+        resolved.clear()
+        return resolved
+      }
+      const sref = stored?.ref ?? (stored as unknown as { attachment?: unknown })?.attachment
+      const sTuple = validateImageTuple(sref)
+      verified = Boolean(
+        sTuple
+        && formatImageTupleKey(sTuple) === key
+        && stored?.data instanceof Uint8Array
+        && stored.data.byteLength === cleanRef.bytes,
+      )
+    } catch (err) {
+      input.signal?.throwIfAborted()
+      void err
+      verified = false
+    }
+    if (!verified) continue
+
+    resolved.set(key, { canReadSessionImage: true })
+  }
+
+  if (archiveLineage.recheck()) {
+    resolved.clear()
+  }
+  return resolved
+}
+
 export interface FullPromptOptions extends ImageContentOptions {
   /** 覆盖默认字节预算（测试用）；`Infinity` 关闭裁剪。 */
   byteBudget?: number
@@ -674,6 +1092,10 @@ export interface FullPromptOptions extends ImageContentOptions {
   sessionId?: string
   /** 可选会话私有落盘写入器；缺席或抛错时平滑降级为内联防重放台账。 */
   spillText?: ColdReplaySpillWriter
+  /** 当前请求工具集是否允许调用同会话读图工具 `read_session_image`。 */
+  canReadSessionImage?: boolean
+  /** 冷重放落盘前按 5 元组与归档祖先链门禁解析图像定位引导。 */
+  resolveImageLocators?: SpillImageLocatorResolver
   /** `spillText` 抛错时的告警回调。 */
   onSpillError?: (error: unknown) => void
   onBudget?: (report: FullPromptBudgetReport) => void
@@ -820,6 +1242,7 @@ function sanitizeInlineSummary(raw: string, maxBytes: number): string {
 
 const PRIORITY_ARG_KEYS = [
   'file_path',
+  'attachment_id',
   'path',
   'command',
   'pattern',
@@ -899,7 +1322,68 @@ function summarizeMessageForLedger(message: RequestMessage, maxBytes = 120): str
   return sanitizeInlineSummary(parts.join(' ') || `(${message.role})`, maxBytes)
 }
 
-function renderMessageForSpillFile(message: RequestMessage): string {
+function messageHasImageBlock(message: RequestMessage): boolean {
+  return message.content.some((block) => block?.type === 'image')
+}
+
+function formatSpillImagePlaceholder(
+  rawAttachment: unknown,
+  imageLocators?: ReadonlyMap<string, SpillImageLocatorEntry>,
+): string {
+  let rawId: unknown
+  let rawMediaType: unknown
+  let rawBytes: unknown
+  let rawWidth: unknown
+  let rawHeight: unknown
+  if (typeof rawAttachment === 'object' && rawAttachment !== null) {
+    try {
+      const rec = rawAttachment as Record<string, unknown>
+      rawId = rec.attachmentId
+      rawMediaType = rec.mediaType
+      rawBytes = rec.bytes
+      rawWidth = rec.width
+      rawHeight = rec.height
+    } catch {
+      // Hostile getter fails closed to sanitized invalid placeholders.
+    }
+  }
+  const validId = isCanonicalAttachmentId(rawId) ? rawId : undefined
+  const validMedia = isAllowedImageMediaType(rawMediaType) ? rawMediaType : undefined
+  const validBytes = isPositiveSafeInteger(rawBytes) ? rawBytes : undefined
+  const validWidth = isPositiveSafeInteger(rawWidth) ? rawWidth : undefined
+  const validHeight = isPositiveSafeInteger(rawHeight) ? rawHeight : undefined
+
+  const idText = validId ?? 'invalid'
+  const mediaText = validMedia ?? 'unknown'
+  const bytesText = validBytes !== undefined ? String(validBytes) : 'invalid'
+  const dimsPart = validWidth !== undefined && validHeight !== undefined ? ` dims=${validWidth}x${validHeight}` : ''
+
+  if (
+    validId !== undefined
+    && validMedia !== undefined
+    && validBytes !== undefined
+    && validWidth !== undefined
+    && validHeight !== undefined
+  ) {
+    const tuple: ValidatedImageTuple = {
+      attachmentId: validId,
+      mediaType: validMedia,
+      bytes: validBytes,
+      width: validWidth,
+      height: validHeight,
+    }
+    const resolved = imageLocators?.get(formatImageTupleKey(tuple))
+    if (resolved?.canReadSessionImage === true) {
+      return `[image attachment=${validId} mediaType=${validMedia} bytes=${validBytes} dims=${validWidth}x${validHeight} -> ${READ_SESSION_IMAGE_TOOL_NAME}(attachment_id="${validId}")]`
+    }
+  }
+  return `[image attachment=${idText} mediaType=${mediaText} bytes=${bytesText}${dimsPart} localObject=unavailable]`
+}
+
+function renderMessageForSpillFile(
+  message: RequestMessage,
+  imageLocators?: ReadonlyMap<string, SpillImageLocatorEntry>,
+): string {
   const chunks: string[] = []
   for (const block of message.content) {
     if (block.type === 'text') {
@@ -907,7 +1391,7 @@ function renderMessageForSpillFile(message: RequestMessage): string {
     } else if (block.type === 'tool-call') {
       chunks.push(`[tool-call id=${block.id} name=${block.name}]\narguments: ${block.arguments}`)
     } else if (block.type === 'image') {
-      chunks.push(`[image attachment=${block.attachment.attachmentId} mediaType=${block.attachment.mediaType} bytes=${block.attachment.bytes}]`)
+      chunks.push(formatSpillImagePlaceholder((block as { readonly attachment?: unknown }).attachment, imageLocators))
     }
   }
   const body = chunks.join('\n\n')
@@ -926,6 +1410,7 @@ function buildColdReplaySpillDocument(
   messages: readonly RequestMessage[],
   spillIndices: readonly number[],
   toolCallMeta: ReadonlyMap<string, ToolCallMeta>,
+  imageLocators?: ReadonlyMap<string, SpillImageLocatorEntry>,
 ): { content: string; lineRanges: Map<number, SpillLineRange>; directoryEndLine: number } {
   const entries: {
     index: number
@@ -937,7 +1422,7 @@ function buildColdReplaySpillDocument(
   for (const index of spillIndices) {
     const msg = messages[index]
     if (!msg) continue
-    const sanitized = renderMessageForSpillFile(msg)
+    const sanitized = renderMessageForSpillFile(msg, imageLocators)
     const bodyLines = sanitized.split('\n')
     if (msg.role === 'tool') {
       const meta = typeof msg.toolCallId === 'string' ? toolCallMeta.get(msg.toolCallId) : undefined
@@ -1027,15 +1512,16 @@ function elidedToolMessage(
   const toolName = sanitizeInlineSummary(meta?.toolName ?? 'tool', 48)
   const argsPart = meta?.argsSummary ? `(${meta.argsSummary})` : '()'
   const status = message.role === 'tool' && message.isError === true ? 'settled_error' : 'settled_ok'
+  const hasImage = messageHasImageBlock(message)
   const origSpill = extractMessageSpillInfo(message)
-  const range = origSpill ? undefined : resolveSpillRange(index, spillCtx)
+  const range = (!origSpill || hasImage) ? resolveSpillRange(index, spillCtx) : undefined
 
   let locationGuidance: string
-  if (origSpill) {
-    locationGuidance = `完整输出保留于原路径 stored at: ${origSpill.locator} —— 如需核对请用 DSH read(file_path="${origSpill.locator}", offset, limit) 只读读取，严禁重放该工具调用。`
-  } else if (spillCtx?.locator && range) {
+  if (spillCtx?.locator && range) {
     const lineCount = range.endLine - range.startLine + 1
     locationGuidance = `完整输出已落盘至 ${spillCtx.locator} #M${index} L${range.startLine}-L${range.endLine} —— 如需核对请用 DSH read(file_path="${spillCtx.locator}", offset=${range.startLine}, limit=${lineCount}) 只读读取，严禁重放该工具调用。`
+  } else if (origSpill) {
+    locationGuidance = `完整输出保留于原路径 stored at: ${origSpill.locator} —— 如需核对请用 DSH read(file_path="${origSpill.locator}", offset, limit) 只读读取，严禁重放该工具调用。`
   } else {
     locationGuidance = '切勿重放已完成或带副作用的操作；如仅需核对历史输出，请使用只读会话历史或只读查看工具确认。'
   }
@@ -1077,30 +1563,41 @@ function buildDroppedLedgerMarker(
       const toolName = sanitizeInlineSummary(meta?.toolName ?? 'tool', 48)
       const argsPart = meta?.argsSummary ? `(${meta.argsSummary})` : '()'
       const status = msg.isError === true ? 'settled_error' : 'settled_ok'
+      const hasImage = messageHasImageBlock(msg)
       const origSpill = extractMessageSpillInfo(msg)
-      const range = origSpill ? undefined : resolveSpillRange(idx, spillCtx)
-      if (origSpill) {
+      const range = (!origSpill || hasImage) ? resolveSpillRange(idx, spillCtx) : undefined
+      const rowPriority = origSpill || hasImage ? 2 : 1
+      if (spillCtx?.locator && range) {
+        const lineCount = range.endLine - range.startLine + 1
+        rows.push({
+          index: idx,
+          priority: rowPriority,
+          text: `- #M${idx} [tool] ${toolName}${argsPart} | ${status} | [SETTLED — DO NOT REPLAY] | ${spillCtx.locator} L${range.startLine}-L${range.endLine} -> DSH read(offset=${range.startLine}, limit=${lineCount})`,
+        })
+      } else if (origSpill) {
         rows.push({
           index: idx,
           priority: 2,
           text: `- #M${idx} [tool] ${toolName}${argsPart} | ${status} | [SETTLED — DO NOT REPLAY] | stored at: ${origSpill.locator} -> DSH read(offset, limit)`,
         })
-      } else if (spillCtx?.locator && range) {
-        const lineCount = range.endLine - range.startLine + 1
-        rows.push({
-          index: idx,
-          priority: 1,
-          text: `- #M${idx} [tool] ${toolName}${argsPart} | ${status} | [SETTLED — DO NOT REPLAY] | ${spillCtx.locator} L${range.startLine}-L${range.endLine} -> DSH read(offset=${range.startLine}, limit=${lineCount})`,
-        })
       } else {
         rows.push({
           index: idx,
-          priority: 1,
+          priority: rowPriority,
           text: `- #M${idx} [tool] ${toolName}${argsPart} | ${status} | [SETTLED — DO NOT REPLAY]`,
         })
       }
-    } else if (isSubstantiveTaskInput(msg) || isCompactionSummary(msg) || isActionableTurnWakeup(msg)) {
-      const label = isCompactionSummary(msg) ? 'summary' : 'request'
+    } else if (
+      isSubstantiveTaskInput(msg)
+      || isCompactionSummary(msg)
+      || isActionableTurnWakeup(msg)
+      || messageHasImageBlock(msg)
+    ) {
+      const label = isCompactionSummary(msg)
+        ? 'summary'
+        : isSubstantiveTaskInput(msg) || isActionableTurnWakeup(msg)
+          ? 'request'
+          : 'image'
       const summary = summarizeMessageForLedger(msg, 120)
       const range = resolveSpillRange(idx, spillCtx)
       if (spillCtx?.locator && range) {
@@ -1622,7 +2119,7 @@ function buildExcerptMarkerWithSpill(
   spillCtx: ColdReplaySpillContext | undefined,
 ): string {
   const origSpill = extractMessageSpillInfo(message)
-  if (origSpill) return baseMarker
+  if (origSpill && !messageHasImageBlock(message)) return baseMarker
   const range = resolveSpillRange(index, spillCtx)
   if (!spillCtx?.locator || !range) return baseMarker
   const lineCount = range.endLine - range.startLine + 1
@@ -1748,16 +2245,20 @@ interface BudgetCoreOutcome {
 function assistantLostSubstantiveContent(original: RequestMessage, compacted: RequestMessage): boolean {
   if (original.role !== 'assistant' || compacted.role !== 'assistant') return false
   let origNonReasoning = 0
+  let origImages = 0
   for (const b of original.content) {
     if (b.type === 'text') origNonReasoning += utf8Bytes(b.text)
     else if (b.type === 'tool-call') origNonReasoning += utf8Bytes(b.arguments)
+    else if (b.type === 'image') origImages += 1
   }
   let compNonReasoning = 0
+  let compImages = 0
   for (const b of compacted.content) {
     if (b.type === 'text') compNonReasoning += utf8Bytes(b.text)
     else if (b.type === 'tool-call') compNonReasoning += utf8Bytes(b.arguments)
+    else if (b.type === 'image') compImages += 1
   }
-  return compNonReasoning < origNonReasoning
+  return compNonReasoning < origNonReasoning || compImages < origImages
 }
 
 function fitMessagesToBudgetCore(
@@ -2519,7 +3020,10 @@ async function fitMessagesWithOptionalSpill(
   messages: readonly RequestMessage[],
   fixedBytes: number,
   budget: number,
-  options: Pick<FullPromptOptions, 'sessionId' | 'spillText' | 'onSpillError'>,
+  options: Pick<
+    FullPromptOptions,
+    'sessionId' | 'spillText' | 'onSpillError' | 'canReadSessionImage' | 'resolveImageLocators' | 'signal'
+  >,
 ): Promise<{ messages: RequestMessage[]; report: FullPromptBudgetReport }> {
   const canSpill = Boolean(options.spillText && options.sessionId)
   if (!canSpill || !Number.isFinite(budget)) {
@@ -2549,7 +3053,7 @@ async function fitMessagesWithOptionalSpill(
     if (cur === orig) continue
     if (estimateOutcome.supersededIndices.has(idx)) continue
     if (orig.role === 'system' || idx === estimateOutcome.newestSnapshot || isRuntimeSnapshot(orig)) continue
-    if (orig.role === 'tool' && extractMessageSpillInfo(orig) !== undefined) continue
+    if (orig.role === 'tool' && extractMessageSpillInfo(orig) !== undefined && !messageHasImageBlock(orig)) continue
     if (orig.role === 'assistant' && cur !== undefined && !assistantLostSubstantiveContent(orig, cur)) continue
     spillIndices.push(idx)
   }
@@ -2558,10 +3062,41 @@ async function fitMessagesWithOptionalSpill(
     return materializeOutcomeWithSpill(messages, fixedBytes, estimateOutcome, undefined)
   }
 
+  let imageLocators: ReadonlyMap<string, SpillImageLocatorEntry> | undefined
+  if (
+    options.resolveImageLocators
+    && options.sessionId
+    && options.canReadSessionImage === true
+  ) {
+    const candidateMap = new Map<string, ValidatedImageTuple>()
+    for (const idx of spillIndices) {
+      const msg = messages[idx]
+      if (!msg) continue
+      for (const block of msg.content) {
+        if (block?.type !== 'image') continue
+        const tuple = validateImageTuple((block as { readonly attachment?: unknown }).attachment)
+        if (tuple) candidateMap.set(formatImageTupleKey(tuple), tuple)
+      }
+    }
+    if (candidateMap.size > 0) {
+      try {
+        imageLocators = await options.resolveImageLocators({
+          sessionId: options.sessionId,
+          candidates: [...candidateMap.values()],
+          canReadSessionImage: true,
+          ...(options.signal ? { signal: options.signal } : {}),
+        })
+      } catch {
+        imageLocators = undefined
+      }
+    }
+  }
+
   const { content: spillDoc, lineRanges, directoryEndLine } = buildColdReplaySpillDocument(
     messages,
     spillIndices,
     estimateOutcome.toolCallMeta,
+    imageLocators,
   )
 
   let realLocator: string | undefined
@@ -2667,7 +3202,10 @@ export async function buildFullPrompt(
     messages,
     fixedBytes,
     options.byteBudget ?? FULL_PROMPT_BYTE_BUDGET,
-    options,
+    {
+      ...options,
+      canReadSessionImage: options.canReadSessionImage ?? tools.some((t) => t?.name === READ_SESSION_IMAGE_TOOL_NAME),
+    },
   )
   if (
     fitted.report.finalBytes < fitted.report.originalBytes
@@ -2736,6 +3274,8 @@ export interface CompactionDeltaOptions extends ImageContentOptions {
   extraUndeliveredMessages?: readonly RequestMessage[]
   sessionId?: string
   spillText?: ColdReplaySpillWriter
+  canReadSessionImage?: boolean
+  resolveImageLocators?: SpillImageLocatorResolver
   onSpillError?: (error: unknown) => void
 }
 
