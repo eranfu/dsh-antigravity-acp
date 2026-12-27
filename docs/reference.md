@@ -18,7 +18,7 @@
 
 ### CLI 能力与版本
 
-- 插件当前要求的官方 `agy` 最低基线为 `1.5.28`（依赖 `agy login --status` 登录态探测、原生 `session/resume` / `session/fork` 与逐轮 `messageId` 精确分叉），推荐基线为 `1.5.32+` 并已实测验证至 `1.6.3`（接通 ACP 侧 `AGY_CLI_AUTO_COMPACT_OVERRIDE`，可将 Gemini 4 & Helium / Claude 5.5 / Argon 有效上下文上限分别释放至 `786,432` / `872,000` / `983,040`，证据见[上游行为记录](claims.md)第 68、69、71、80 项）。
+- 插件当前要求的官方 `agy` 最低基线为 `1.5.28`（依赖 `agy login --status` 登录态探测、原生 `session/resume` / `session/fork` 与逐轮 `messageId` 精确分叉），推荐基线为 `1.5.32+` 并已实测验证至 `1.6.4`（接通 ACP 侧 `AGY_CLI_AUTO_COMPACT_OVERRIDE`，可将 Gemini 4 & Helium / Claude 5.5 / Argon 有效上下文上限分别释放至 `786,432` / `872,000` / `983,040`，证据见[上游行为记录](claims.md)第 68、69、71、80 项）。
 - `agy usage --json`（1.5.22 起）用于查询套餐额度，不新建对话。`session/fork`（1.5.23 起）允许符合条件的子会话继承上下文。这两个版本号只描述单项能力，不是插件的完整运行要求。
 - 插件默认使用 `--cli_dir_name` 隔离 CLI 设置。1.5.25 的帮助信息已包含该参数；1.5.30 起 `agy acp` 开始遵循 `settings.json` 的 `permissions` 规则。这是两项不同的变化，证据见[上游行为记录](claims.md)第 64、65 项。
 - DSH 的普通分叉与带有父会话标识的子会话并不等价。后者满足条件时可走 ACP `session/fork`，不能分叉时可能需要用已有历史重建。
@@ -41,8 +41,7 @@ dsh plugin --profile <profile> revoke-version dsh-bundle-antigravity-acp@<插件
 
 | 数据 | 默认位置与行为 |
 | --- | --- |
-| 主账号（系统登录） | 使用运行 DSH 的系统用户已有的 `agy` 登录状态。插件中不能删除主账号。 |
-| 新增账号 | 每个账号使用 `~/.antigravity-acp-accounts/<id>` 下的独立环境。`agy acp --login` 负责授权换码；插件要求 CLI 将凭据保存在隔离目录，并验证隔离是否生效。 |
+| 托管账号 | 所有账号均独立保存在 `~/.antigravity-acp-accounts/<id>` 下的隔离环境，不复用宿主机 `~/.gemini` 的终端登录态。`agy acp --login` 负责授权换码；插件要求 CLI 将凭据保存在隔离目录，并验证隔离是否生效。未填写备注名时默认以账号邮箱作为标题。 |
 | 账号索引 | 位于 `~/.antigravity-acp-accounts/accounts.json`。可用 `AGY_ACP_ACCOUNTS_DIR` 为不同 profile 分别指定账号根目录。仅切换 `DSH_HOME` 不会切换此目录。 |
 | 会话映射 | `$DSH_HOME/cache/antigravity-acp/sessions.json` 将 DSH 对话关联到 ACP 会话。默认 `DSH_HOME` 为 `~/.dsh`。映射按最近更新时间裁剪，最多 500 条，保留期 30 天。它不是完整的历史备份。 |
 

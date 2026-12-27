@@ -49,7 +49,7 @@ export interface AcpRuntimeLog {
 export interface AcpRuntimeManagerOptions {
   subprocess: SubprocessRuntime
   readConfig: () => AntigravityHostConfig
-  resolveAccount: () => ResolvedAccount
+  resolveAccount: () => ResolvedAccount | undefined
   /** 插件缓存根目录（用于存放托管最小 CustomAgent 配置，绝不写入用户工作区）。 */
   cacheDir?: string
   /** 仅测试或显式关闭托管 CustomAgent 时设为 true。 */
@@ -186,6 +186,12 @@ export class AcpRuntimeManager implements AsyncDisposable {
     signal?.throwIfAborted()
 
     const account = explicit ?? this.#options.resolveAccount()
+    if (!account) {
+      throw LlmError.fromFailure({
+        message: '尚未登录 Antigravity 账号，请前往设置 → 模型账号添加并登录账号',
+        code: AGY_LINK_ERROR.LAUNCH_FAILED,
+      })
+    }
     const origin: LinkOrigin = explicit ? 'explicit' : 'default'
     const proxyKey = this.#currentProxyKey()
     const nativeImageGen = this.#currentNativeImageGen()
@@ -296,7 +302,7 @@ export class AcpRuntimeManager implements AsyncDisposable {
     let retiredAny = false
     for (const [key, managed] of this.#links) {
       if (managed.origin !== 'default') continue
-      if (managed.accountId !== account.id || managed.accountRevision !== account.revision) {
+      if (!account || managed.accountId !== account.id || managed.accountRevision !== account.revision) {
         this.#links.delete(key)
         this.#retire(managed, false)
         retiredAny = true
@@ -504,6 +510,7 @@ export class AcpRuntimeManager implements AsyncDisposable {
   #isDefaultTargetCurrent(managed: ManagedRuntime): boolean {
     const latest = this.#options.resolveAccount()
     return (
+      latest !== undefined &&
       latest.id === managed.accountId &&
       latest.revision === managed.accountRevision &&
       this.#currentProxyKey() === managed.proxyKey &&
@@ -609,9 +616,9 @@ export class AcpRuntimeManager implements AsyncDisposable {
       }
       launchSignal.throwIfAborted()
 
-      if (account.dir && !hasVerifiedIsolatedSignIn(account.dir)) {
+      if (!hasVerifiedIsolatedSignIn(account.dir)) {
         throw LlmError.fromFailure({
-          message: `隔离账号「${account.alias}」尚未完成有效登录或隔离校验未通过，请先在设置页重新登录`,
+          message: `账号「${account.alias}」尚未完成有效登录或隔离校验未通过，请先在设置页重新登录`,
           code: AGY_LINK_ERROR.LAUNCH_FAILED,
         })
       }

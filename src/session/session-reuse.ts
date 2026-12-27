@@ -11,10 +11,14 @@
  */
 import { createHash } from 'node:crypto'
 import type { ContentBlock, GenerateOptions as LlmGenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
-import { isTurnDriverRequest } from './transcript.js'
+import {
+  isCompactionCheckpointMessage,
+  isDirectUserRequest,
+  isTurnDriverRequest,
+  lastAssistantFromOtherProvider,
+} from './transcript.js'
 
 type GenerateOptions = LlmGenerateOptions<string>
-
 export const ROUTE_FINGERPRINT_VERSION = 3
 
 /** `@deepseek-ai/dsh-compaction-tool-result-pruner` 原地替换长工具结果中段时写入的固定标记。 */
@@ -37,11 +41,18 @@ export function messageSourceForm(message: RequestMessage): string | undefined {
 
 const RETIRABLE_USER_CONTEXT_FORMS = new Set(['notice', 'snapshot'])
 
+/**
+ * 判断消息是否为允许被宿主/插件原地退休而不破坏热复用的注入上下文：
+ * - 全部 `role === 'developer'` 注入消息（如 `dsh-mnemon` 快照 / 工具目录增量）；
+ * - `role === 'user'` 且非真实用户或子智能体驱动请求（`!isTurnDriverRequest(message)`）、
+ *   非压缩检查点（`compact-checkpoint` / `spine-checkpoint` / `spine-fold`）、且 `source.form` 明确声明为 `'notice'` / `'snapshot'`
+ *   的瞬态上下文（如 `dsh-world` 自动联想与闹钟快照、宿主 `runtime-context` 等）。
+ */
 export function isRetirableInjectedMessage(message: RequestMessage): boolean {
+  if (isCompactionCheckpointMessage(message)) return false
   if (message.role === 'developer') return true
   if (message.role !== 'user') return false
   if (isTurnDriverRequest(message)) return false
-  if (messageSourceKind(message) === 'compact-checkpoint') return false
   const form = messageSourceForm(message)
   return form !== undefined && RETIRABLE_USER_CONTEXT_FORMS.has(form)
 }
@@ -258,9 +269,9 @@ export function systemMessagesDigest(messages: readonly RequestMessage[]): strin
     .digest('hex')
 }
 
-/** 判断消息序列是否包含宿主上下文压缩产生的 `compact-checkpoint`。 */
+/** 判断消息序列是否包含宿主 `/compact` 或 `dsh-live-compact` 产生的压缩检查点。 */
 export function hasCompactionCheckpoint(messages: readonly RequestMessage[]): boolean {
-  return messages.some((message) => messageSourceKind(message) === 'compact-checkpoint')
+  return messages.some((message) => isCompactionCheckpointMessage(message))
 }
 
 // [dsh-bundle-antigravity-acp 2026-12-14 -06:00] 现象：DSH `0.2.2-rc.5` 在长会话压力下自动执行阶段 1
@@ -677,6 +688,53 @@ export function hasMatchingTailOutputWithNewInput(
   const emittedCallIds = emittedToolCallIds(messages.slice(assistantStart, tailStart))
   if (tail.some((message) => message.role === 'tool' && !emittedCallIds.has(String(message.toolCallId)))) return false
   return incrementalMessages(messages, tailStart).length > 0
+}
+
+/**
+ * 兜底判断：当消息条数因宿主/插件退休历史注入而 `<= sentCount`（且无 `compact-checkpoint`）时，
+ * 验证历史中仍保留上一轮已交付的 `outputHash` 连续 assistant 输出，且其后出现明确来自其它 provider
+ * 的最新回复与新输入（含跨 provider 工具续轮回包）。
+ *
+ * 用于区分「历史注入缩减 + 跨 provider 切回（应平滑 reset-fresh）」与
+ * 「重复发送旧前缀 / 截断回退到早期轮次（仍应保持 unrecoverable）」。
+ */
+export function hasForeignSwitchbackAfterOutput(
+  messages: readonly RequestMessage[],
+  expectedOutputHash: string | undefined,
+  provider: string,
+): boolean {
+  if (expectedOutputHash === undefined || messages.length === 0) return false
+  if (!lastAssistantFromOtherProvider(messages, provider)) return false
+
+  let tailStart = messages.length
+  while (tailStart > 0 && messages[tailStart - 1]!.role !== 'assistant') {
+    tailStart -= 1
+  }
+  if (tailStart === messages.length || tailStart === 0) return false
+  if (incrementalMessages(messages, tailStart).length === 0) return false
+
+  let index = tailStart
+  while (index > 0 && messages[index - 1]!.role === 'assistant') {
+    index -= 1
+  }
+  while (index > 0) {
+    while (index > 0 && messages[index - 1]!.role !== 'assistant') {
+      index -= 1
+    }
+    if (index === 0) break
+    const spanEnd = index
+    while (index > 0 && messages[index - 1]!.role === 'assistant') {
+      index -= 1
+    }
+    const blocks: ContentBlock[] = []
+    for (let cursor = index; cursor < spanEnd; cursor += 1) {
+      blocks.push(...messages[cursor]!.content)
+    }
+    if (outputHash(blocks) === expectedOutputHash) {
+      return lastAssistantFromOtherProvider(messages.slice(spanEnd), provider)
+    }
+  }
+  return false
 }
 
 export function outputHash(blocks: readonly ContentBlock[]): string {

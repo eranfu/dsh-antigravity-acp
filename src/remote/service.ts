@@ -19,6 +19,7 @@ import {
   ANTIGRAVITY_REMOTE_INVOCATIONS,
   type AntigravityEvent,
   type CliInstallProgress,
+  type ImportGatewayConfigRequest,
   type ImportRefreshTokenRequest,
   type InstallCliResult,
   type ListModelsRequest,
@@ -26,14 +27,17 @@ import {
   type ModelsResult,
   PACKAGE_NAME,
   parseAccountIdRequest,
+  parseImportGatewayConfigRequest,
   parseImportRefreshTokenRequest,
   parseListModelsRequest,
   parseMaintainStorageRequest,
+  parseSetAccountAutoSyncRequest,
   parseStartLoginRequest,
   parseSubmitCallbackRequest,
   type QuotaSnapshot,
   REMOTE_SERVICE_NAME,
   type ReadQuotaRequest,
+  type SetAccountAutoSyncRequest,
   type StartLoginRequest,
   type StorageStatsResult,
   type SubmitCallbackRequest,
@@ -127,8 +131,14 @@ export interface AntigravityRemoteOptions {
   log?: { info(message: string): void; warn(message: string, error?: unknown): void }
 }
 
-function storageError(message: string): StorageStatsResult {
-  return { status: 'error', count: 0, totalSize: '0 B', message }
+function storageError(message: string, messageKey?: string): StorageStatsResult {
+  return {
+    status: 'error',
+    count: 0,
+    totalSize: '0 B',
+    message,
+    ...(messageKey ? { messageKey } : {}),
+  }
 }
 
 export class AntigravityRemoteService extends TypertRemoteService {
@@ -238,8 +248,23 @@ export class AntigravityRemoteService extends TypertRemoteService {
 
   /* ── 账号管理 RPC ────────────────────────────────────────────────── */
 
+  private buildAccountActionResult(outcome: {
+    snapshot: ReturnType<AccountsManager['snapshot']>
+    message: string
+    messageKey?: string
+    messageParams?: Record<string, string | number>
+  }): AccountsResult {
+    return {
+      ...outcome.snapshot,
+      cliInstalled: this.hasCli(),
+      message: outcome.message,
+      ...(outcome.messageKey ? { messageKey: outcome.messageKey } : {}),
+      ...(outcome.messageParams ? { messageParams: outcome.messageParams } : {}),
+    }
+  }
+
   async listAccounts(): Promise<AccountsResult> {
-    await this._options.accounts.refreshSystemReady()
+    await this._options.accounts.syncHostGatewayIfNeeded().catch(() => undefined)
     return this.buildAccountsResult()
   }
 
@@ -247,39 +272,60 @@ export class AntigravityRemoteService extends TypertRemoteService {
     const parsed = parseStartLoginRequest(request)
     const outcome = await this._options.accounts.startLogin(parsed)
     this.emitEvent({ kind: 'auth-changed', accountId: outcome.snapshot.auth.accountId, timestamp: Date.now() })
-    return { ...outcome.snapshot, cliInstalled: this.hasCli(), message: outcome.message }
+    return this.buildAccountActionResult(outcome)
   }
 
   async importAccountRefreshToken(request?: ImportRefreshTokenRequest): Promise<AccountsResult> {
     const parsed = parseImportRefreshTokenRequest(request)
     const outcome = await this._options.accounts.importRefreshToken(parsed)
     this.emitEvent({ kind: 'auth-changed', accountId: outcome.snapshot.auth.accountId, timestamp: Date.now() })
-    return { ...outcome.snapshot, cliInstalled: this.hasCli(), message: outcome.message }
+    return this.buildAccountActionResult(outcome)
+  }
+
+  async importAccountGateway(request?: ImportGatewayConfigRequest): Promise<AccountsResult> {
+    const parsed = parseImportGatewayConfigRequest(request)
+    const outcome = await this._options.accounts.importGatewayConfig(parsed)
+    this.emitEvent({ kind: 'auth-changed', accountId: outcome.snapshot.auth.accountId, timestamp: Date.now() })
+    this.emitEvent({ kind: 'models-changed', timestamp: Date.now() })
+    return this.buildAccountActionResult(outcome)
+  }
+
+  async syncAccountHostGateway(request?: AccountIdRequest): Promise<AccountsResult> {
+    const parsed = parseAccountIdRequest(request)
+    const outcome = await this._options.accounts.syncHostGateway(parsed.id)
+    this.emitEvent({ kind: 'models-changed', timestamp: Date.now() })
+    return this.buildAccountActionResult(outcome)
+  }
+
+  async setAccountAutoSync(request?: SetAccountAutoSyncRequest): Promise<AccountsResult> {
+    const parsed = parseSetAccountAutoSyncRequest(request)
+    const outcome = await this._options.accounts.setAutoSyncHostConfig(parsed.id, parsed.enabled)
+    return this.buildAccountActionResult(outcome)
   }
 
   async submitAccountCallback(request?: SubmitCallbackRequest): Promise<AccountsResult> {
     const parsed = parseSubmitCallbackRequest(request)
     const outcome = this._options.accounts.submitCallback(parsed.callbackUrl)
     this.emitEvent({ kind: 'auth-changed', accountId: outcome.snapshot.auth.accountId, timestamp: Date.now() })
-    return { ...outcome.snapshot, cliInstalled: this.hasCli(), message: outcome.message }
+    return this.buildAccountActionResult(outcome)
   }
 
   async cancelAccountLogin(): Promise<AccountsResult> {
     const outcome = await this._options.accounts.cancelLogin()
     this.emitEvent({ kind: 'auth-changed', timestamp: Date.now() })
-    return { ...outcome.snapshot, cliInstalled: this.hasCli(), message: outcome.message }
+    return this.buildAccountActionResult(outcome)
   }
 
   async activateAccount(request?: AccountIdRequest): Promise<AccountsResult> {
     const parsed = parseAccountIdRequest(request)
     const outcome = this._options.accounts.activate(parsed.id)
-    return { ...outcome.snapshot, cliInstalled: this.hasCli(), message: outcome.message }
+    return this.buildAccountActionResult(outcome)
   }
 
   async removeAccount(request?: AccountIdRequest): Promise<AccountsResult> {
     const parsed = parseAccountIdRequest(request)
     const outcome = await this._options.accounts.remove(parsed.id)
-    return { ...outcome.snapshot, cliInstalled: this.hasCli(), message: outcome.message }
+    return this.buildAccountActionResult(outcome)
   }
 
   /* ── 模型与 CLI 安装 RPC ─────────────────────────────────────────── */
@@ -334,18 +380,17 @@ export class AntigravityRemoteService extends TypertRemoteService {
     | {
         ok: true
         cli: { run: CliRun; cliPath: string }
-        account: { id: string; home: string; system: boolean; revision: number }
-        cliHome: string | undefined
+        account: { id: string; home: string; revision: number }
+        cliHome: string
       }
     | { ok: false; result: StorageStatsResult } {
     const cli = this._options.resolveCli?.()
-    if (!cli) return { ok: false, result: storageError('未找到官方 agy CLI') }
-    try {
-      const account = this.resolveAccount()
-      return { ok: true, cli, account, cliHome: account.system ? undefined : account.home }
-    } catch (error) {
-      return { ok: false, result: storageError(redactSensitiveText(errorMessage(error))) }
+    if (!cli) return { ok: false, result: storageError('未找到官方 agy CLI', 'rpc.storage.cliMissing') }
+    const account = this.resolveAccount()
+    if (!account) {
+      return { ok: false, result: storageError('尚未登录 Antigravity 账号', 'rpc.storage.accountMissing') }
     }
+    return { ok: true, cli, account, cliHome: account.home }
   }
 
   private async getStorageStatsInternal(depth: number): Promise<StorageStatsResult> {
@@ -355,14 +400,13 @@ export class AntigravityRemoteService extends TypertRemoteService {
     let lock = this._storageLock.lockFor(cliHome)
     while (lock.maintenanceCount > 0) {
       await lock.maintenanceTail
-      try {
-        const current = this.resolveAccount()
-        if (current.id !== account.id) {
-          if (depth < 1) return this.getStorageStatsInternal(depth + 1)
-          break
-        }
-      } catch (error) {
-        return storageError(redactSensitiveText(errorMessage(error)))
+      const current = this.resolveAccount()
+      if (!current) {
+        return storageError('尚未登录 Antigravity 账号', 'rpc.storage.accountMissing')
+      }
+      if (current.id !== account.id) {
+        if (depth < 1) return this.getStorageStatsInternal(depth + 1)
+        break
       }
       lock = this._storageLock.lockFor(cliHome)
     }
@@ -430,9 +474,9 @@ export class AntigravityRemoteService extends TypertRemoteService {
     return this._options.resolveCli?.() !== undefined
   }
 
-  private resolveAccount(id?: string): { id: string; home: string; system: boolean; revision: number } {
+  private resolveAccount(id?: string): { id: string; home: string; revision: number } | undefined {
     const found = id ? this._options.accounts.resolve(id) : this._options.accounts.active()
-    if (!found) throw new Error('账号不存在或已删除')
-    return { id: found.id, home: found.home, system: found.system, revision: found.revision }
+    if (!found) return undefined
+    return { id: found.id, home: found.home, revision: found.revision }
   }
 }

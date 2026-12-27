@@ -10,7 +10,7 @@ import { mkdir, rename, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { AgyInteractiveLoginSession } from './agy-auth-driver.js'
 import { accountDirFor, isValidAccountId } from './store.js'
-import { type AccountRecord, SYSTEM_ACCOUNT_ID } from './types.js'
+import type { AccountRecord } from './types.js'
 
 export interface AccountsLogger {
   info(message: string): void
@@ -53,8 +53,7 @@ export interface PrepareTargetOptions {
   readonly mode: 'add' | 'relogin'
   readonly id?: string
   readonly alias?: string
-  readonly stagingKind: 'login' | 'rt'
-  readonly systemReloginMessage: string
+  readonly stagingKind: 'login' | 'rt' | 'gw'
   readonly baseDir: string
   readonly accounts: readonly AccountRecord[]
   readonly now: () => number
@@ -64,7 +63,6 @@ export interface PrepareTargetOptions {
 export function prepareLoginTarget(opts: PrepareTargetOptions): LoginTarget {
   if (opts.mode === 'relogin') {
     const id = opts.id?.trim() ?? ''
-    if (id === SYSTEM_ACCOUNT_ID) throw new Error(opts.systemReloginMessage)
     const record = opts.accounts.find((row) => row.id === id)
     if (!record) throw new Error('账号不存在或已删除')
     const staging = join(opts.baseDir, `.staging-${opts.stagingKind}-${record.id}-${opts.now()}`)
@@ -74,7 +72,9 @@ export function prepareLoginTarget(opts: PrepareTargetOptions): LoginTarget {
   if (!isValidAccountId(id)) throw new Error('生成的账号标识不合法')
   const home = accountDirFor(opts.baseDir, id)
   const staging =
-    opts.stagingKind === 'rt' ? join(opts.baseDir, `.staging-rt-${id}`) : join(opts.baseDir, `.staging-${id}`)
+    opts.stagingKind === 'login'
+      ? join(opts.baseDir, `.staging-${id}`)
+      : join(opts.baseDir, `.staging-${opts.stagingKind}-${id}`)
   const alias = opts.alias?.trim().slice(0, 80) || undefined
   return { kind: 'add', id, ...(alias ? { alias } : {}), staging, home }
 }

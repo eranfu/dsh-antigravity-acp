@@ -6,6 +6,7 @@ import type { UiMessages } from 'dsh-provider-ui'
 import React from 'react'
 import enLocale from '../../locale/en.json' with { type: 'json' }
 import zhLocale from '../../locale/zh.json' with { type: 'json' }
+import type { LocalizedMessageFields } from '../shared/rpc-contract.js'
 
 export const CLIENT_LOCALE_NS = 'dsh-bundle-antigravity-acp'
 
@@ -31,6 +32,18 @@ function formatTemplate(template: string, params?: Record<string, string | numbe
 export function createStaticTranslator(lang: 'zh' | 'en' = 'zh'): TranslateFn {
   const dict = lang === 'en' ? CLIENT_LOCALE_EN : CLIENT_LOCALE_ZH
   return (key, params) => formatTemplate(dict[key] ?? CLIENT_LOCALE_ZH[key] ?? key, params)
+}
+
+export function resolveLocalizedMessage(
+  t: TranslateFn,
+  payload: (LocalizedMessageFields & { message?: string }) | undefined,
+  fallback?: string,
+): string | undefined {
+  if (payload?.messageKey) {
+    const translated = t(payload.messageKey, payload.messageParams)
+    if (translated && translated !== payload.messageKey) return translated
+  }
+  return payload?.message ?? fallback
 }
 
 export function registerClientLocales(locale: ClientLocaleServiceLike | undefined): () => void {
@@ -60,12 +73,15 @@ export function buildProviderUiMessages(t: TranslateFn): UiMessages {
     copyFailed: t('accounts.copyFailed'),
     confirm: t('ui.confirm'),
     close: t('quota.close'),
+    dismiss: t('ui.dismiss'),
     save: t('ui.save'),
     discard: t('settings.discard'),
     saving: t('settings.saving'),
     unsavedChanges: t('ui.unsavedChanges'),
     refresh: t('quota.refresh'),
     refreshing: t('accounts.refreshing'),
+    retry: t('ui.retry'),
+    settings: t('ui.settings'),
     searchModels: t('models.searchPlaceholder'),
     noModels: t('models.empty'),
     noMatches: t('ui.noMatches'),
@@ -73,10 +89,17 @@ export function buildProviderUiMessages(t: TranslateFn): UiMessages {
     enableAll: t('models.selectAll'),
     disableAll: t('models.selectNone'),
     enabled: t('ui.enabled'),
+    enabledOnly: t('ui.enabledOnly'),
+    matched: t('ui.matched'),
     stale: t('ui.stale'),
     unavailable: t('ui.unavailable'),
     disabled: t('quota.disabled'),
   }
+}
+
+export function resolveClientLocaleTag(locale?: ClientLocaleServiceLike): string | undefined {
+  const active = locale?.getSnapshot()?.active?.trim()
+  return active ? active : undefined
 }
 
 export function resolveProviderUiMessages(locale?: ClientLocaleServiceLike): UiMessages {
@@ -97,6 +120,15 @@ export function resolveProviderUiMessages(locale?: ClientLocaleServiceLike): UiM
 function resolveLangFromSnapshot(snapshotKey: string): 'zh' | 'en' {
   const active = snapshotKey.split(':')[0] ?? 'zh'
   return active.toLowerCase().startsWith('en') ? 'en' : 'zh'
+}
+
+export function useClientLocaleTag(locale?: ClientLocaleServiceLike): string | undefined {
+  const subscribe = React.useCallback(
+    (onStoreChange: () => void) => (locale ? locale.subscribe(onStoreChange) : () => undefined),
+    [locale],
+  )
+  const getSnapshot = React.useCallback(() => resolveClientLocaleTag(locale), [locale])
+  return React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
 }
 
 export function useClientTranslator(locale?: ClientLocaleServiceLike): TranslateFn {

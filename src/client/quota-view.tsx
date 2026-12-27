@@ -1,10 +1,11 @@
 /**
- * 额度展示与输入框旁额度药丸（全面适配 `dsh-provider-ui@1.2.3`）。
+ * 额度展示与输入框旁额度药丸（全面适配 `dsh-provider-ui@1.5.0`）。
  *
  * - 保留未知额度组（不静默丢弃），支持前端切模型零重复请求；
  * - 额度药丸由 `registerComposerQuotaSlot` 自动桥接 `UiContext`（portal / viewport / theme / mobile），
- *   无需手动透传 `useDocumentPortal` / `useDocumentViewport`；
- * - 浮层使用 `showClose={false}` + `refreshPlacement="header"`，标题单行省略并保留悬停全称，刷新按钮自动采用 `subtle` 样式。
+ *   开启 `compact="auto"` 在移动端窄输入框自动收起文字保留圆点与进度条；
+ * - 浮层使用 `showClose={false}` + `refreshPlacement="header"`，在 DSH 0.4.0 `pluginNavigation` 可用时
+ *   提供页脚「设置」快捷入口一键跳转插件配置页。
  */
 
 import {
@@ -15,6 +16,7 @@ import {
   QuotaProgressBar,
   resolveQuotaTone,
   Stack,
+  Text,
   UiProvider,
 } from 'dsh-provider-ui'
 import React from 'react'
@@ -30,7 +32,9 @@ import {
   buildProviderUiMessages,
   type ClientLocaleServiceLike,
   createStaticTranslator,
+  resolveLocalizedMessage,
   type TranslateFn,
+  useClientLocaleTag,
   useClientTranslator,
 } from './i18n.js'
 import type { AntigravityClientApi, ClientContextLike } from './remote.js'
@@ -107,10 +111,11 @@ function isSafeVerificationUrl(url: string | undefined): url is string {
 }
 
 function QuotaErrorNotice({ error, t }: { error: NonNullable<QuotaSnapshot['error']>; t: TranslateFn }) {
+  const message = resolveLocalizedMessage(t, error) ?? error.message
   return (
     <Notice kind="error">
       <Stack gap="4px">
-        <span>{error.message}</span>
+        <span>{message}</span>
         {isSafeVerificationUrl(error.verificationUrl) ? (
           <a href={error.verificationUrl} target="_blank" rel="noreferrer noopener">
             {t('quota.openVerification')}
@@ -123,24 +128,44 @@ function QuotaErrorNotice({ error, t }: { error: NonNullable<QuotaSnapshot['erro
 
 export function QuotaDetails({ data, t = DEFAULT_T }: { data: QuotaSnapshot | null | undefined; t?: TranslateFn }) {
   if (!data || (data.status === 'loading' && data.groups.length === 0)) {
-    return <span className="dp2-field-description">{t('quota.loadingQuota')}</span>
+    return (
+      <Text size="xs" tone="muted">
+        {t('quota.loadingQuota')}
+      </Text>
+    )
   }
   const groups = groupedQuotas(data, t)
   if (data.status === 'error' && groups.length === 0) {
+    if (data.error?.code === 'account-missing' || data.error?.code === 'gateway-unsupported') {
+      const message = resolveLocalizedMessage(t, data.error) ?? data.error.message
+      return (
+        <Text size="xs" tone="muted">
+          {message}
+        </Text>
+      )
+    }
     if (data.error) return <QuotaErrorNotice error={data.error} t={t} />
     return <Notice kind="error">{t('quota.readFailed')}</Notice>
   }
   if (groups.length === 0) {
-    return <span className="dp2-field-description">{t('quota.noData')}</span>
+    return (
+      <Text size="xs" tone="muted">
+        {t('quota.noData')}
+      </Text>
+    )
   }
   return (
     <Stack gap="10px">
       {data.status === 'error' && data.error ? <QuotaErrorNotice error={data.error} t={t} /> : null}
       {groups.map((group) => (
         <Stack key={group.key} gap="4px">
-          <strong className="dp2-field-label">{group.name}</strong>
+          <Text as="strong" size="sm" weight="semibold">
+            {group.name}
+          </Text>
           {group.buckets.length === 0 ? (
-            <span className="dp2-field-description">{t('quota.noBuckets')}</span>
+            <Text size="xs" tone="muted">
+              {t('quota.noBuckets')}
+            </Text>
           ) : (
             group.buckets.map((bucket) => {
               const pct = bucketPercentage(bucket)
@@ -234,35 +259,44 @@ export function summarizeModelQuota(
   const worst = usable.length > 0 ? Math.min(...usable.map((b) => bucketPercentage(b)!)) : undefined
   const counted = buckets.filter((b) => !b.disabled && bucketRemainingAmount(b) !== undefined)
   const worstCount = counted.length > 0 ? Math.min(...counted.map((b) => bucketRemainingAmount(b)!)) : undefined
-  const failed = data?.status === 'error'
+  const accountMissing = data?.status === 'error' && data.error?.code === 'account-missing'
+  const gatewayUnsupported = data?.status === 'error' && data.error?.code === 'gateway-unsupported'
+  const failed = data?.status === 'error' && !accountMissing && !gatewayUnsupported
   const stale = failed && groups.length > 0
-  const unavailable = failed && groups.length === 0
+  const unavailable = (failed || accountMissing || gatewayUnsupported) && groups.length === 0
   const loading = !data || (data.status === 'loading' && groups.length === 0)
   const familyName =
     group?.name ??
     (activeModel ? modelDisplayGroup(activeModel, t('quota.windowDefault')).name : t('quota.windowDefault'))
 
-  const value = failed
-    ? t('quota.readFailed')
-    : loading
-      ? t('quota.reading')
-      : !group
-        ? t('quota.unknown')
-        : worst !== undefined
-          ? `${Math.round(worst)}%`
-          : worstCount !== undefined
-            ? t('quota.remainingCount', { n: formatRemainingAmount(worstCount) })
-            : buckets.some((b) => b.disabled)
-              ? t('quota.disabled')
-              : t('quota.unknown')
+  const value = accountMissing
+    ? t('quota.notSignedIn')
+    : gatewayUnsupported
+      ? t('quota.gatewayMode')
+      : failed
+        ? t('quota.readFailed')
+        : loading
+          ? t('quota.reading')
+          : !group
+            ? t('quota.unknown')
+            : worst !== undefined
+              ? `${Math.round(worst)}%`
+              : worstCount !== undefined
+                ? t('quota.remainingCount', { n: formatRemainingAmount(worstCount) })
+                : buckets.some((b) => b.disabled)
+                  ? t('quota.disabled')
+                  : t('quota.unknown')
 
-  const tone = failed
-    ? 'error'
-    : worst !== undefined
-      ? resolveQuotaTone(worst)
-      : worstCount !== undefined
-        ? resolveQuotaTone(worstCount === 0 ? 0 : 100)
-        : resolveQuotaTone(undefined)
+  const tone =
+    accountMissing || gatewayUnsupported
+      ? resolveQuotaTone(undefined)
+      : failed
+        ? 'error'
+        : worst !== undefined
+          ? resolveQuotaTone(worst)
+          : worstCount !== undefined
+            ? resolveQuotaTone(worstCount === 0 ? 0 : 100)
+            : resolveQuotaTone(undefined)
 
   return {
     groups,
@@ -286,20 +320,25 @@ export function AgYQuotaPill({
   api,
   remote,
   locale,
+  onOpenSettings,
+  paused = false,
 }: {
   store?: ModelDirectoryStoreLike
   api: AntigravityClientApi
   remote?: ClientContextLike['remote']
   locale?: ClientLocaleServiceLike
+  onOpenSettings?: () => void
+  paused?: boolean
 }) {
   const t = useClientTranslator(locale)
+  const localeTag = useClientLocaleTag(locale)
   const uiMessages = React.useMemo(() => buildProviderUiMessages(t), [t])
   const { provider, model } = useSelectedModel(store)
   const isAcp = provider === PROVIDER_ID
   const pillEnabled = useComposerQuotaVisibility(remote, api, isAcp)
   const { data, refreshing, refresh } = useQuotaSnapshot({
     api,
-    enabled: isAcp && pillEnabled === true,
+    enabled: isAcp && pillEnabled === true && !paused,
     pollIntervalMs: POLL_INTERVAL_MS,
   })
 
@@ -309,8 +348,9 @@ export function AgYQuotaPill({
     summarizeModelQuota(data, model, t)
 
   const fallbackSuffix = matched?.matchKind === 'family-fallback' ? ` (${t('quota.fallbackHint')})` : ''
+  const errorText = resolveLocalizedMessage(t, data?.error)
   const ariaLabel = failed
-    ? `${familyName} ${t('quota.readFailed')}${data?.error?.message ? `${t('quota.separator')}${data.error.message}` : ''}`
+    ? `${familyName} ${t('quota.readFailed')}${errorText ? `${t('quota.separator')}${errorText}` : ''}`
     : `${familyName}${fallbackSuffix} ${value}${buckets.length ? ` · ${buckets.map((b) => `${windowLabel(b, t)} ${formatBucketValue(b, t)}`).join(' · ')}` : ''}`
 
   const miniBars: ComposerQuotaMiniBar[] | undefined =
@@ -328,7 +368,7 @@ export function AgYQuotaPill({
       : undefined
 
   return (
-    <UiProvider messages={uiMessages}>
+    <UiProvider locale={localeTag} messages={uiMessages}>
       <ComposerQuotaPill
         className="antigravity-usage-pill"
         label={`${familyName} · ${value}`}
@@ -339,6 +379,7 @@ export function AgYQuotaPill({
         tone={tone}
         stale={stale}
         unavailable={unavailable}
+        compact="auto"
         showClose={false}
         refreshPlacement="header"
         onRefresh={() => {
@@ -346,6 +387,8 @@ export function AgYQuotaPill({
         }}
         refreshing={refreshing}
         refreshLabel={t('quota.refresh')}
+        onOpenSettings={onOpenSettings}
+        settingsLabel={t('ui.settings')}
       >
         <QuotaDetails data={data} t={t} />
       </ComposerQuotaPill>

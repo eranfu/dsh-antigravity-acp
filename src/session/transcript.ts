@@ -12,8 +12,11 @@ import type { McpCallToolResult } from '../bridge/mcp-types.js'
 // Reuse the moved renderer rather than duplicating it; runtime replay is checked separately.
 import { renderToolSignatures } from '../bridge/tool-args.js'
 import { createAgyLlmError, withAbort } from '../core/abort.js'
+import { imageCoordinateResizeNotice } from './prompt-blocks.js'
 import { type ImageOrigin, type ImageReader, imageAccess, imageCallIds, localHostFailure } from './replay-access.js'
 import { isActionableTurnWakeup, isUserTaskInput, messageSourceKind } from './session-reuse.js'
+
+export { imageCoordinateResizeNotice }
 
 const MESSAGE_OPEN_PREFIX = '<dsh-message role="'
 const MESSAGE_OPEN_SUFFIX = '">'
@@ -37,6 +40,11 @@ export const COMPACTION_SCOPE_CLOSE = '</dsh-compaction-scope>'
 
 export const OFFLOADED_MEDIA_HINT_TEXT =
   '[DSH 图像查看提示：仅当你无法直接看到图像像素且结果被 agy 卸载为 `[Resource offloaded to file://.../.system_generated/steps/.../media_*]` 时，才调用原生 `read_file` 只读打开该落盘图片路径查看像素，不要重复调用 DSH `read_image`。]'
+
+/** 宿主 `/compact` 与 `dsh-live-compact` 产出的上下文压缩检查点来源。 */
+const COMPACTION_CHECKPOINT_SOURCE_KINDS = new Set(['compact-checkpoint', 'spine-checkpoint', 'spine-fold'])
+
+const CURRENT_REQUEST_DEDUP_PLACEHOLDER = '[当前用户消息正文见末尾 <dsh-current-request>。]'
 
 export const TOOL_POLICY_TEXT = [
   'You are a helpful AI assistant operating inside DeepSeek Harness (DSH). Follow the session instructions and use only the tools declared in this session.',
@@ -154,6 +162,12 @@ export interface ImageContentOptions extends ImageOrigin {
 
 function textBlock(text: string): ContentBlock {
   return { type: 'text', text }
+}
+
+/** 判断消息是否为宿主 `/compact` 或 `dsh-live-compact` 产出的压缩检查点（`compact-checkpoint` / `spine-checkpoint` / `spine-fold`）。 */
+export function isCompactionCheckpointMessage(message: RequestMessage): boolean {
+  const kind = messageSourceKind(message)
+  return kind !== undefined && COMPACTION_CHECKPOINT_SOURCE_KINDS.has(kind)
 }
 
 export function hasPriorConversation(messages: readonly RequestMessage[]): boolean {
@@ -541,9 +555,12 @@ function buildHeaderBlocks(
 
 const OFFLOADED_IMAGE_PLACEHOLDER_TEXT = '[此图像已由 DSH 卸载，本次没有发送图像像素。]'
 
-async function imageContent(block: ImageBlock, options: ImageContentOptions): Promise<ContentBlock> {
+async function resolveImageBlock(
+  block: ImageBlock,
+  options: ImageContentOptions,
+): Promise<{ content: ContentBlock; notice?: string }> {
   if (options.signal?.aborted) throw createAgyLlmError('图像读取已取消', 'AGY_ABORTED')
-  if (block.offloaded) return textBlock(OFFLOADED_IMAGE_PLACEHOLDER_TEXT)
+  if (block.offloaded) return { content: textBlock(OFFLOADED_IMAGE_PLACEHOLDER_TEXT) }
   if (!options.supported || !options.readImage) {
     throw createAgyLlmError(
       '当前 ACP 连接或 DSH 附件服务不支持图像读取，无法发送这张图片；请连接支持图像的 ACP 服务后重试',
@@ -566,7 +583,18 @@ async function imageContent(block: ImageBlock, options: ImageContentOptions): Pr
     throw createAgyLlmError('DSH 附件读取结果与图像引用不一致，已停止发送', 'AGY_INVALID_IMAGE')
   }
   for (const check of options.checks ?? []) check()
-  return { type: 'image', mimeType: stored.ref.mediaType, data: Buffer.from(stored.data).toString('base64') }
+  const notice = imageCoordinateResizeNotice(
+    {
+      width: block.attachment.width,
+      height: block.attachment.height,
+      coordinateSpace: block.attachment.coordinateSpace ?? stored.ref.coordinateSpace,
+    },
+    { width: stored.ref.width, height: stored.ref.height },
+  )
+  return {
+    content: { type: 'image', mimeType: stored.ref.mediaType, data: Buffer.from(stored.data).toString('base64') },
+    notice,
+  }
 }
 
 async function appendMessageContent(
@@ -578,12 +606,16 @@ async function appendMessageContent(
     if (options.signal?.aborted) throw createAgyLlmError('图像读取已取消', 'AGY_ABORTED')
     content.push(textBlock(encodeMessage(message)))
     for (const block of message.content) {
-      if (block.type === 'image')
-        content.push(
-          await imageContent(block, block.offloaded ? options : imageAccess(message, options, block.attachment)),
+      if (block.type === 'image') {
+        const resolved = await resolveImageBlock(
+          block,
+          block.offloaded ? options : imageAccess(message, options, block.attachment),
         )
-      else if (block.type === 'file')
+        if (resolved.notice) content.push(textBlock(resolved.notice))
+        content.push(resolved.content)
+      } else if (block.type === 'file') {
         throw createAgyLlmError('文件引用必须先由 DSH 投影为可读文本', 'AGY_UNSUPPORTED_CONTENT')
+      }
     }
   }
 }
@@ -591,10 +623,216 @@ async function appendMessageContent(
 /**
  * 冷重放（`buildFullPrompt`）单次发送的 UTF-8 字节预算。
  *
- * `agy acp` 单次 `USER_INPUT` 约 178 KB 起会从尾部静默截断（claims #37），截掉的恰是最近几轮与
- * `<dsh-current-request>`。按 UTF-8 字节计（≥ 字符数）并留出余量，保证当前请求必定送达。
+ * `agy acp` 单次 `USER_INPUT` 在旧版约 178 KB（claims #37）、`agy 1.6.3` 实测约 148–149 KB 起会从尾部静默截断，
+ * 截掉的恰是最近几轮与 `<dsh-current-request>`（首轮 system 超限时甚至会截掉首条用户消息）。
+ * 按 UTF-8 字节计（≥ 字符数）并留出余量，保证当前请求必定送达。
  */
-export const FULL_PROMPT_BYTE_BUDGET = 150_000
+export const FULL_PROMPT_BYTE_BUDGET = 140_000
+
+const SDK_JSDOC_LINE_RE = /^([ \t]*)\/\*\*([\s\S]*?)\*\/[ \t]*\r?\n?/gm
+const STANDALONE_FENCE_CLOSE_RE = /^```[ \t]*$/m
+const V04_PTC_TOOL_HEADING_RE = /^Available `run_code` tool `[^\n]+`:[ \t]*$/gm
+
+function clipSingleLineSummary(raw: string, maxChars = 100): string {
+  const clean = raw
+    .replace(/^\s*\*\s?/gm, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!clean) return ''
+  return clean.length <= maxChars ? clean : `${clean.slice(0, maxChars - 1).trimEnd()}…`
+}
+
+/** 在 `fromIndex` 之后查找首个独占一行的关闭围栏（` ``` `），避免误中注释内嵌反引号。 */
+function findStandaloneClosingFence(text: string, fromIndex: number): number {
+  const slice = text.slice(fromIndex)
+  const match = STANDALONE_FENCE_CLOSE_RE.exec(slice)
+  return match ? fromIndex + match.index : text.length
+}
+
+/**
+ * 压缩 DSH 0.3.x PTC 模式注入在 `system` 消息里的 `ToolArgsMap` / `ToolOutputMap` 独立行 JSDoc 注释：
+ * - `summary`：保留 `ToolArgsMap` 顶层工具注释的单行摘要（≤100 字符），移除参数注释与 `ToolOutputMap` 注释；
+ * - `strip`：移除两段 SDK 接口内的全部独立行 JSDoc 注释。
+ */
+function compactLegacyPtcSdkInterfaces(text: string, mode: 'summary' | 'strip'): string {
+  const argsStart = text.indexOf('interface ToolArgsMap {')
+  if (argsStart < 0) return text
+  const outStart = text.indexOf('interface ToolOutputMap {', argsStart)
+  const searchFrom = outStart >= 0 ? outStart : argsStart
+  const end = findStandaloneClosingFence(text, searchFrom)
+  const rewriteSection = (section: string, keepTopLevel: boolean): string =>
+    section.replace(SDK_JSDOC_LINE_RE, (_match, indent: string, body: string) => {
+      if (mode !== 'summary' || !keepTopLevel || indent.length > 2) return ''
+      const clipped = clipSingleLineSummary(body)
+      return clipped ? `${indent}/** ${clipped} */\n` : ''
+    })
+  const head = text.slice(0, argsStart)
+  const tail = text.slice(end)
+  if (outStart >= 0 && outStart < end) {
+    return (
+      head +
+      rewriteSection(text.slice(argsStart, outStart), true) +
+      rewriteSection(text.slice(outStart, end), false) +
+      tail
+    )
+  }
+  return head + rewriteSection(text.slice(argsStart, end), true) + tail
+}
+
+/**
+ * 压缩 DSH 0.4.x PTC 模式逐工具渲染的 `Available \`run_code\` tool \`<name>\`:` 分节：
+ * - `summary`：保留标题行、工具描述的单行摘要（≤100 字符）与完整 TS 签名，移除代码块内全部独立行 JSDoc；
+ * - `strip`：移除标题与代码块之间的描述段以及代码块内全部独立行 JSDoc，完整保留标题与 TS 签名。
+ */
+function compactV04PtcToolSections(text: string, mode: 'summary' | 'strip'): string {
+  if (!text.includes('Available `run_code` tool `')) return text
+  V04_PTC_TOOL_HEADING_RE.lastIndex = 0
+  const chunks: string[] = []
+  let cursor = 0
+  for (let match = V04_PTC_TOOL_HEADING_RE.exec(text); match !== null; match = V04_PTC_TOOL_HEADING_RE.exec(text)) {
+    const headingStart = match.index
+    if (headingStart < cursor) continue
+    const headingEnd = headingStart + match[0].length
+    const fenceOpen = text.indexOf('\n```ts\n', headingEnd)
+    if (fenceOpen < 0) continue
+    const between = text.slice(headingEnd, fenceOpen)
+    // 防御：确保 heading 与 ```ts 之间未跨过其他围栏或下一工具节
+    if (between.includes('Available `run_code` tool `') || between.includes('\n```')) continue
+    const codeStart = fenceOpen + '\n```ts\n'.length
+    const codeEnd = findStandaloneClosingFence(text, codeStart)
+    if (codeEnd >= text.length) continue
+    const codeBody = text.slice(codeStart, codeEnd)
+    const trimmedCode = codeBody.trimStart()
+    if (!trimmedCode.startsWith('tools.') && !trimmedCode.startsWith('tools[')) continue
+
+    const compactedCode = codeBody.replace(SDK_JSDOC_LINE_RE, '')
+    const rawDesc = between.trim()
+    let descPart = ''
+    if (mode === 'summary' && rawDesc.length > 0) {
+      const clipped = clipSingleLineSummary(rawDesc)
+      if (clipped) descPart = `\n\n${clipped}`
+    }
+
+    chunks.push(text.slice(cursor, headingEnd), descPart, '\n```ts\n', compactedCode)
+    cursor = codeEnd
+    V04_PTC_TOOL_HEADING_RE.lastIndex = codeEnd
+  }
+  if (chunks.length === 0) return text
+  chunks.push(text.slice(cursor))
+  return chunks.join('')
+}
+
+/**
+ * 仅压缩 PTC 模式注入在 `system` 消息里的 SDK 注释/描述（同时兼容 DSH 0.3.x 与 0.4.x 渲染格式）。
+ * 不改动任何工具名、参数名、类型、枚举、可选标记或非 SDK 指令正文。
+ */
+function compactSdkJsDocs(text: string, mode: 'summary' | 'strip'): string {
+  const afterLegacy = compactLegacyPtcSdkInterfaces(text, mode)
+  return compactV04PtcToolSections(afterLegacy, mode)
+}
+
+export type SystemBudgetCompactionMode = 'summary' | 'strip'
+
+interface SystemBudgetCompactionResult {
+  readonly messages: readonly RequestMessage[]
+  readonly originalBytes: number
+  readonly mode?: SystemBudgetCompactionMode
+  readonly savedBytes: number
+}
+
+/**
+ * 当首条或冷重放消息总量超出 `budget` 时，优先渐进压缩 `role === 'system'` 中的 PTC SDK JSDoc 注释，
+ * 避免 `system` 消息自身突破 `agy acp` 单次 `USER_INPUT` 上限导致末尾用户请求被截断。
+ * 始终返回新对象，绝不原地修改调用方的 `messages`。
+ */
+function compactSystemMessagesForBudget(
+  messages: readonly RequestMessage[],
+  fixedBytes: number,
+  budget: number,
+): SystemBudgetCompactionResult {
+  const totalBytes = (list: readonly RequestMessage[]): number =>
+    fixedBytes + list.reduce((sum, message) => sum + utf8Bytes(encodeMessage(message)), 0)
+  const originalBytes = totalBytes(messages)
+  if (!Number.isFinite(budget) || originalBytes <= budget) {
+    return { messages, originalBytes, savedBytes: 0 }
+  }
+  const applyMode = (mode: SystemBudgetCompactionMode): RequestMessage[] =>
+    messages.map((message) => {
+      if (message.role !== 'system') return message
+      let changed = false
+      const content = message.content.map((block) => {
+        if (block.type !== 'text') return block
+        const compacted = compactSdkJsDocs(block.text, mode)
+        if (compacted !== block.text) {
+          changed = true
+          return { ...block, text: compacted }
+        }
+        return block
+      })
+      return changed ? ({ ...message, content } as RequestMessage) : message
+    })
+  const summarized = applyMode('summary')
+  const summarizedBytes = totalBytes(summarized)
+  if (summarizedBytes <= budget) {
+    const savedBytes = Math.max(0, originalBytes - summarizedBytes)
+    return savedBytes > 0
+      ? { messages: summarized, originalBytes, mode: 'summary', savedBytes }
+      : { messages, originalBytes, savedBytes: 0 }
+  }
+  const stripped = applyMode('strip')
+  const strippedBytes = totalBytes(stripped)
+  const savedBytes = Math.max(0, originalBytes - strippedBytes)
+  if (savedBytes > 0) {
+    return { messages: stripped, originalBytes, mode: 'strip', savedBytes }
+  }
+  return { messages, originalBytes, savedBytes: 0 }
+}
+
+interface CurrentRequestDedupResult {
+  readonly messages: readonly RequestMessage[]
+  readonly originalBytes: number
+  readonly savedBytes: number
+}
+
+/**
+ * 当冷重放总字节数超出预算且末尾已附带 `<dsh-current-request>` 正文块时，
+ * 先将历史队列中同一条最新用户请求的文本块替换为简短占位提示（保留图片等非文本块），
+ * 避免相同大文本在历史段与末尾当前请求段重复发送而挤占预算、触发不必要裁剪。
+ * 始终返回新对象，绝不原地修改调用方的 `messages`。
+ */
+function dedupeCurrentRequestForBudget(
+  messages: readonly RequestMessage[],
+  hasCurrentBlock: boolean,
+  fixedBytes: number,
+  budget: number,
+): CurrentRequestDedupResult {
+  const originalBytes = fixedBytes + messages.reduce((sum, message) => sum + utf8Bytes(encodeMessage(message)), 0)
+  if (!hasCurrentBlock || !Number.isFinite(budget) || originalBytes <= budget) {
+    return { messages, originalBytes, savedBytes: 0 }
+  }
+  const latest = latestUserRequest(messages)
+  const latestIndex = latest ? messages.lastIndexOf(latest) : -1
+  if (!latest || latestIndex < 0) {
+    return { messages, originalBytes, savedBytes: 0 }
+  }
+  const hasNonEmptyText = latest.content.some((block) => block.type === 'text' && block.text.trim().length > 0)
+  if (!hasNonEmptyText) {
+    return { messages, originalBytes, savedBytes: 0 }
+  }
+  const nonTextBlocks = latest.content.filter((block) => block.type !== 'text')
+  const replaced = {
+    ...latest,
+    content: [{ type: 'text', text: CURRENT_REQUEST_DEDUP_PLACEHOLDER }, ...nonTextBlocks],
+  } as RequestMessage
+  const beforeSize = utf8Bytes(encodeMessage(latest))
+  const afterSize = utf8Bytes(encodeMessage(replaced))
+  if (afterSize >= beforeSize) {
+    return { messages, originalBytes, savedBytes: 0 }
+  }
+  const next = [...messages]
+  next[latestIndex] = replaced
+  return { messages: next, originalBytes, savedBytes: beforeSize - afterSize }
+}
 
 export interface FullPromptBudgetReport {
   /** 裁剪前文本总字节数。 */
@@ -603,8 +841,18 @@ export interface FullPromptBudgetReport {
   finalBytes: number
   /** 被替换为省略标记的工具结果条数。 */
   elidedToolResults: number
+  /** 被压缩掉 reasoning/tool-call 参数细节的 assistant 消息条数。 */
+  elidedAssistantMessages: number
   /** 被整体省略的较早消息条数。 */
   droppedMessages: number
+  /** 被替换为省略标记的宿主上下文通知条数。 */
+  droppedNotices: number
+  /** 通过历史段当前请求去重节省的 UTF-8 字节数（正文仍在末尾 `<dsh-current-request>` 完整保留）。 */
+  dedupedCurrentRequestSavedBytes?: number
+  /** 若触发了 PTC SDK system 注释渐进压缩，记录最终档位。 */
+  compactedSystemMode?: SystemBudgetCompactionMode
+  /** 通过 PTC SDK system 注释压缩节省的 UTF-8 字节数。 */
+  compactedSystemSavedBytes?: number
 }
 
 export interface ColdReplaySpillRef {
@@ -1805,7 +2053,12 @@ function isSubstantiveTaskInput(message: RequestMessage): boolean {
 function isCompactionSummary(message: RequestMessage): boolean {
   if (message.role !== 'user') return false
   const kind = messageSourceKind(message)
-  return kind === 'compact-checkpoint' || kind === 'compaction/summary'
+  return (
+    kind === 'compact-checkpoint' ||
+    kind === 'compaction/summary' ||
+    kind === 'spine-checkpoint' ||
+    kind === 'spine-fold'
+  )
 }
 
 function isAgentInstructions(message: RequestMessage): boolean {
@@ -2323,7 +2576,9 @@ function fitMessagesToBudgetCore(
     originalBytes,
     finalBytes: originalBytes,
     elidedToolResults: 0,
+    elidedAssistantMessages: 0,
     droppedMessages: 0,
+    droppedNotices: 0,
   }
   const toolCallMeta = buildToolCallMetaMap(messages)
   const maxMarkerBytes = Number.isFinite(budget)
@@ -3136,7 +3391,14 @@ async function fitMessagesWithOptionalSpill(
   if (originalBytes <= budget) {
     return {
       messages: [...messages],
-      report: { originalBytes, finalBytes: originalBytes, elidedToolResults: 0, droppedMessages: 0 },
+      report: {
+        originalBytes,
+        finalBytes: originalBytes,
+        elidedToolResults: 0,
+        elidedAssistantMessages: 0,
+        droppedMessages: 0,
+        droppedNotices: 0,
+      },
     }
   }
 
@@ -3435,12 +3697,13 @@ export async function buildToolResultContent(
   for (const block of blocks) {
     if (options.signal?.aborted) throw createAgyLlmError('图像读取已取消', 'AGY_ABORTED')
     if (block.type === 'image') {
-      const image = await imageContent(block, options)
-      if (image.type === 'image') {
-        content.push({ type: 'image', data: image.data, mimeType: image.mimeType })
+      const resolved = await resolveImageBlock(block, options)
+      if (resolved.content.type === 'image') {
+        if (resolved.notice) content.push({ type: 'text', text: resolved.notice })
+        content.push({ type: 'image', data: resolved.content.data, mimeType: resolved.content.mimeType })
         hasImage = true
-      } else if (image.type === 'text') {
-        content.push({ type: 'text', text: image.text })
+      } else if (resolved.content.type === 'text') {
+        content.push({ type: 'text', text: resolved.content.text })
       }
     } else if (block.type === 'text') {
       content.push({ type: 'text', text: block.text })
@@ -3475,15 +3738,16 @@ export async function buildMidTurnHostContent(
     for (const block of message.content) {
       if (options.signal?.aborted) throw createAgyLlmError('图像读取已取消', 'AGY_ABORTED')
       if (block.type === 'image') {
-        const image = await imageContent(
+        const resolved = await resolveImageBlock(
           block,
           block.offloaded ? options : imageAccess(message, options, block.attachment),
         )
-        if (image.type === 'image') {
-          content.push({ type: 'image', data: image.data, mimeType: image.mimeType })
+        if (resolved.content.type === 'image') {
+          if (resolved.notice) content.push({ type: 'text', text: resolved.notice })
+          content.push({ type: 'image', data: resolved.content.data, mimeType: resolved.content.mimeType })
           hasImage = true
-        } else if (image.type === 'text') {
-          content.push({ type: 'text', text: image.text })
+        } else if (resolved.content.type === 'text') {
+          content.push({ type: 'text', text: resolved.content.text })
         }
       } else if (block.type === 'file') {
         throw createAgyLlmError('文件引用必须先由 DSH 投影为可读文本', 'AGY_UNSUPPORTED_CONTENT')

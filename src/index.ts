@@ -52,6 +52,7 @@ import {
 } from './session/transcript.js'
 import type { AntigravityPluginConfig } from './settings.js'
 import { liveHostConfig } from './settings.js'
+import type { InstallCliResult } from './shared/rpc-contract.js'
 
 export { AGY_PROVIDER_ID } from './session/adapter.js'
 export type { AntigravityHostConfig } from './settings.js'
@@ -229,7 +230,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       await runtimeRef?.retireForAccount(accountId).catch(() => undefined)
     },
     onChange: () => {
-      catalogRef?.clearCliModels()
+      catalogRef?.selectAccount(accounts.active())
       notifyCatalogChanged()
       void runtimeRef?.retireIfAccountChanged().catch(() => undefined)
     },
@@ -333,12 +334,18 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       const cliPath = findCli()
       if (!cliPath) return []
       const account = accounts.active()
+      if (!account) return []
       return fetchAgyModels(cliRun, cliPath, account.dir, signal)
     },
     onCatalogChanged: notifyCatalogChanged,
     log,
   })
   catalogRef = catalog
+  catalog.selectAccount(accounts.active())
+  const beforeResolveAccount = async (): Promise<void> => {
+    await accounts.syncHostGatewayIfNeeded()
+    catalog.selectAccount(accounts.active())
+  }
 
   const runtime = new AcpRuntimeManager({
     subprocess: ctx.subprocess,
@@ -364,12 +371,14 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     recycleLink: (link) => runtime.recycle(link),
     retireLink: (link) => runtime.retireLink(link),
     resolveAccount: () => accounts.active(),
+    beforeResolveAccount,
     onTierObserved: (tierName, acc) => {
       if (acc?.id) accountTierNames.set(acc.id, tierName)
     },
     hasAccountProviders,
     // 429 / 额度耗尽通告的交叉校验：绕开 Host 侧 2 分钟额度缓存，现场强制读一次 `agy usage --json`。
     probeQuotaAllowance: (model, account, signal, probeOptions) => {
+      if (account?.authKind === 'gateway') return Promise.resolve('unknown')
       const cliPath = findCli()
       if (!cliPath) return Promise.resolve('unknown')
       return probeQuotaAllowance(cliRun, cliPath, model, account?.dir, signal, probeOptions)
@@ -595,6 +604,17 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     },
     listModels: async (force) => {
       try {
+        await beforeResolveAccount()
+        const activeAccount = accounts.active()
+        if (!activeAccount) {
+          return {
+            status: 'ok',
+            models: [],
+            reason: 'no-account',
+            message: '尚未配置 Antigravity 账号，请前往「账号」页登录、导入 RT 或导入网关配置',
+            messageKey: 'rpc.models.noAccount',
+          }
+        }
         if (findCli()) await catalog.refreshCliModels(force)
         else if (force) await adapter.discoverModels()
         const models = await catalog.listAllModels(AGY_PROVIDER_ID)
@@ -613,9 +633,16 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
         }
       }
     },
-    installCli: async (onProgress) => {
+    installCli: async (onProgress): Promise<InstallCliResult> => {
       const existing = findCli()
-      if (existing) return { installed: false, message: `官方 CLI 已存在：${existing}` }
+      if (existing) {
+        return {
+          installed: false,
+          message: `官方 CLI 已存在：${existing}`,
+          messageKey: 'rpc.cli.alreadyInstalled',
+          messageParams: { path: existing },
+        }
+      }
       const outcome = await installAgyCli({
         targetDir: resolveDefaultAgyCliInstallDir(),
         fetchImpl: pluginFetch as unknown as typeof fetch,
@@ -624,7 +651,12 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       catalogRef?.clearCliModels()
       notifyCatalogChanged()
       log.info(`antigravity-acp: 已安装官方 CLI ${outcome.version} → ${outcome.path}`)
-      return { installed: true, message: `已安装官方 CLI ${outcome.version}（${outcome.path}）` }
+      return {
+        installed: true,
+        message: `已安装官方 CLI ${outcome.version}（${outcome.path}）`,
+        messageKey: 'rpc.cli.installed',
+        messageParams: { version: outcome.version, path: outcome.path },
+      }
     },
     log,
   })

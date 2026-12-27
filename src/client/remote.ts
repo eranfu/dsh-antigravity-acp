@@ -9,6 +9,7 @@ import {
   ANTIGRAVITY_REMOTE_INVOCATIONS,
   type AntigravityEvent,
   type AntigravityRawRemoteFace,
+  type ImportGatewayConfigRequest,
   type ImportRefreshTokenRequest,
   type InstallCliResult,
   type ModelsResult,
@@ -49,6 +50,10 @@ function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promi
   })
 }
 
+export type SettingsMutationOp =
+  | { readonly op: 'set'; readonly path: string[]; readonly value: unknown }
+  | { readonly op: 'unset'; readonly path: string[] }
+
 export interface ClientContextLike {
   get?(name: string): unknown
   remote?: {
@@ -59,11 +64,7 @@ export interface ClientContextLike {
     $on?(event: string, listener: (ns?: string) => void): () => void
     settings?: {
       describe(): Promise<unknown>
-      mutate(
-        entryId: string,
-        ops: Array<{ op: 'set'; path: string[]; value: unknown }>,
-        revision: number,
-      ): Promise<unknown>
+      mutate(entryId: string, ops: readonly SettingsMutationOp[], revision: number): Promise<unknown>
     }
   }
 }
@@ -92,6 +93,9 @@ export interface AntigravityClientApi {
   listAccounts(): Promise<AccountsResult>
   startAccountLogin(req: StartLoginRequest): Promise<AccountsResult>
   importAccountRefreshToken(req: ImportRefreshTokenRequest): Promise<AccountsResult>
+  importAccountGateway?(req: ImportGatewayConfigRequest): Promise<AccountsResult>
+  syncAccountHostGateway?(id: string): Promise<AccountsResult>
+  setAccountAutoSync?(id: string, enabled: boolean): Promise<AccountsResult>
   submitAccountCallback(callbackUrl: string): Promise<AccountsResult>
   cancelAccountLogin(): Promise<AccountsResult>
   activateAccount(id: string): Promise<AccountsResult>
@@ -211,7 +215,8 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
   let composerQuotaVisible: boolean | undefined
   let currentQuotaCache: QuotaSnapshot | null = null
   const accountQuotaCache = new Map<string, QuotaSnapshot>()
-  let activeAccountIdCache: string | null = null
+  /** `undefined` 表示尚未同步过账号列表；`null` 表示已知当前无账号；`string` 为当前活跃账号 ID。 */
+  let activeAccountIdCache: string | null | undefined
   let streamConnected = false
   let accountsEpoch = 0
   let mutationEpoch = 0
@@ -283,11 +288,12 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
   const observeAccounts = (result: AccountsResult, options?: { forceSwitch?: boolean }): AccountsResult => {
     const prevActive = activeAccountIdCache
     activeAccountIdCache = result.activeAccountId
-    const switched = options?.forceSwitch === true || (prevActive !== null && result.activeAccountId !== prevActive)
+    const switched =
+      options?.forceSwitch === true || (prevActive !== undefined && result.activeAccountId !== prevActive)
     if (switched) {
       currentQuotaEpoch += 1
       inflightCurrent.clear()
-      const cachedForNext = accountQuotaCache.get(result.activeAccountId)
+      const cachedForNext = result.activeAccountId ? accountQuotaCache.get(result.activeAccountId) : undefined
       if (cachedForNext && cachedForNext.status === 'ok') {
         emitCurrentQuota(cachedForNext)
       } else {
@@ -341,7 +347,7 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
         accountQuotaEpochs.set(event.accountId, accountEpochFor(event.accountId) + 1)
         accountQuotaCache.delete(event.accountId)
         clearInflightForAccount(event.accountId)
-        if (activeAccountIdCache === event.accountId || activeAccountIdCache === null) {
+        if (activeAccountIdCache === event.accountId || activeAccountIdCache === undefined) {
           invalidateCurrentQuota()
         }
       } else {
@@ -352,7 +358,7 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
       if (event.accountId) {
         if (snapshot.status === 'ok') emitAccountQuota(event.accountId, snapshot)
         else notifyAccountQuota(event.accountId, snapshot)
-        if (activeAccountIdCache === event.accountId || activeAccountIdCache === null) {
+        if (activeAccountIdCache === event.accountId || activeAccountIdCache === undefined) {
           if (snapshot.status === 'ok') emitCurrentQuota(snapshot)
           else notifyCurrentQuota(snapshot)
         }
@@ -404,16 +410,21 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
         const stillCurrent =
           startGlobalEpoch === globalQuotaEpoch &&
           startCurrentEpoch === currentQuotaEpoch &&
-          (activeAtStart === null || activeAtStart === activeAccountIdCache)
-        if (stillCurrent && snapshot.accountId) {
-          activeAccountIdCache = snapshot.accountId
+          (activeAtStart === undefined || activeAtStart === activeAccountIdCache)
+        if (stillCurrent) {
+          if (snapshot.accountId) {
+            activeAccountIdCache = snapshot.accountId
+          } else if (snapshot.status === 'error' && snapshot.error?.code === 'account-missing') {
+            activeAccountIdCache = null
+            currentQuotaCache = null
+          }
         }
-        const effectiveAccountId = snapshot.accountId ?? activeAtStart
+        const effectiveAccountId = snapshot.accountId ?? (typeof activeAtStart === 'string' ? activeAtStart : undefined)
         if (snapshot.status === 'ok' && stillCurrent) {
           emitCurrentQuota(snapshot)
           if (
             effectiveAccountId &&
-            (activeAtStart === null || accountEpochFor(effectiveAccountId) === startAccountEpoch)
+            (activeAtStart === undefined || accountEpochFor(effectiveAccountId) === startAccountEpoch)
           ) {
             emitAccountQuota(effectiveAccountId, snapshot)
           }
@@ -573,9 +584,16 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
     },
     startAccountLogin: (req) => mutateAccounts((face) => face.startAccountLogin?.(req)),
     importAccountRefreshToken: (req) => {
-      const wasCold = activeAccountIdCache === null
+      const wasCold = activeAccountIdCache === undefined || activeAccountIdCache === null
       return mutateAccounts((face) => face.importAccountRefreshToken?.(req), { forceSwitch: wasCold })
     },
+    importAccountGateway: (req) => {
+      const wasCold = activeAccountIdCache === undefined || activeAccountIdCache === null
+      return mutateAccounts((face) => face.importAccountGateway?.(req), { forceSwitch: wasCold })
+    },
+    syncAccountHostGateway: (id) =>
+      mutateAccounts((face) => face.syncAccountHostGateway?.({ id }), { forceSwitch: activeAccountIdCache === id }),
+    setAccountAutoSync: (id, enabled) => mutateAccounts((face) => face.setAccountAutoSync?.({ id, enabled })),
     submitAccountCallback: (callbackUrl) => mutateAccounts((face) => face.submitAccountCallback?.({ callbackUrl })),
     cancelAccountLogin: () => mutateAccounts((face) => face.cancelAccountLogin?.()),
     activateAccount: (id) =>
@@ -584,7 +602,7 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
         before: invalidateCurrentQuota,
       }),
     removeAccount: (id) => {
-      const affectedCurrent = activeAccountIdCache === id || activeAccountIdCache === null
+      const affectedCurrent = activeAccountIdCache === id || activeAccountIdCache === undefined
       const purge = (): void => {
         accountQuotaEpochs.set(id, accountEpochFor(id) + 1)
         accountQuotaCache.delete(id)

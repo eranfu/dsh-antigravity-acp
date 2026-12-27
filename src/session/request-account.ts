@@ -87,12 +87,12 @@ export function readRequestedRoute(options: unknown): string | undefined {
  * 互不隶属，按 id 反查只会在每次新增账号时错配或回退到系统账号。
  */
 export function resolveRequestedAccount(requested: RequestedAccount, systemHome = homedir()): ResolvedAccount {
+  const dir = requested.dir ?? systemHome
   return {
     id: requested.id,
     alias: requested.label ?? requested.id,
-    system: requested.dir === undefined,
-    home: requested.dir ?? systemHome,
-    ...(requested.dir === undefined ? {} : { dir: requested.dir }),
+    home: dir,
+    dir,
     revision: requested.revision ?? 0,
   }
 }
@@ -107,8 +107,8 @@ export function resolveRequestedAccount(requested: RequestedAccount, systemHome 
  * 要按 `AUTH` 立刻换下一条账号，而不是让用户等一次注定失败的握手。选择：在解析账号之后、
  * 取链路之前同步判定，`LlmError` 带中文原因与 `AUTH` 码。验证：`tests/account-routing.test.ts`。
  */
-export function assertRequestedAccountReady(account: ResolvedAccount): void {
-  if (!account.dir) return
+export function assertRequestedAccountReady(account: ResolvedAccount, systemHome = homedir()): void {
+  if (!account.dir || account.dir === systemHome) return
   if (hasVerifiedIsolatedSignIn(account.dir)) return
   throw new LlmError(
     `Google 账号「${account.alias}」的隔离目录尚未完成官方登录或隔离校验未通过，` +

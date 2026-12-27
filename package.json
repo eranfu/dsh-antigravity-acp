@@ -1,16 +1,19 @@
 {
   "name": "dsh-bundle-antigravity-acp",
-  "version": "2.5.0-team.2",
+  "version": "2.7.1-team.1",
   "description": "DeepSeek Harness host bundle that talks to the official Antigravity ACP server over stdio (Agent Client Protocol v1).",
   "displayName": "Antigravity ACP",
   "keywords": [
     "dsh",
+    "deepseek-harness",
     "dsh-plugin",
     "dsh-bundle",
     "antigravity",
     "acp",
     "agent-client-protocol",
+    "mcp",
     "gemini",
+    "claude",
     "model-provider"
   ],
   "repository": {
@@ -56,6 +59,9 @@
     "locale/*.json",
     "icon.svg",
     "README.md",
+    "README.zh-CN.md",
+    "CHANGELOG.md",
+    "SECURITY.md",
     "assets",
     "docs",
     "LICENSE"
@@ -78,29 +84,29 @@
     "@deepseek-ai/schemastery": "^3.20.0"
   },
   "dependencies": {
-    "undici": "8.12.2"
+    "undici": "8.14.1"
   },
   "devDependencies": {
     "@agentclientprotocol/sdk": "1.4.0",
     "@biomejs/biome": "^2.6.11",
-    "@deepseek-ai/cordis": "4.2.2-alpha.3",
-    "@deepseek-ai/dsh-attachment": "0.4.0-alpha.1",
-    "@deepseek-ai/dsh-llm": "0.4.0-alpha.1",
-    "@deepseek-ai/dsh-session": "0.4.0-alpha.1",
-    "@deepseek-ai/dsh-subprocess": "0.4.0-alpha.1",
-    "@deepseek-ai/dsh-typert-protocol": "0.4.0-alpha.1",
-    "@modelcontextprotocol/sdk": "1.32.1",
-    "@types/node": "^24.19.5",
+    "@deepseek-ai/cordis": "4.2.2-alpha.4",
+    "@deepseek-ai/dsh-attachment": "0.4.0-alpha.2",
+    "@deepseek-ai/dsh-llm": "0.4.0-alpha.2",
+    "@deepseek-ai/dsh-session": "0.4.0-alpha.2",
+    "@deepseek-ai/dsh-subprocess": "0.4.0-alpha.2",
+    "@deepseek-ai/dsh-typert-protocol": "0.4.0-alpha.2",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "@types/node": "^26.6.12",
     "@types/react": "~19.3.3",
     "@types/react-dom": "^19.3.0",
-    "dsh-provider-ui": "^1.2.3",
+    "dsh-provider-ui": "^1.5.0",
     "happy-dom": "^21.0.4",
     "react": "19.3.1",
     "react-dom": "^19.3.1",
     "rolldown": "^1.2.14",
     "typescript": "^5.9.3",
     "vitest": "^5.0.4",
-    "@deepseek-ai/schemastery": "3.20.0"
+    "@deepseek-ai/schemastery": "3.20.1"
   },
   "license": "MIT"
 }

@@ -4,6 +4,67 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 2.7.1 · 2026-12-26（适配 `dsh-provider-ui@1.5.0` 与 DSH `v0.4.0-alpha.2`）
+
+- **适配 DSH `v0.4.0-alpha.2`**（[package.json](../package.json)、[src/session/prompt-blocks.ts](../src/session/prompt-blocks.ts)、[tests/manifest-compat.test.ts](../tests/manifest-compat.test.ts)、[tests/transcript-and-permission.test.ts](../tests/transcript-and-permission.test.ts)）：
+  - 开发期类型与测试基线升级至 `@deepseek-ai/dsh-{attachment,llm,session,subprocess,typert-protocol}@0.4.0-alpha.2` 与 `@deepseek-ai/cordis@4.2.2-alpha.4`；逐项核对 `v0.4.0-alpha.2` 升级指南确认零受影响破坏面，继续同时兼容 DSH `0.3.x` 与 `0.4.x`。
+  - 支持 `0.4.0-alpha.2` 新增的 `ImageAttachmentRef.coordinateSpace`：当图片附件逻辑坐标空间与编码像素尺寸不一致时，按 `@deepseek-ai/dsh-llm` 规范在请求与工具回包中注入 `<image_resize_notice>` 缩放换算提示；未声明或尺寸一致时保持原样。
+- **适配 `dsh-provider-ui@1.5.0`**（[src/client/hooks.ts](../src/client/hooks.ts)、[src/client/model-menu.tsx](../src/client/model-menu.tsx)、[src/client/index.tsx](../src/client/index.tsx)、[tests/client-ui.test.ts](../tests/client-ui.test.ts)）：
+  - 将客户端 UI 套件升级至 `dsh-provider-ui@^1.5.0`（锁定 `1.5.0`），重打 `dist/client.js`，纳入槽位桥接 `UiContext` 稳定化、React 19 渲染纯度与乐观队列回收修复。
+  - 为 `useOptimisticSettings` 接入本地化 `rejectedMessage`；为 `AgYModelMenuPane` 补齐内层响应式 `UiProvider` 以动态跟随 DSH `locale` 服务切换语言。
+- **验证**：本地 `npm run check`（30 个测试文件，402 项通过、4 项跳过，零 `act()` 警告）、本机 DSH `0.4.0-alpha.2` `evaluatePluginCompatibility` 实机放行校验与 `node scripts/extract-release-notes.mjs v2.7.1` 全部通过。
+
+## 2.7.0 · 2026-12-26（支持 cc-switch 网关账号与同步，修复无账号时模型列表静默为空的问题）
+
+- **导入网关账号**（[Issue #50](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/50)）：在 **设置 → Antigravity ACP → 账号 → 导入本机网关配置**，可将 cc-switch 写入 DSH 宿主机 `~/.gemini/config/config.json` 的 `gateway` 和 `models` 配置导入独立账号，无需 Google 登录或 Refresh Token。也可手动填写或粘贴 JSON。导入时核对官方 `agy` 识别的网关地址，不测试连通性或 API Key 有效性。额度由网关管理。
+- **同步与隔离**：从本机导入默认开启自动同步，可关闭或手动同步；手填或粘贴 JSON 默认关闭自动同步。新回合在复用会话前检查配置变更，不打断工具续轮。更新网关保留对话，防止过期同步覆盖新设置、宿主环境变量改写请求地址，以及不同账号或网关共用模型缓存。
+- **空账号提示**：未配置账号时明确提示 `AGY_NO_ACCOUNT`，模型页提供账号设置入口。中英文 README 已更正，不再将终端登录态描述为插件可直接复用的账号。
+- **验证**：本地 `npm run check`（30 个测试文件，401 项通过、4 项跳过）。在 Linux 使用真实 `agy 1.6.4` 验证网关导入、切换和模型刷新；双回环测试中，仅隔离账号指定的网关收到测试请求。
+
+## 2.6.1 · 2026-12-25（清零 CodeQL `js/file-system-race` 安全告警）
+
+- **安全修复**：修复 [tests/acp-runtime.test.ts](../tests/acp-runtime.test.ts) 中 `managedAccount` 辅助函数先 `existsSync` 再 `writeFileSync` 触发的 CodeQL `js/file-system-race`（告警 #5），改为内核级原子独占创建（`writeFileSync(..., { flag: 'wx' })` 并忽略 `EEXIST`）。
+- **验证**：`npm run check`（28 套件，380 passed / 4 skipped）与远端 CodeQL 扫描全部通过，仓库 Code Scanning 未关闭告警数为 0。
+
+## 2.6.0 · 2026-12-25（纯托管账号模型、适配 `dsh-provider-ui@1.4.0`、双语国际化与全平台 CI/安全加固）
+
+- **破坏性变更：彻底移除「主账号（系统登录）」，统一为纯插件托管账号模型**（[src/accounts/manager.ts](../src/accounts/manager.ts)、[src/shared/rpc-contract.ts](../src/shared/rpc-contract.ts)、[src/runtime/acp-runtime.ts](../src/runtime/acp-runtime.ts)、[src/remote/quota-store.ts](../src/remote/quota-store.ts)、[src/remote/service.ts](../src/remote/service.ts)）：
+  - **不再复用宿主机 `~/.gemini` 与系统钥匙串中的终端 `agy` 登录态**（不做旧版兼容）。此前仅靠终端 `agy acp --login` 登录、未在插件内添加账号的用户，升级后需前往 **设置 → Antigravity ACP → 账号** 重新登录或导入 Refresh Token。
+  - 移除 `SYSTEM_ACCOUNT_ID`、`AccountView.system` 及系统账号探测子进程（`listAccounts()` 改为零子进程即时返回）；`AccountsResult.activeAccountId` 支持 `string | null`，新增 `account-missing` 额度错误码与全链路 0 账号显式兜底（发起对话、读取额度、拉取模型、统计/维护存储均不启动多余 `agy` 进程）。
+  - **默认账号标题以邮箱为准**：未填写备注名时默认以登录/探测到的账号邮箱作为标题（仅在自定义备注与邮箱不同时并列显示副标题，重登换绑邮箱时自动同步默认标题）；删除当前活跃账号时自动切换至剩余可用账号，删空后干净回落至 0 账号空态。
+- **前端体验全面升级：适配 `dsh-provider-ui@1.4.0` 与 DSH 0.4 服务**（[src/client/index.tsx](../src/client/index.tsx)、[src/client/model-menu.tsx](../src/client/model-menu.tsx)、[src/client/settings/AccountsTab.tsx](../src/client/settings/AccountsTab.tsx)、[src/client/settings/ModelsTab.tsx](../src/client/settings/ModelsTab.tsx)、[src/client/settings/AdvancedTab.tsx](../src/client/settings/AdvancedTab.tsx)、[src/client/quota-view.tsx](../src/client/quota-view.tsx)）：
+  - 引入 `useOptimisticSettings` 乐观即时设置保存、行内失败回滚重试、`ModelList` 骨架屏与仅看已启用筛选、移动端自适应紧凑额度药丸，以及 DSH 0.4 `pluginNavigation`（快捷跳转设置）与 `pluginChanges`（热重载期间暂停轮询）。
+  - 升级至 `dsh-provider-ui@^1.4.0`：模型选择器菜单全面改用 `MenuGroup`/`MenuItem`/`MenuRadioItem`/`MenuDivider` 原语（零手写内联样式与 SVG）；全客户端清除 `.dp2-*` 内部类名硬编码，改用公开 `Text`、`EmptyState`、`Notice.action` 与 `Button.loading`。
+  - 利用 v1.4.0 `.dp2-row` 原生弹性布局使新增账号备注名、导入 RT、提交回调均自动单行排布；补齐 CJK 安全的 `Enter` 快捷键提交；账号卡片合并「刷新额度」与套餐标签至顶栏更紧凑；修复「连接与高级」页「CLI 会话磁盘存储」标题重复及 0 账号存储态红色报错问题。
+- **双语国际化与工程化治理**（[locale/zh.json](../locale/zh.json)、[locale/en.json](../locale/en.json)、[src/client/i18n.ts](../src/client/i18n.ts)、[README.md](../README.md)、[README.zh-CN.md](../README.zh-CN.md)、[.github/workflows/ci.yml](../.github/workflows/ci.yml)）：
+  - 新增结构化 RPC `messageKey` / `messageParams` 契约与完整中英双语渲染（含 `en`/`zh` 词典键对齐单测）。
+  - 建立四端跨平台 CI 矩阵（Ubuntu Node 24/26、macOS Node 24、Windows Node 24）、CodeQL、Dependabot 与标签自动发布（npm `--provenance` + GitHub Release），并修复 Windows 路径/权限/CRLF 与 macOS OTel/清理测试竞态。
+- **安全与依赖升级**：
+  - 彻底清零全部 4 条 CodeQL Code Scanning 告警（[isolated-cli-settings.ts](../src/runtime/isolated-cli-settings.ts) 改为单 `FileHandle` 有界读取消除 TOCTOU、[account-refusal.ts](../src/runtime/account-refusal.ts) 单遍正则反转义等）。
+  - 升级运行时与工具链依赖（`undici@8.14.1`、`@deepseek-ai/schemastery@3.20.1`、`typescript@7.1.2`、`@types/node@26.6.12`、`@modelcontextprotocol/sdk@1.32.3`、`rolldown`、GitHub Actions `checkout@v7` / `setup-node@v7` / `codeql-action@v4`）。
+- **验证**：`npm run check`（`agy 1.6.4` 基线、`biome check`、`tsc 7.1.2` 双 tsconfig、`dist/client.js` 打包、28 套件 380 passed / 4 skipped）与 `CI=true npm run check` 全部通过；`node scripts/extract-release-notes.mjs v2.6.0` 提取正常。
+
+## 2.5.2 · 2026-12-24（识别 `dsh-live-compact` 检查点、完善长工具续轮冷重放预算裁剪与同步 `agy 1.6.4` 基线）
+
+- **修复：识别 `dsh-live-compact` 检查点并防止复用误判 `AGY_SESSION_UNRECOVERABLE`（PR #41）**（[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/session-reuse.ts](../src/session/session-reuse.ts)）：
+  - 统一抽象 `isCompactionCheckpointMessage()` 识别 `compact-checkpoint`、`spine-checkpoint` 与 `spine-fold`，并在 `hasCompactionCheckpoint()` 与 `isRetirableInjectedMessage()` 中复用；`dsh-live-compact` 剪枝导致消息数缩减时平滑走 `reset-fresh`，同时保护压缩分叉不误分叉过期源会话。
+- **改进：完善长多步工具续轮的冷重放字节预算裁剪并强化 DSH 契约边界（PR #41 及契约修整）**（[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/round-orchestrator.ts](../src/session/round-orchestrator.ts)）：
+  - 预算超限时优先对历史段重复的当前用户请求正文去重（保留图片等非文本块，正文仍由末尾 `<dsh-current-request>` 完整携带），再按需执行 PTC SDK 注释压缩与分层裁剪。
+  - 新增单块级长度门控的助手内部细节分层裁剪（先旧 `reasoning` → 再旧长 `tool-call.arguments` → 瞬态宿主通知 → `lastAssistant` `reasoning` → 极端兜底 `lastAssistant` 长 `tool-call.arguments`），绝不误抹短工具参数或反向膨胀；遵循 DSH `ContextForm` 契约保护 `instructions` / `recall` / `catalog` / `relay` 及含 `tool-addition` / `tool-removal` 的 `developer` 消息，并在第 2 步丢弃循环中显式保留压缩检查点。
+  - 扩展 `FullPromptBudgetReport` 与 `onBudget` 日志统计（`elidedAssistantMessages`、`droppedNotices`、`dedupedCurrentRequestSavedBytes`）。
+- **契约基线同步**：同步 `agy 1.6.4` 真实契约快照与文档基线版本号（[tests/contracts/fixtures/agy-contract-snapshot.json](../tests/contracts/fixtures/agy-contract-snapshot.json)、[README.md](../README.md)、[docs/reference.md](reference.md)）。
+- **验证**：`npm run check`（`agy 1.6.4` 基线通过，27 套件，373 passed / 4 skipped）与 `CI=true npm run check`（26 套件通过 / 1 跳过，371 passed / 6 skipped）全部通过；已补充 `spine-checkpoint`/`spine-fold` 复用与分叉、`ContextForm`/工具增量保护、单块门控与分层裁剪回归测试（[tests/session-continuity.test.ts](../tests/session-continuity.test.ts)、[tests/transcript-and-permission.test.ts](../tests/transcript-and-permission.test.ts)）。
+
+## 2.5.1 · 2026-12-24（修复跨 provider 工具调用切回锁死与超限 PTC SDK system 截断）
+
+- **修复：已有会话映射下从其它 provider 执行工具调用后切回 Antigravity ACP 永久触发 `AGY_SESSION_UNRECOVERABLE`（#39 / PR #40）**（[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/session-reuse.ts](../src/session/session-reuse.ts)）：
+  - 在 `evaluateRecordContinuity()` 对齐前缀后优先识别增量段中最新助手回复来自其它 provider（`lastAssistantFromOtherProvider(fresh, options.provider)`），直接走 `reset-fresh`（带完整历史冷重放重建新 ACP 会话并落盘 `resetPending: true`），同步修复 `record.cancelled === true` 切回误复用与 `tryForkFromParent` 跳过过期父会话边界。
+  - 在历史注入消息缩减导致 `messages.length <= record.sentCount` 且随后跨 provider 切回的场景下，通过 `hasForeignSwitchbackAfterOutput()` 锚定旧 `outputHash` 后平滑走 `reset-fresh`，同时保留同 provider 孤儿工具结果、来源不明助手、重复旧前缀、截断回退与系统提示变化等原有安全防线。
+- **修复：超限 PTC 模式 `system` 消息按需两档渐进压缩（同时支持 DSH `0.3.x` 与 `0.4.x` 渲染格式，PR #38 及补强）**（[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/round-orchestrator.ts](../src/session/round-orchestrator.ts)）：
+  - 将冷重放 `FULL_PROMPT_BYTE_BUDGET` 由 `150_000` 调整至 `140_000`（对齐 `agy 1.6.3` ~148–149 KB 单次 `USER_INPUT` 截断上限并保留余量）。
+  - 仅在总字节超预算时对 `role === 'system'` 中的 PTC SDK 文档执行两档非破坏渐进压缩（`summary` → `strip`），完整保留全部工具名、参数/返回 TypeScript 类型签名且绝不原地修改输入消息；同时兼容 DSH `0.3.x`（`interface ToolArgsMap` / `ToolOutputMap`，按独占行关闭围栏防内嵌反引号提前截断）与 DSH `0.4.x`（`Available \`run_code\` tool` 逐工具分节），并将压缩档位与节省字节接入 `FullPromptBudgetReport` / `onBudget` 日志。
+- **验证**：`npm run check`（27 套件，368 passed / 4 skipped）与 `CI=true npm run check`（26 套件通过 / 1 跳过，366 passed / 6 skipped）全部通过；已补齐跨 provider 切回全路径与 DSH `0.3.x`/`0.4.x` 双格式 PTC 压缩回归测试（[tests/session-continuity.test.ts](../tests/session-continuity.test.ts)、[tests/transcript-and-permission.test.ts](../tests/transcript-and-permission.test.ts)）。
+
 ## 2.5.0 · 2026-12-24（无破坏适配 DSH `v0.4.0-alpha.1`，同时兼容 DSH `0.3.x` 与 `0.4.x`）
 
 - **兼容：放宽宿主版本区间并升级开发期类型基线至 DSH `0.4.0-alpha.1` / `cordis@4.2.2-alpha.3`**（[package.json](../package.json)、[package-lock.json](../package-lock.json)、[README.md](../README.md)、[docs/reference.md](reference.md)）：

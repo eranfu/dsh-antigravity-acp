@@ -55,6 +55,7 @@ export interface LifecycleLog {
 export interface LifecycleAccountRef {
   id: string
   revision?: number
+  authKind?: 'oauth' | 'gateway'
   home?: string
   dir?: string
 }
@@ -559,12 +560,12 @@ export class SessionLifecycleService {
         }
 
         const configOptions = await this.#syncOpenedSession({
+          account,
           link,
           sessionId,
           response: session,
           options,
           authoritative: !ephemeral,
-          account,
         })
         return { retry: false, value: { link, sessionId, systemViaMeta, configOptions } }
       },
@@ -709,12 +710,12 @@ export class SessionLifecycleService {
         }
 
         const configOptions = await this.#syncOpenedSession({
+          account,
           link,
           sessionId: entry.sessionId,
           response,
           options,
           authoritative: false,
-          account,
         })
         this.#options.log?.info(
           `antigravity-acp: 已恢复 ACP 会话 session=${entry.sessionId} sent=${entry.sentCount}` +
@@ -868,12 +869,12 @@ export class SessionLifecycleService {
         }
 
         const configOptions = await this.#syncOpenedSession({
+          account,
           link,
           sessionId: forkedSessionId,
           response,
           options,
           authoritative: false,
-          account,
         })
         this.#options.log?.info(
           `antigravity-acp: 已免重放分叉 ACP 会话 parent=${parentEntry.sessionId} -> session=${forkedSessionId} sent=${parentEntry.sentCount}` +
@@ -1003,12 +1004,12 @@ export class SessionLifecycleService {
         }
 
         const configOptions = await this.#syncOpenedSession({
+          account,
           link,
           sessionId: forkedSessionId,
           response,
           options,
           authoritative: false,
-          account,
         })
         this.#options.log?.info(
           `antigravity-acp: 已为上下文压缩免重放分叉临时 ACP 会话 source=${sourceSessionId} -> session=${forkedSessionId}` +
@@ -1084,16 +1085,21 @@ export class SessionLifecycleService {
   }
 
   async #syncOpenedSession(input: {
+    account?: LifecycleAccountRef
     link: AgentLink
     sessionId: string
     response: OpenedSessionPayload
     options: GenerateOptions
     authoritative: boolean
-    account?: LifecycleAccountRef
   }): Promise<readonly SessionConfigOption[] | undefined> {
     const { link, sessionId, response, options, authoritative, account } = input
-    this.#options.catalog.observeConfigOptions(response.configOptions, { authoritative })
-    this.#options.catalog.observeAvailableModels(response)
+    const activeAccount = this.#options.resolveAccount?.()
+    const effectiveAccount = account ?? activeAccount
+    const allowCatalogWrite = !activeAccount || this.#options.catalog.acceptsAccount(effectiveAccount)
+    if (allowCatalogWrite) {
+      this.#options.catalog.observeConfigOptions(response.configOptions, { authoritative })
+      this.#options.catalog.observeAvailableModels(response)
+    }
     const drifted = this.#options.coordinator.markLinkConfigDirtyIfModelMissing(link, response.configOptions)
     if (authoritative && drifted > 0) {
       this.#options.log?.warn(
@@ -1109,10 +1115,11 @@ export class SessionLifecycleService {
       signal: options.signal,
       log: this.#options.log,
     })
-    const effectiveAccount = account ?? this.#options.resolveAccount?.()
     this.clearModelRecoveryCooldown(options.model, effectiveAccount)
     this.clearUpstreamUnavailableCooldown(effectiveAccount)
-    if (updated) this.#options.catalog.observeConfigOptions(updated, { authoritative: false, modelId: options.model })
+    if (updated && allowCatalogWrite) {
+      this.#options.catalog.observeConfigOptions(updated, { authoritative: false, modelId: options.model })
+    }
     await enforceDefaultAgentMode({
       link,
       sessionId,

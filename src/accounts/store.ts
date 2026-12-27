@@ -6,7 +6,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { isRecord } from '../core/guards.js'
 import { writeAtomicJsonSync } from '../storage/atomic-fs.js'
 import { accountsFilePath } from './paths.js'
-import { type AccountRecord, SYSTEM_ACCOUNT_ID } from './types.js'
+import type { AccountRecord } from './types.js'
 
 const FILE_VERSION = 1
 
@@ -19,7 +19,7 @@ export interface AccountsFile {
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,80}$/
 
 export function isValidAccountId(id: unknown): id is string {
-  return typeof id === 'string' && ID_PATTERN.test(id) && id !== SYSTEM_ACCOUNT_ID
+  return typeof id === 'string' && ID_PATTERN.test(id)
 }
 
 /**
@@ -68,15 +68,27 @@ export function normalizeAccounts(baseDir: string, raw: unknown): AccountRecord[
     if (!isValidAccountId(id) || seen.has(id)) continue
     const dir = row.dir
     if (!isContainedDir(baseDir, dir)) continue
-    const alias =
-      typeof row.alias === 'string' && row.alias.trim() ? row.alias.trim().slice(0, 80) : `账号 ${accounts.length + 2}`
     const email = typeof row.email === 'string' && row.email.trim() ? row.email.trim().slice(0, 254) : undefined
+    const authKind = row.authKind === 'gateway' || row.authKind === 'oauth' ? row.authKind : undefined
+    const gatewayUrl =
+      typeof row.gatewayUrl === 'string' && row.gatewayUrl.trim() ? row.gatewayUrl.trim().slice(0, 2048) : undefined
+    const gatewayHost =
+      typeof row.gatewayHost === 'string' && row.gatewayHost.trim() ? row.gatewayHost.trim().slice(0, 255) : undefined
+    const autoSyncHostConfig = typeof row.autoSyncHostConfig === 'boolean' ? row.autoSyncHostConfig : undefined
+    const alias =
+      typeof row.alias === 'string' && row.alias.trim()
+        ? row.alias.trim().slice(0, 80)
+        : (email ?? (gatewayHost ? `Gateway (${gatewayHost})` : `账号 ${accounts.length + 1}`))
     const createdAt = typeof row.createdAt === 'number' && Number.isFinite(row.createdAt) ? row.createdAt : Date.now()
     seen.add(id)
     accounts.push({
       id,
       alias,
       ...(email ? { email } : {}),
+      ...(authKind ? { authKind } : {}),
+      ...(gatewayUrl ? { gatewayUrl } : {}),
+      ...(gatewayHost ? { gatewayHost } : {}),
+      ...(autoSyncHostConfig !== undefined ? { autoSyncHostConfig } : {}),
       dir,
       createdAt,
     })
