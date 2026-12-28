@@ -1,15 +1,16 @@
+import type { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-client-ui-plugin-manager/client'
 /**
  * Web Client 共享 React Hooks：
  * - `useQuotaSnapshot`：药丸与账号卡片共用的 SWR 额度拉取、订阅与轮询逻辑；
  * - `useBundleChanging`：监听 DSH 0.4.0 `pluginChanges` 服务，在 bundle 更新/重载期间暂停后台轮询；
  * - `useComposerQuotaVisibility`：`showComposerQuota` 热更新设置监听（严格丢弃乱序旧响应）；
- * - `useAntigravitySettings`：基于 `dsh-provider-ui@1.5.0` `useOptimisticSettings` 的乐观即时设置状态机，
- *   统一管理模型可见性与连接/行为/超时配置，兼容 `DshConfigPageForm` 与 `remote.settings` 双通道。
+ * - `useAntigravitySettings`：基于 `dsh-provider-ui` `useOptimisticSettings` 的乐观即时设置状态机，
+ *   统一管理模型可见性与连接/行为/超时配置，分别接入插件表单与 `remote:settings`。
  */
 import {
   commitDshConfigForm,
   type DshConfigPageForm,
-  type DshPluginChangesService,
   type OptimisticSettingsState,
   toDshSettingsPathOps,
   useOptimisticSettings,
@@ -22,21 +23,15 @@ import {
   type ModelRowView,
   matchSettingsNamespace,
   type QuotaSnapshot,
-  type SettingsNamespaceLike,
 } from '../shared/rpc-contract.js'
 import type { TranslateFn } from './i18n.js'
 import {
   type AntigravityClientApi,
-  type ClientContextLike,
   isTransientTransportError,
   type SettingsMutationOp,
+  type SettingsRemote,
   unwrapEnvelope,
 } from './remote.js'
-
-interface SettingsDocument {
-  writable?: boolean
-  namespaces?: SettingsNamespaceLike[]
-}
 
 /**
  * SWR 合并额度更新：新快照成功时完整替换；刷新失败但已有上次成功数据时，保留原有额度分组与进度条，
@@ -182,7 +177,7 @@ export function useQuotaSnapshot({ api, accountId, enabled, pollIntervalMs }: Us
       setData(readCached())
       void load(false)
     })
-    const offReconnect = api.subscribeStreamReconnected?.(() => {
+    const offReconnect = api.subscribeStreamReconnected(() => {
       if (!alive || isPageHidden()) return
       void load(false)
     })
@@ -208,7 +203,7 @@ export function useQuotaSnapshot({ api, accountId, enabled, pollIntervalMs }: Us
       setLocalRefreshing(false)
       offQuota()
       offAccount()
-      offReconnect?.()
+      offReconnect()
       if (timer !== undefined) clearInterval(timer)
       if (pollIntervalMs && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
         document.removeEventListener('visibilitychange', onVisibilityChange)
@@ -229,7 +224,7 @@ export function useQuotaSnapshot({ api, accountId, enabled, pollIntervalMs }: Us
 
     const schedule = (): void => {
       if (cancelled) return
-      const streamLive = api.isEventStreamConnected?.() === true
+      const streamLive = api.isEventStreamConnected()
       if (!streamLive && step >= FALLBACK_REFRESH_DELAYS_MS.length) return
       const delay = streamLive ? STREAM_SAFETY_RESYNC_MS : FALLBACK_REFRESH_DELAYS_MS[step]!
       if (!streamLive) step += 1
@@ -253,7 +248,7 @@ export function useQuotaSnapshot({ api, accountId, enabled, pollIntervalMs }: Us
 
 /** 订阅 `showComposerQuota` 热更新偏好（丢弃乱序返回的旧 describe 响应）。 */
 export function useComposerQuotaVisibility(
-  remote: ClientContextLike['remote'],
+  remote: SettingsRemote | undefined,
   api: AntigravityClientApi,
   active: boolean,
 ): boolean | undefined {
@@ -275,10 +270,10 @@ export function useComposerQuotaVisibility(
         return
       }
       try {
-        const doc = unwrapEnvelope(await remote.settings.describe()) as SettingsDocument
+        const doc = unwrapEnvelope(await remote.settings.describe())
         if (!alive || seq !== reqSeq) return
         const ns = matchSettingsNamespace(doc.namespaces)
-        const next = ns?.value?.showComposerQuota !== false
+        const next = !isRecord(ns?.value) || ns.value.showComposerQuota !== false
         api.setComposerQuotaVisible(next)
         setVisible(next)
       } catch {
@@ -307,7 +302,7 @@ export function useComposerQuotaVisibility(
 }
 
 /** 监听 DSH 0.4.0 `pluginChanges` 服务：当本 bundle 正在更新/重载时返回 true，以便暂停后台额度轮询。 */
-export function useBundleChanging(pluginChanges: DshPluginChangesService | undefined, packageName: string): boolean {
+export function useBundleChanging(pluginChanges: Context['pluginChanges'] | undefined, packageName: string): boolean {
   const observable = React.useMemo(
     () => (pluginChanges ? pluginChanges.bundle(packageName) : undefined),
     [pluginChanges, packageName],
@@ -352,19 +347,6 @@ export function extractAntigravitySettings(value: Record<string, unknown> | unde
 
 const DEFAULT_SETTINGS = extractAntigravitySettings(undefined)
 
-function isSettingsConflictError(error: unknown): boolean {
-  if (error instanceof Error && error.name === 'SettingsConflictError') return true
-  const msg = errorMessage(error)
-  return /changed since it was read|expected revision|revision conflict/i.test(msg)
-}
-
-function extractMutationRevision(result: unknown, fallbackRevision: number): number {
-  if (isRecord(result) && typeof result.revision === 'number' && Number.isFinite(result.revision)) {
-    return result.revision
-  }
-  return fallbackRevision
-}
-
 function normalizeSettingsPatch(patch: Partial<AntigravitySettingsValues>): Partial<AntigravitySettingsValues> {
   const next: Partial<AntigravitySettingsValues> = { ...patch }
   if (next.hiddenModels !== undefined) {
@@ -380,7 +362,7 @@ function normalizeSettingsPatch(patch: Partial<AntigravitySettingsValues>): Part
 }
 
 export function useAntigravitySettings(
-  remote: ClientContextLike['remote'],
+  remote: SettingsRemote | undefined,
   api: AntigravityClientApi,
   t: TranslateFn,
   form?: DshConfigPageForm<Record<string, unknown>>,
@@ -432,21 +414,22 @@ export function useAntigravitySettings(
       return
     }
     try {
-      const doc = unwrapEnvelope(await remote.settings.describe()) as SettingsDocument
+      const doc = unwrapEnvelope(await remote.settings.describe())
       if (!aliveRef.current) return
       const ns = matchSettingsNamespace(doc.namespaces)
-      const nsId = typeof ns?.ns === 'string' ? ns.ns : null
+      const nsId = ns?.ns ?? null
       const nextWritable = doc.writable === true && nsId !== null
-      const nextRevision = typeof ns?.revision === 'number' ? ns.revision : null
+      const nextRevision = ns?.revision ?? null
       metaRef.current = { ns: nsId, revision: nextRevision, writable: nextWritable }
       setRemoteWritable(nextWritable)
       setRemoteLoaded(true)
       setSettingsError(null)
 
-      const nextSource = extractAntigravitySettings(ns?.value)
+      const nextSource = extractAntigravitySettings(isRecord(ns?.value) ? ns.value : undefined)
       setRemoteSource(nextSource)
       setRemoteRevision(nextRevision ?? undefined)
       api.setComposerQuotaVisible(nextSource.showComposerQuota)
+      return ns
     } catch (error) {
       if (aliveRef.current) {
         setSettingsError(errorMessage(error))
@@ -508,23 +491,21 @@ export function useAntigravitySettings(
   }, [api, form, remote, loadModels, loadSettings])
 
   const mutateWithRevisionRetry = React.useCallback(
-    async (ops: readonly SettingsMutationOp[]): Promise<void> => {
+    async (ops: SettingsMutationOp[]): Promise<void> => {
       if (!remote?.settings?.mutate) throw new Error(t('settings.noDescribe'))
-      let attempts = 0
-      while (attempts < 2) {
+      for (let attempt = 0; ; attempt++) {
         const { ns, revision, writable: canWrite } = metaRef.current
         if (!canWrite || ns === null || revision === null) {
           throw new Error(t('settings.readonly'))
         }
-        try {
-          const result = unwrapEnvelope(await remote.settings.mutate(ns, ops, revision))
-          metaRef.current.revision = extractMutationRevision(result, revision + 1)
+        const result = await remote.settings.mutate(ns, ops, revision)
+        if (result.ok) {
+          metaRef.current.revision = result.value.revision
           return
-        } catch (error) {
-          attempts += 1
-          if (attempts >= 2 || !isSettingsConflictError(error)) throw error
-          await loadSettings()
         }
+        if (attempt !== 0 || result.error.code !== 'settings/conflict') throw result.error
+        const fresh = await loadSettings()
+        if (fresh?.ns !== ns || fresh.revision === revision) throw result.error
       }
     },
     [remote, loadSettings, t],

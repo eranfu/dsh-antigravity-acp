@@ -8,7 +8,7 @@
 
 | 症状 | 建议操作 |
 | --- | --- |
-| DSH 报 `incompatible-version` | 查看提示中未满足的 `engines.dsh`。留在 DSH 0.2.x 时使用插件 1.3.23；升级至 DSH 0.3.x / 0.4.x 后再装插件 2.x。切换版本时确认 `--profile` 指向实际使用的环境。 |
+| DSH 报 `incompatible-version` | 插件 3.x 要求 DSH `^0.4.0-rc.1`。仍用 0.3.x 或 0.4.0 alpha 时固定插件 2.7.1；0.2.x 固定插件 1.3.23。切换版本时确认 `--profile` 指向实际使用的环境。 |
 | 安装后没有设置入口 | 检查是否安装到了正在运行的 profile，按安装结果重载对应服务并刷新浏览器。直接从仓库安装时先[构建客户端](development.md#从源码安装)。 |
 | `agy` 在终端可用，插件却找不到 | 服务和交互式终端的系统用户、`PATH` 可能不同。在「连接与高级」指定宿主机上的可执行文件绝对路径并保存。 |
 | `agy acp` 提示无法识别参数 | 在 DSH 宿主机上检查 `agy --version` 和 `agy acp --help`，核实插件实际使用的 CLI 路径。低于支持下限时先更新官方 CLI。 |
@@ -78,6 +78,8 @@ dsh plugin --profile <profile> revoke-version dsh-bundle-antigravity-acp@<插件
 
 **套餐额度**来自 `agy usage --json`，由宿主 `QuotaStore` 持久化缓存（`<cacheDir>/quota-snapshots.json`）并后台单飞异步刷新。Web 客户端默认以 `mode: 'swr'` 毫秒级非阻塞读取快照，后台刷新完成后经 `watchEvents` 实时推送 `quota-updated` 至全部标签页（避免长阻塞 HTTP 请求在反向代理下触发 502），并对瞬态传输故障提供短退避重试与无闪烁保态。输入框旁的额度标签根据当前模型匹配额度组，切换模型时复用同一份快照；关闭 `showComposerQuota` 只会关闭该入口及其轮询。
 
-**会话用量**是另一组数据。`usage_update.used` 表示上下文占用，不是累计计费量。多步工具回合中，插件用本地 OTel 样本校准分步估算，并在回合结束时与 `PromptResponse.usage` 对账。
+**会话用量**只反映已完成的模型调用，不预测下一次请求。每次 `session/prompt` 从零开始，插件对相邻 `usage_update._meta.antigravity.turnUsage` 的六个累计字段分别求差。输入、缓存读取、缓存写入之和是本次上下文输入；再加输出应等于 `used`。思考已包含在输出中，不重复相加。
+
+一个 DSH 步骤内若发生多次上游重试，只上报最后一次调用，不能把它当作整轮计费总量。末步会与 `PromptResponse.usage` 核对；若末帧只有 `used`，只有总账减去此前累计恰好与它一致时才补回明细。无法核实则不报该步用量，不再使用前缀估算或本地 OTel 接收器。详见[实测记录 #81](claims.md)。
 
 Host 与 Web Client 通过 `remote:antigravity` 交换账号、模型、额度和存储维护等数据，并通过 `watchEvents` 实时事件流推送账号、目录与额度变更（断线时自动回退温和轮询）；全部方法、事件流及深层运行时校验规则以[共享 RPC 契约](../src/shared/rpc-contract.ts)为准。

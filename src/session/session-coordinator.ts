@@ -45,6 +45,7 @@ import {
   routeSystemFingerprint,
   shouldSkipToolResultsForRecord,
   systemMessagesDigest,
+  turnAnchorKey,
 } from './session-reuse.js'
 import type { SessionMapEntry, SessionStatus, SessionStore } from './session-store.js'
 import { sessionStatusOf } from './session-store.js'
@@ -84,24 +85,8 @@ export interface LiveSession {
   configDirty?: boolean
   /** 仅内存态：该 ACP 会话连续以 error 结束的次数，达到阈值后放弃复用。 */
   consecutiveErrors?: number
-  /** 最近一次观测到的上下文前缀 token 水位（落盘至 sessions.json 供跨进程 resume/fork 延续缓存基线）。 */
-  lastContextTokens?: number
-  /** 历史各轮的 `compactionTurnKey -> ACP messageId`（`agy 1.5.28+` 精确逐轮分叉）。 */
+  /** 历史各轮的 `compactionTurnKey / turnAnchorKey -> ACP messageId`（`agy 1.5.28+` 精确逐轮分叉）。 */
   turnMessageIds?: Record<string, string>
-}
-
-/** 磁盘落盘的 `lastContextTokens` 仅在该热缓存时间窗内视为有效（超出则按冷启动保守估计）。 */
-export const PERSISTED_CACHE_WARM_TTL_MS = 10 * 60 * 1000
-
-function warmContextTokensFromRecord(
-  record: { lastContextTokens?: number; updatedAt?: number },
-  now = Date.now(),
-): number | undefined {
-  const tokens = record.lastContextTokens
-  if (typeof tokens !== 'number' || !Number.isSafeInteger(tokens) || tokens <= 0) return undefined
-  if (record.updatedAt === undefined) return tokens
-  if (record.updatedAt <= 0 || now - record.updatedAt > PERSISTED_CACHE_WARM_TTL_MS) return undefined
-  return tokens
 }
 
 export type SessionDecision =
@@ -137,7 +122,6 @@ export interface EvaluatedRecord {
   accountId?: string
   agent?: string
   updatedAt?: number
-  lastContextTokens?: number
   turnMessageIds?: Record<string, string>
   cancelled?: boolean
   inFlight?: boolean
@@ -373,9 +357,7 @@ export function evaluateRecordContinuity(
 
 export interface CompactionForkSource {
   readonly sessionId: string
-  readonly sentCount: number
   readonly needsConfigUpdate: boolean
-  readonly warmContextTokens?: number
   /** 当压缩范围保留近期尾巴且命中历史回合 `ACP messageId` 时，透传给 `_meta.jetbrains.air.fork` 精确截断分叉。 */
   readonly forkMessageId?: string
   /** 被压缩区间是否严格短于源会话已发送历史（宿主保留了近期尾巴），用于精确决定是否附带 `<dsh-compaction-scope>`。 */
@@ -399,6 +381,10 @@ function lookupTrailingTurnMessageId(
     const responseHash = outputHash(trailingBlocks)
     const exactKey = compactionTurnKey(corePrefixHash(prefix), responseHash)
     forkMessageId = knownIds?.[exactKey]
+    if (forkMessageId === undefined) {
+      const anchorKey = turnAnchorKey(prefixHash(shadowedPrefix, i), responseHash)
+      forkMessageId = knownIds?.[anchorKey]
+    }
     if (forkMessageId === undefined && hasPrunedOrOffloadedMutation(prefix)) {
       const skeletonKey = compactionTurnKey(coreSkeletonPrefixHash(prefix), responseHash)
       forkMessageId = knownIds?.[skeletonKey]
@@ -481,7 +467,6 @@ export function evaluateCompactionForkSource(
     } else if (record.outputHash !== undefined && record.outputHash !== outputHash([])) {
       // 源会话已经产出过最新一轮/步的 assistant 输出，但本次压缩范围排除了它（将其保留在尾部）。
       truncatedPrefix = true
-      forkMessageId = lookupTrailingTurnMessageId(shadowedPrefix, record.turnMessageIds).forkMessageId
     }
   } else if (record.sentMessages !== undefined) {
     // 内存会话持有完整已发送前缀：精确校验保留近期尾巴时的真前缀（含截断点落在多步工具回合中间 tool/result 的常见场景）
@@ -489,39 +474,28 @@ export function evaluateCompactionForkSource(
       return { ok: false, reason: '压缩前缀与源会话历史不连续' }
     }
     truncatedPrefix = true
-    forkMessageId = lookupTrailingTurnMessageId(shadowedPrefix, record.turnMessageIds).forkMessageId
   } else {
     if (shadowedPrefix.length >= record.sentCount) {
       return { ok: false, reason: '压缩前缀与源会话历史不连续' }
     }
-    // 跨进程持久化记录无 sentMessages：沿用尾部连续 assistant 块校验 turnMessageIds 锚点。
+    truncatedPrefix = true
+  }
+  if (truncatedPrefix) {
     const lookup = lookupTrailingTurnMessageId(shadowedPrefix, record.turnMessageIds)
-    if (!lookup.hasTrailingAssistant) {
-      return { ok: false, reason: '压缩截断前缀缺少可锚定的助手回复，回退冷重放' }
-    }
     forkMessageId = lookup.forkMessageId
-    if (forkMessageId === undefined) {
-      // 含 compact-checkpoint 且未命中源会话锚点（如压缩后进程重启丢失内存 #compactionPendingReset）：
-      // 绝不能分叉压缩前的过期源会话。
+    // 只有内存中验证过的非助手边界（如工具结果）可用范围提示。旧键或被淘汰的键不能证明轮次。
+    if (!forkMessageId && (lookup.hasTrailingAssistant || !record.sentMessages)) {
       if (hasCompactionCheckpoint(shadowedPrefix)) {
         return { ok: false, reason: '压缩前缀包含既有压缩检查点且未命中源会话锚点，跳过分叉' }
       }
-      // 源会话已记录 turnMessageIds 且未满 LRU 窗口（64）却未命中，说明前缀不属于该源会话。
-      const knownCount = record.turnMessageIds ? Object.keys(record.turnMessageIds).length : 0
-      if (knownCount > 0 && knownCount < MAX_TURN_MESSAGE_IDS) {
-        return { ok: false, reason: '压缩截断前缀未命中源会话历史回合锚点，跳过分叉' }
-      }
+      return { ok: false, reason: '压缩截断前缀未命中源会话历史回合锚点，跳过分叉' }
     }
-    truncatedPrefix = true
   }
-  const warmContextTokens = warmContextTokensFromRecord(record)
   return {
     ok: true,
     source: {
       sessionId: record.sessionId,
-      sentCount: record.sentCount,
       needsConfigUpdate,
-      ...(warmContextTokens === undefined ? {} : { warmContextTokens }),
       ...(forkMessageId === undefined ? {} : { forkMessageId }),
       ...(truncatedPrefix ? { truncatedPrefix: true } : {}),
       ...(extraUndeliveredMessages && extraUndeliveredMessages.length > 0 ? { extraUndeliveredMessages } : {}),
@@ -957,9 +931,6 @@ export class SessionCoordinator {
       systemViaMeta: true,
       ...(input.configOptions ? { configOptions: input.configOptions } : {}),
       ...(input.entry.cancelled === true ? { cancelled: true } : {}),
-      ...(warmContextTokensFromRecord(input.entry) !== undefined
-        ? { lastContextTokens: warmContextTokensFromRecord(input.entry)! }
-        : {}),
       ...(input.entry.turnMessageIds ? { turnMessageIds: { ...input.entry.turnMessageIds } } : {}),
     }
     this.#live.set(input.key, live)
@@ -1013,9 +984,6 @@ export class SessionCoordinator {
       systemViaMeta: true,
       ...(input.configOptions ? { configOptions: input.configOptions } : {}),
       ...(input.parentEntry.cancelled === true ? { cancelled: true } : {}),
-      ...(warmContextTokensFromRecord(input.parentEntry) !== undefined
-        ? { lastContextTokens: warmContextTokensFromRecord(input.parentEntry)! }
-        : {}),
       ...(input.parentEntry.turnMessageIds ? { turnMessageIds: { ...input.parentEntry.turnMessageIds } } : {}),
     }
     this.#live.set(input.key, live)
@@ -1097,9 +1065,6 @@ export class SessionCoordinator {
       ...(live.accountId === undefined ? {} : { accountId: live.accountId }),
       ...(live.agent === undefined ? {} : { agent: live.agent }),
       updatedAt: Date.now(),
-      ...(live.lastContextTokens !== undefined && live.lastContextTokens > 0
-        ? { lastContextTokens: live.lastContextTokens }
-        : {}),
       ...(live.turnMessageIds ? { turnMessageIds: { ...live.turnMessageIds } } : {}),
       ...(live.cancelled === true ? { cancelled: true } : {}),
       inFlight: true,
@@ -1135,6 +1100,11 @@ export class SessionCoordinator {
     if (promptSettled && outcome === 'delivered' && advanceOptions?.acpMessageId) {
       const exactKey = compactionTurnKey(live.coreSentHash, emittedHash)
       live.turnMessageIds = recordTurnMessageId(live.turnMessageIds, exactKey, advanceOptions.acpMessageId)
+      live.turnMessageIds = recordTurnMessageId(
+        live.turnMessageIds,
+        turnAnchorKey(live.sentHash, emittedHash),
+        advanceOptions.acpMessageId,
+      )
       if (live.coreSkeletonHash !== live.coreSentHash) {
         const skeletonKey = compactionTurnKey(live.coreSkeletonHash, emittedHash)
         live.turnMessageIds = recordTurnMessageId(live.turnMessageIds, skeletonKey, advanceOptions.acpMessageId)
@@ -1189,9 +1159,6 @@ export class SessionCoordinator {
       ...(live.accountId === undefined ? {} : { accountId: live.accountId }),
       ...(live.agent === undefined ? {} : { agent: live.agent }),
       updatedAt: Date.now(),
-      ...(live.lastContextTokens !== undefined && live.lastContextTokens > 0
-        ? { lastContextTokens: live.lastContextTokens }
-        : {}),
       ...(live.turnMessageIds ? { turnMessageIds: { ...live.turnMessageIds } } : {}),
       ...(live.cancelled === true ? { cancelled: true } : {}),
     }

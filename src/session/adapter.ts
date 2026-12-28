@@ -22,15 +22,15 @@ import type {
   ToolSchema,
 } from '@deepseek-ai/dsh-llm'
 import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
+import type { SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import { appDataDirOf, geminiDirOf } from '../accounts/isolation.js'
 import type { ResolvedAccount } from '../accounts/types.js'
-import type { BridgeToolResult, OtelBridgeConfig, OtelUsageSample } from '../bridge/mcp-bridge.js'
+import type { BridgeToolResult } from '../bridge/mcp-bridge.js'
 import { McpToolBridge } from '../bridge/mcp-bridge.js'
 import { createAgyLlmError, registerHostLlmError, throwIfAborted, withAbort } from '../core/abort.js'
 import { clearDeterministicTerminalFailure, markDeterministicTerminalFailure } from '../core/errors.js'
 import type { AgentLink, AgentLinkHandlers } from '../protocol/agent-link.js'
 import { isResourceNotFoundError } from '../protocol/agent-link.js'
-import type { QuotaAllowance, QuotaProbeOptions } from '../shared/model-groups.js'
 import { PROVIDER_ID } from '../shared/rpc-contract.js'
 import type { CatalogStore } from './catalog-store.js'
 import { applySessionSelection, selectionNeedsUpdate } from './model-router.js'
@@ -92,7 +92,6 @@ import type { ActiveConversation } from './turn-registry.js'
 import { TurnRegistry } from './turn-registry.js'
 import type { PromptContent } from './turn-runner.js'
 import { AGY_TURN_ERROR, isModelNotFoundErrorText, PromptTurn } from './turn-runner.js'
-import { SessionUsageMemory } from './usage-accounting.js'
 
 registerHostLlmError(LlmError)
 
@@ -121,24 +120,9 @@ export interface AntigravityAdapterOptions {
   resolveAccount?: () => AdapterAccountRef | undefined
   /** 在新回合、目录发现及冷探测读取账号前同步；不打断同一 prompt 的工具续轮。 */
   beforeResolveAccount?: () => Promise<void>
-  /** 兼容仅在 `listModels` 前同步的旧调用方。 */
-  beforeListModels?: () => Promise<void>
-  /**
-   * 额度交叉校验：回合以 429 或额度耗尽通告收尾时强制探测一次所选模型是否还有额度。
-   * 返回 `remaining` 时改按 DSH 标准 `RATE_LIMIT` 结束本轮（默认重试集合内）。
-   */
-  probeQuotaAllowance?: (
-    model: string | undefined,
-    account?: AdapterAccountRef,
-    signal?: AbortSignal,
-    options?: QuotaProbeOptions,
-  ) => Promise<QuotaAllowance>
-  /** 查询指定 DSH 会话是否为分叉/种子会话（`session.header.isSeeded === true`），用于首轮允许平滑 `reset-fresh`。 */
-  isSeededSession?: (dshSessionId: string) => boolean
-  /** 查询分叉/种子会话的父会话 ID（`session.header.parentSession`），用于首轮尝试标准 ACP `session/fork` 免冷重放。 */
-  resolveParentSessionId?: (dshSessionId: string) => string | undefined
+  resolveSessionHeader?: (id: SessionId) => SessionHeader | undefined
   /** 动态解析指定 DSH 会话当前权威工作区目录（`workingDirectory.get(session) ?? session.header.cwd`），避免误用宿主 `process.cwd()`（Issue #29）。 */
-  resolveSessionCwd?: (dshSessionId: string | undefined) => string | undefined
+  resolveSessionCwd?: (dshSessionId: GenerateOptions['sessionId']) => string | undefined
   /** 一次性辅助会话（`purpose !== undefined`）关闭后的磁盘清理回调（异步执行 `agy conversations clean --yes <id>`）。 */
   onEphemeralSessionClosed?: (sessionId: string, account?: AdapterAccountRef) => void
   /** 从 `session/new` 响应的 `_meta.antigravity.tier.name` 观察到当前账号订阅套餐名时的回调。 */
@@ -206,8 +190,6 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
   readonly #handlers: AgentLinkHandlers
   /** 按 `(dshSessionId, sha256)` 缓存冷重放落盘引用，`releaseConversation` / `dispose` 释放。 */
   readonly #spillCache: ColdReplaySpillCache
-  /** 按 ACP sessionId 维护跨 Turn 上下文前缀水位与历史 OTel executionId（防晚到 span 串台）。 */
-  readonly #usageMemory = new SessionUsageMemory()
   #discoverInflight: InflightDiscovery | undefined
   /** 已观测的全部链路（每个账号一条），空闲回收逐条处理。 */
   readonly #links = new Set<AgentLink>()
@@ -262,7 +244,6 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
         this.#options.log?.warn(`antigravity-acp: MCP 桥 ${context}`, error)
       },
     })
-    this.#bridge.onOtelUsage((sample) => this.#handleOtelUsage(sample))
     this.#coordinator = new SessionCoordinator(this.#cwd, options.sessionStore)
     this.#registry = new TurnRegistry({
       onLinkIdle: options.onLinkIdle,
@@ -313,13 +294,6 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     this.#retiredHooks = hooks
   }
 
-  /** 确保本地 loopback 桥已监听并返回 OTel `/v1/traces` 接收配置（供启动 `agy acp` 注入环境变量）。 */
-  async ensureOtelConfig(): Promise<OtelBridgeConfig | undefined> {
-    if (this.#disposed) return undefined
-    if (!this.#bridge.listening) await this.#bridge.start()
-    return this.#bridge.otelConfig
-  }
-
   /** 指定 `AgentLink` 上是否仍有活跃流、挂起工具续轮或未确认取消。 */
   isLinkBusy(link: AgentLink): boolean {
     return this.#registry.isLinkBusy(link)
@@ -347,11 +321,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
   override async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
     // 账号插件已把每个 Google 账号作为独立 provider 列出时，本桥不再重复列同一批模型。
     if (this.#options.hasAccountProviders?.() === true) return []
-    if (this.#options.beforeResolveAccount) {
-      await this.#syncAccount()
-    } else if (this.#options.beforeListModels) {
-      await this.#options.beforeListModels().catch(() => undefined)
-    }
+    await this.#syncAccount()
     if (this.#options.resolveAccount && !this.#options.resolveAccount()) {
       throw LlmError.fromFailure({
         message: '尚未配置 Antigravity 账号，请前往「设置 → 模型账号」添加并登录账号',
@@ -569,7 +539,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     const check = evaluateRecordContinuity(
       { ...live, cancelled: true },
       options,
-      this.#resolveCwd(options.sessionId === undefined ? undefined : String(options.sessionId)),
+      this.#resolveCwd(options.sessionId),
       accountId,
     )
     if (!check.ok) {
@@ -926,15 +896,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     } finally {
       if (!handedOff) {
         const active = this.#registry.getByKey(lockKey)
-        // [antigravity-acp 2026-12-21 -06:00] Upstream 2.4.6 can leave quota settlement pending after prompt settle.
-        // Cancel that work before it clears the next round's scope; preserve the preexisting parked
-        // turn on rejected input. Live quota settlement is unverified.
-        if (
-          active &&
-          active !== initialActive &&
-          !active.turn.terminated &&
-          (!active.turn.promptSettled || active.turn.quotaProbePending)
-        ) {
+        if (active && active !== initialActive && !active.turn.terminated && !active.turn.promptSettled) {
           active.turn.abort('消费者提前关闭流，取消未完成回合')
         }
       }
@@ -959,7 +921,6 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     this.#links.clear()
     this.#spillCache.clear()
     this.#options.onReleaseSpillCache?.()
-    this.#usageMemory.clear()
     this.#coordinator.clearMemory()
     await this.#bridge.close()
   }
@@ -1090,17 +1051,15 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       requestedRoute && requestedRoute !== options.provider ? [options.provider, requestedRoute] : options.provider
     const priorProviderHistory =
       options.purpose === undefined && hasPriorProviderConversation(options.messages, ownedProviders)
-    const isSeededSession =
+    const header =
       options.purpose === undefined && options.sessionId !== undefined
-        ? this.#options.isSeededSession?.(String(options.sessionId)) === true
-        : false
-    const parentSessionId =
-      isSeededSession && options.sessionId !== undefined
-        ? this.#options.resolveParentSessionId?.(String(options.sessionId))
+        ? this.#options.resolveSessionHeader?.(options.sessionId)
         : undefined
-    const parentKey = parentSessionId
-      ? reusableSessionKey({ sessionId: parentSessionId as GenerateOptions['sessionId'], purpose: undefined })
-      : undefined
+    const isSeededSession = header?.isSeeded === true
+    const parentKey =
+      isSeededSession && header?.parentSession
+        ? reusableSessionKey({ sessionId: header.parentSession, purpose: undefined })
+        : undefined
 
     // 若该对话上一轮刚取消且 agent 尚未确认停止，先等宽限期收尾，
     // 绝不抢在确认前向同一 sessionId 发新 prompt（实测 agent 会直接拒成 wait for it to finish）。
@@ -1114,14 +1073,11 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
 
     let live: LiveSession | undefined
     let reused = false
-    let configChanged = false
     let deltaStartIndex: number | undefined
     let compactionForkSourceKey: string | undefined
-    let compactionForkSentCount: number | undefined
     let compactionForkedAtCutoff = false
     let compactionForkTruncatedPrefix = false
     let compactionExtraUndeliveredMessages: readonly RequestMessage[] | undefined
-    let compactionWarmContextTokens: number | undefined
     let ephemeralForked = false
     let retainedSetupLink: AgentLink | undefined
     const retainTurnLink = (next: AgentLink): void => {
@@ -1154,7 +1110,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       previousLive.accountId === account?.id &&
       previousLive.accountRevision === account?.revision &&
       previousLive.route === routeFingerprint(options) &&
-      previousLive.cwd === this.#resolveCwd(options.sessionId === undefined ? undefined : String(options.sessionId)) &&
+      previousLive.cwd === this.#resolveCwd(options.sessionId) &&
       previousLive.sentCount === options.messages.length &&
       prefixMatches(options.messages, previousLive.sentCount, previousLive.sentHash) &&
       !this.#bridge.hasPendingForOwner(bridgeOwner) &&
@@ -1170,7 +1126,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
         let decision = await this.#coordinator.decide({
           key: chatKey,
           options,
-          cwd: this.#resolveCwd(options.sessionId === undefined ? undefined : String(options.sessionId)),
+          cwd: this.#resolveCwd(options.sessionId),
           hasPriorHistory: priorProviderHistory,
           isSeededSession,
           ...(parentKey ? { parentKey } : {}),
@@ -1245,7 +1201,6 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
                 },
               })
               if (updated) {
-                configChanged = true
                 liveRef.configOptions = updated
                 this.#catalog.observeConfigOptions(updated, { authoritative: false, modelId: options.model })
               }
@@ -1301,7 +1256,6 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
                     deltaStartIndex = undefined
                     resetFreshForPriorHistory = priorProviderHistory
                   }
-                  configChanged = true
                 } else {
                   throw error
                 }
@@ -1331,7 +1285,6 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
           // [antigravity-acp team 2026-12-09 -06:00] 旧默认 agent 会话在不支持 `session/fork` 的服务端上无法迁移时，
           // `resume()` 已丢弃旧映射并返回 `undefined`，这里与 fork 分支一样回落新建 bridge 会话并重放历史。
           reused = live !== undefined
-          configChanged = decision.needsConfigUpdate
           if (reused) deltaStartIndex = decision.deltaStartIndex
           else resetFreshForPriorHistory = priorProviderHistory
         } else if (decision.kind === 'fork') {
@@ -1349,7 +1302,6 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
             retainTurnLink,
           )
           reused = live !== undefined
-          configChanged = decision.needsConfigUpdate
           if (reused) deltaStartIndex = decision.deltaStartIndex
           else if (priorHistory) {
             this.#options.log?.info('antigravity-acp: session/fork 不可用或未命中，将新建会话并重放当前历史')
@@ -1400,7 +1352,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
           const resolved = await this.#coordinator.resolveCompactionForkSource({
             sourceKey,
             options,
-            cwd: this.#resolveCwd(options.sessionId === undefined ? undefined : String(options.sessionId)),
+            cwd: this.#resolveCwd(options.sessionId),
             resumeEnabled: settings.resumeSessions !== false,
             currentAccountId: account?.id,
             currentAccountRevision: account?.revision,
@@ -1420,13 +1372,10 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
             )
             if (forked) {
               ephemeralForked = true
-              configChanged = resolved.source.needsConfigUpdate
               compactionForkSourceKey = sourceKey
-              compactionForkSentCount = resolved.source.sentCount
               compactionForkedAtCutoff = resolved.source.forkMessageId !== undefined
               compactionForkTruncatedPrefix = resolved.source.truncatedPrefix === true
               compactionExtraUndeliveredMessages = resolved.source.extraUndeliveredMessages
-              compactionWarmContextTokens = resolved.source.warmContextTokens
             }
           } else {
             this.#options.log?.info(
@@ -1484,7 +1433,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
             sessionId,
             link,
             options,
-            cwd: this.#resolveCwd(options.sessionId === undefined ? undefined : String(options.sessionId)),
+            cwd: this.#resolveCwd(options.sessionId),
             systemViaMeta,
             configOptions: prepared.configOptions,
             // [antigravity-acp 2026-12-10 -06:00] The legacy-agent probe found a fresh managed session was
@@ -1508,9 +1457,6 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
         settings,
         account,
         reused,
-        configChanged,
-        ephemeralForked,
-        ...(compactionWarmContextTokens === undefined ? {} : { compactionWarmContextTokens }),
       })
     } finally {
       releaseTurnLink()
@@ -1524,12 +1470,10 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       account,
       reused,
       priorProviderHistory,
-      configChanged,
       deltaStartIndex,
       systemViaMeta,
       ephemeralForked,
       ...(compactionForkSourceKey === undefined ? {} : { compactionForkSourceKey }),
-      ...(compactionForkSentCount === undefined ? {} : { compactionForkSentCount }),
       compactionForkedAtCutoff,
       compactionForkTruncatedPrefix,
       ...(compactionExtraUndeliveredMessages === undefined ? {} : { compactionExtraUndeliveredMessages }),
@@ -1547,11 +1491,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     settings: ReturnType<AntigravityAdapterOptions['readSettings']>
     account: AdapterAccountRef | undefined
     reused: boolean
-    configChanged: boolean
     recoveryReplyOnly?: boolean
-    reusePrefixBaseline?: boolean
-    ephemeralForked?: boolean
-    compactionWarmContextTokens?: number
     continuation?: ContinuationState
   }): ActiveConversation {
     const {
@@ -1565,11 +1505,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       settings,
       account,
       reused,
-      configChanged,
       recoveryReplyOnly,
-      reusePrefixBaseline,
-      ephemeralForked,
-      compactionWarmContextTokens,
     } = input
     this.#registry.retainLinkStream(link)
     const continuation = input.continuation ?? new ContinuationState(options)
@@ -1578,7 +1514,6 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     // active turn omitted it. Pass a closure so a tool-step directory change cannot leave
     // permission checks anchored to the previous directory. Resolver/wiring probe only;
     // full ACP and native workspace-service verification is pending.
-    const dshSessionId = options.sessionId === undefined ? undefined : String(options.sessionId)
     const turn = new PromptTurn(sessionId, {
       link,
       bridge: this.#bridge,
@@ -1586,29 +1521,11 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       promptTimeoutMs: purposeTimeoutMs(options.purpose, settings.promptTimeoutMs ?? 1_800_000),
       parkSettleMs: settings.bridgeParkSettleMs ?? 50,
       oneShot: chatKey === undefined,
-      workspaceCwd: this.#resolveCwd(dshSessionId),
-      resolveWorkspaceCwd: () => this.#resolveCwd(dshSessionId),
-      probeQuotaAllowance: this.#options.probeQuotaAllowance
-        ? (signal, probeOptions) => this.#options.probeQuotaAllowance!(options.model, account, signal, probeOptions)
-        : undefined,
+      enableNativeImageGeneration: settings.enableNativeImageGeneration === true,
+      workspaceCwd: this.#resolveCwd(options.sessionId),
+      resolveWorkspaceCwd: () => this.#resolveCwd(options.sessionId),
       recoveryReplyOnly: recoveryReplyOnly === true,
       allowedBrainRoots: allowedBrainRootsForAccount(account),
-      usage: {
-        // 复用/恢复/瞬态重试/压缩分叉且未切换模型或思考档位时延续前缀缓存基线；切换模型/档位会令上游前缀缓存失效，当轮按冷启动估算。
-        initialContextTokens:
-          (reused || reusePrefixBaseline || ephemeralForked) && !configChanged
-            ? this.#usageMemory.getContextTokens(sessionId) ||
-              live?.lastContextTokens ||
-              compactionWarmContextTokens ||
-              0
-            : 0,
-        isPriorExecution: (executionId) => this.#usageMemory.hasSeenExecution(sessionId, executionId),
-        onContextObserved: (tokens) => {
-          this.#usageMemory.recordContextTokens(sessionId, tokens)
-          if (live) live.lastContextTokens = tokens
-        },
-        onExecutionBound: (executionId) => this.#usageMemory.markExecutionSeen(sessionId, executionId),
-      },
       onConfigOptions: (opts) => {
         if (live) live.configOptions = opts
         this.#catalog.observeConfigOptions(opts, { authoritative: false, modelId: options.model })
@@ -1779,12 +1696,10 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     account: AdapterAccountRef | undefined
     reused: boolean
     priorProviderHistory: boolean
-    configChanged: boolean
     deltaStartIndex?: number
     systemViaMeta: boolean
     ephemeralForked?: boolean
     compactionForkSourceKey?: string
-    compactionForkSentCount?: number
     // [antigravity-acp 2026-12-10 -06:00] v1.3.16's exact fork reached the split runner with an unbound flag (TS2552).
     // Carry the successful fork result explicitly; the session-core cutoff test checks that only a precise fork skips the scope marker.
     compactionForkedAtCutoff?: boolean
@@ -1796,6 +1711,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       active,
       live,
       options,
+      settings,
       account,
       reused,
       priorProviderHistory,
@@ -1803,7 +1719,6 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       systemViaMeta,
       ephemeralForked = false,
       compactionForkSourceKey,
-      compactionForkSentCount,
       compactionForkedAtCutoff = false,
       compactionForkTruncatedPrefix = false,
       compactionExtraUndeliveredMessages,
@@ -1882,12 +1797,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
         promptContent = await buildCompactionDeltaPrompt(projected, {
           ...imageOpts,
           ...spillOpts,
-          ...(!compactionForkedAtCutoff
-            ? {
-                ...(compactionForkSentCount !== undefined ? { sourceSentCount: compactionForkSentCount } : {}),
-                truncatedPrefix: compactionForkTruncatedPrefix,
-              }
-            : {}),
+          truncatedPrefix: !compactionForkedAtCutoff && compactionForkTruncatedPrefix,
           ...(compactionExtraUndeliveredMessages && compactionExtraUndeliveredMessages.length > 0
             ? { extraUndeliveredMessages: compactionExtraUndeliveredMessages }
             : {}),
@@ -1897,6 +1807,8 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
         promptContent = await buildFullPrompt(systemBlock, projected, tools, {
           ...imageOpts,
           ...spillOpts,
+          toolPlan: this.#bridge.exposedToolsPlan(bridgeOwner),
+          enableNativeImageGeneration: settings.enableNativeImageGeneration === true,
           onBudget: (report) => {
             this.#options.log?.warn(
               `antigravity-acp: 冷重放超出字节预算 ${report.originalBytes}B → ${report.finalBytes}B，` +
@@ -1964,7 +1876,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       }
     } finally {
       if (!sawFinish) {
-        if (!turn.terminated && (!turn.promptSettled || turn.quotaProbePending)) {
+        if (!turn.terminated && !turn.promptSettled) {
           turn.abort('消费者提前关闭流，取消未完成回合')
         }
         if (chatKey !== undefined && active.checkpointDirty) {
@@ -2089,7 +2001,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       throw error
     } finally {
       if (!sawFinish && !failed) {
-        if (!turn.terminated && (!turn.promptSettled || turn.quotaProbePending)) {
+        if (!turn.terminated && !turn.promptSettled) {
           turn.abort('消费者提前关闭流，取消未完成回合')
         }
         const chatKey = reusableSessionKey(options)
@@ -2233,8 +2145,6 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
         // 放行进入常规 DSH 审批与执行链，避免无故中断多步任务。验证：临时 `.local` 四场景回归探针。
         recoveryReplyOnly: replyOnly,
         reused: true,
-        configChanged: false,
-        reusePrefixBaseline: true,
       })
       const content = buildTransientRetryPrompt(afterTools, replyOnly)
       const retryEmitted: ContentBlock[] = []
@@ -2289,12 +2199,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
           yield chunk
         }
       } finally {
-        if (
-          !sawFinish &&
-          !retryAgain &&
-          !active.turn.terminated &&
-          (!active.turn.promptSettled || active.turn.quotaProbePending)
-        ) {
+        if (!sawFinish && !retryAgain && !active.turn.terminated && !active.turn.promptSettled) {
           active.turn.abort('消费者提前关闭流，取消未完成的重试回合')
         }
         if (
@@ -2337,20 +2242,6 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     }
   }
 
-  #handleOtelUsage(sample: OtelUsageSample): void {
-    const active = this.#registry.getBySession(sample.sessionId)
-    if (active) {
-      if (active.turn.noteOtelUsage(sample)) return
-      // 活跃回合拒绝的晚到/重复 span：仅登记 executionId 防后续串台，绝不倒灌覆盖当前活跃回合的 lastContextTokens。
-      if (sample.executionId) this.#usageMemory.markExecutionSeen(sample.sessionId, sample.executionId)
-      return
-    }
-    this.#usageMemory.noteLateOtelSample(sample)
-    const live = this.#coordinator.findBySessionId(sample.sessionId)
-    const prompt = sample.inputTokens + sample.cacheReadTokens + sample.cacheWriteTokens
-    if (live && prompt > 0) live.lastContextTokens = prompt
-  }
-
   #dispatchPermission(request: RequestPermissionRequest) {
     const active = this.#registry.getBySession(request.sessionId)
     if (active) return active.turn.handleRequestPermission(request)
@@ -2388,8 +2279,9 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     )
   }
 
-  #resolveCwd(dshSessionId?: string): string {
-    return this.#options.resolveSessionCwd?.(dshSessionId)?.trim() || this.#cwd
+  #resolveCwd(dshSessionId?: GenerateOptions['sessionId']): string {
+    const resolved = this.#options.resolveSessionCwd?.(dshSessionId)?.trim()
+    return resolved && resolved.length > 0 ? resolved : this.#cwd
   }
 
   #imageOrigin(options: GenerateOptions) {

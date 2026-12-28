@@ -10,6 +10,7 @@
  * - 负责 Windows Low 完整性诊断、凭据自动导入、进程异常回收与卸载清理闭环。
  */
 import { homedir } from 'node:os'
+import { resolve } from 'node:path'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { hasVerifiedIsolatedSignIn, isolationArgsForAccount } from '../accounts/isolation.js'
@@ -36,7 +37,6 @@ import {
 import { ensureManagedCustomAgent } from './custom-agent.js'
 import { describeLowIntegrity, isLowIntegrityTarget, runIcacls } from './integrity.js'
 import { ensureIsolatedCliSettings, readCliDirOverrides } from './isolated-cli-settings.js'
-import type { SubprocessOtelEnvConfig } from './process-env.js'
 import { ProxyConfigError, resolveProxy } from './proxy.js'
 import { redactSensitiveText } from './redact.js'
 
@@ -59,8 +59,6 @@ export interface AcpRuntimeManagerOptions {
   disableIsolatedCliSettings?: boolean
   /** 判断指定链路是否仍有在途对话；切换账号时用于保护旧链路优雅排空。 */
   isLinkBusy?: (link: AgentLink) => boolean
-  /** 启动受管 ACP 进程前准备本地 loopback OTel `/v1/traces` 接收端点（失败时降级省略，不阻塞启动）。 */
-  resolveOtelConfig?: () => Promise<SubprocessOtelEnvConfig | undefined>
   log?: AcpRuntimeLog
   /** 仅测试覆写：检查 Windows Low 完整性。 */
   checkLowIntegrity?: (executable: string) => Promise<boolean>
@@ -365,11 +363,6 @@ export class AcpRuntimeManager implements AsyncDisposable {
     if (retiredAny) await this.drainRetired()
   }
 
-  /** 热修改 `proxyUrl` 后调用（兼容别名，等价于 `retireIfRuntimeConfigChanged`）。 */
-  async retireIfProxyChanged(): Promise<void> {
-    await this.retireIfRuntimeConfigChanged()
-  }
-
   /**
    * 优雅退位指定链路（如检测到常驻 ACP 进程模型目录残缺时）：
    * - 仅当 `link` 仍是当前活跃链路时将其移入 `#retired`，不中断同一进程上其它在途并发对话；
@@ -617,16 +610,13 @@ export class AcpRuntimeManager implements AsyncDisposable {
       }
       launchSignal.throwIfAborted()
 
-      const isExplicitSystemHome = origin === 'explicit' && account.dir === homedir()
-      if (!isExplicitSystemHome && !hasVerifiedIsolatedSignIn(account.dir)) {
+      if (!account.dir || resolve(account.dir) === resolve(homedir()) || !hasVerifiedIsolatedSignIn(account.dir)) {
         throw LlmError.fromFailure({
           message: `账号「${account.alias}」尚未完成有效登录或隔离校验未通过，请先在设置页重新登录`,
           code: AGY_LINK_ERROR.LAUNCH_FAILED,
         })
       }
 
-      launchSignal.throwIfAborted()
-      const otel = await this.#options.resolveOtelConfig?.().catch(() => undefined)
       launchSignal.throwIfAborted()
       let managedAgent: { readonly rootDir: string; readonly agentName: string } | undefined
       if (!this.#options.disableManagedAgent) {
@@ -648,8 +638,7 @@ export class AcpRuntimeManager implements AsyncDisposable {
 
       // 屏蔽用户 settings.json 的 permissions / toolPermission 权限旁路（docs/claims.md #64）。
       // 写失败即阻断启动：否则 agy 可能读到缺失的隔离设置并静默回落到用户原设置。
-      const isolatedAccountDir = isExplicitSystemHome ? undefined : account.dir
-      const isolationArgs = isolationArgsForAccount(isolatedAccountDir)
+      const isolationArgs = isolationArgsForAccount(account.dir)
       let isolatedCliDir: { readonly dirName: string } | undefined
       if (!this.#options.disableIsolatedCliSettings) {
         try {
@@ -691,8 +680,7 @@ export class AcpRuntimeManager implements AsyncDisposable {
         extraArgs,
         tmpDir: tx.directory.tmpDir,
         proxy,
-        ...(otel ? { otel } : {}),
-        ...(isolatedAccountDir ? { homeDir: isolatedAccountDir } : {}),
+        ...(account.dir ? { homeDir: account.dir } : {}),
       })
 
       tx.link = new AgentLink({

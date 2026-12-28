@@ -51,8 +51,6 @@ export interface SessionMapEntry {
   /** 建立或迁移该 ACP 会话时生效的插件托管 bridge agent 名；缺省表示升级前旧会话，首次恢复时经 `session/fork` 迁移。 */
   agent?: string
   updatedAt: number
-  /** 最近一次观测到的上下文前缀 token 水位（供跨进程 resume / fork 在热缓存窗口内延续基线）。 */
-  lastContextTokens?: number
   /** 历史各轮按对话主干和回复定位的 ACP messageId（`agy 1.5.28+` 用于 `_meta.jetbrains.air.fork` 精确逐轮分叉）。 */
   turnMessageIds?: Record<string, string>
   cancelled?: boolean
@@ -193,12 +191,6 @@ export async function readSessionMap(cacheDir: string): Promise<Record<string, S
         typeof row.agent === 'string' && row.agent.trim() !== '' && row.agent.trim().length <= 128
           ? row.agent.trim()
           : undefined
-      const lastContextTokens =
-        typeof row.lastContextTokens === 'number' &&
-        Number.isSafeInteger(row.lastContextTokens) &&
-        row.lastContextTokens > 0
-          ? row.lastContextTokens
-          : undefined
       const turnMessageIds = parseTurnMessageIds(row.turnMessageIds)
       entries[key] = {
         sessionId: row.sessionId,
@@ -218,7 +210,6 @@ export async function readSessionMap(cacheDir: string): Promise<Record<string, S
           : {}),
         ...(agent !== undefined ? { agent } : {}),
         updatedAt: typeof row.updatedAt === 'number' && Number.isFinite(row.updatedAt) ? row.updatedAt : 0,
-        ...(lastContextTokens !== undefined ? { lastContextTokens } : {}),
         ...(turnMessageIds !== undefined ? { turnMessageIds } : {}),
         ...(row.cancelled === true ? { cancelled: true } : {}),
         ...(row.inFlight === true ? { inFlight: true } : {}),

@@ -16,13 +16,12 @@ import type {
 } from '@agentclientprotocol/sdk'
 import type { LlmFailure, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import type { BridgeParkedCall, BridgeToolResult, McpToolBridge, OtelUsageSample } from '../bridge/mcp-bridge.js'
+import type { BridgeParkedCall, BridgeToolResult, McpToolBridge } from '../bridge/mcp-bridge.js'
 import { BRIDGE_MCP_SERVER_NAME } from '../bridge/mcp-bridge.js'
 import { inspectToolArguments, safeKeyNames } from '../bridge/tool-args.js'
 import { isRecord } from '../core/guards.js'
 import type { AgentLink, RequestTimerControl } from '../protocol/agent-link.js'
 import { isResourceNotFoundError } from '../protocol/agent-link.js'
-import type { QuotaAllowance, QuotaProbeOptions } from '../shared/model-groups.js'
 import type { AutoReviewDiagnostic, NativeImageGenerationMatch, PermissionDiagnostic } from './permission.js'
 import {
   describePermissionRequest,
@@ -39,10 +38,8 @@ import {
   couldBeSingleLineWarningNotice,
   describeUpstreamErrorNotice,
   isModelNotFoundErrorText,
-  isQuotaCrossCheckCandidate,
   mayStillBecomeUpstreamErrorNotice,
 } from './upstream-errors.js'
-import type { TurnUsageAccountingOptions } from './usage-accounting.js'
 import { TurnUsageAccounting } from './usage-accounting.js'
 
 export {
@@ -108,16 +105,10 @@ export interface PromptTurnOptions {
   workspaceCwd?: string
   /** 动态解析当前会话工作区目录（覆盖单回合工具续轮中途通过 `enter_worktree` 等切换目录的场景，Issue #29）。 */
   resolveWorkspaceCwd?: () => string | undefined
-  usage?: TurnUsageAccountingOptions
   onConfigOptions?(options: readonly SessionConfigOption[]): void
-  onUsageUpdate?(size: number | undefined, used: number | undefined): void
+  onUsageUpdate?(size: number): void
   onTerminate(reason: string, info?: { clean?: boolean; aborted?: boolean; resourceNotFound?: boolean }): void
   onPromptSettled?(turn: PromptTurn, response?: PromptResponse): void
-  /**
-   * 额度交叉校验：回合以 429 或额度耗尽通告收尾时，强制探测一次所选模型是否还有额度。
-   * 返回 `remaining` 则改按 `RATE_LIMIT`（DSH 默认重试集合内的标准码）结束本轮，由重试策略退避重发。
-   */
-  probeQuotaAllowance?: (signal?: AbortSignal, options?: QuotaProbeOptions) => Promise<QuotaAllowance>
   onNativeRefusal?(info: NativeRefusalInfo): void
   onNativeAutoApproved?(info: { toolCallId?: string; toolName?: string; autoReview: AutoReviewDiagnostic }): void
   onPermissionDiagnostic?(diagnostic: PermissionDiagnostic): void
@@ -144,7 +135,7 @@ export class PromptTurn {
   #waiters: Array<() => void> = []
   readonly #parked: BridgeParkedCall[] = []
   #settledWaiters: Array<() => void> = []
-  readonly #usage: TurnUsageAccounting
+  readonly #usage = new TurnUsageAccounting()
   #nextIndex = 0
   #open: OpenBlock | undefined
   #producerDone = false
@@ -189,11 +180,6 @@ export class PromptTurn {
   #recoveryDispatchRefused = false
   #hasDeliveredImage = false
   #hasGeneratedImage = false
-  /** Caller cancellation remains authoritative during delayed quota settlement. */
-  #abortSignal: AbortSignal | undefined
-  #turnToolCallDelivered = false
-  #quotaProbePending = false
-  #quotaProbeAbort: AbortController | undefined
   #stepToolCallSeen = false
   readonly #stepToolCallIds = new Set<string>()
   readonly #priorStepToolCallIds = new Set<string>()
@@ -206,7 +192,6 @@ export class PromptTurn {
     | 'onUsageUpdate'
     | 'onTerminate'
     | 'onPromptSettled'
-    | 'probeQuotaAllowance'
     | 'onNativeRefusal'
     | 'onNativeAutoApproved'
     | 'onPermissionDiagnostic'
@@ -230,7 +215,6 @@ export class PromptTurn {
     this.#enableNativeImageGeneration = options.enableNativeImageGeneration === true
     this.#workspaceCwd = options.workspaceCwd
     this.#resolveWorkspaceCwd = options.resolveWorkspaceCwd
-    this.#usage = new TurnUsageAccounting(options.usage)
     this.#callbacks = options
   }
 
@@ -281,12 +265,6 @@ export class PromptTurn {
     return !this.#terminated && this.#roundEnded && this.#parked.some((call) => this.#bridge.hasPending(call.callId))
   }
 
-  noteOtelUsage(sample: OtelUsageSample): boolean {
-    if (sample.sessionId !== this.sessionId || this.#terminated || this.#promptSettled || this.#recoveryDispatchRefused)
-      return false
-    return this.#usage.noteOtelUsage(sample)
-  }
-
   handleSessionUpdate(notification: SessionNotification): void {
     // [antigravity-acp 2026-12-10 -06:00] The d69887b recovery fence also ignored late events.
     // Do not surface output, account usage or refresh timers after refusing dispatch (late-update probe).
@@ -299,11 +277,8 @@ export class PromptTurn {
       return
     this.#promptTimer?.touch()
     if (notification.update.sessionUpdate === 'usage_update') {
-      const update = notification.update as { size?: number; used?: number }
-      if (typeof update.used === 'number' && Number.isFinite(update.used) && update.used > 0) {
-        this.#usage.noteObservedUsed(update.used)
-      }
-      this.#callbacks.onUsageUpdate?.(update.size, update.used)
+      this.#usage.observe(notification.update)
+      this.#callbacks.onUsageUpdate?.(notification.update.size)
       return
     }
     if (this.#roundEnded) {
@@ -467,7 +442,6 @@ export class PromptTurn {
     this.#betweenStepPermissionActivity = false
     this.#abortCleanup?.()
     this.#abortCleanup = undefined
-    this.#abortSignal = undefined
     if (signal) this.#attachAbort(signal)
     const deferred = this.#deferred
     this.#deferred = []
@@ -511,11 +485,6 @@ export class PromptTurn {
   failUnload(reason = 'Antigravity ACP adapter 已卸载'): void {
     if (this.#terminated) return
     this.#fail({ code: 'AGY_LINK_CLOSED', message: reason })
-  }
-
-  /** 额度交叉校验进行中（此时 `promptSettled` 已为真，但回合还没有收尾）。 */
-  get quotaProbePending(): boolean {
-    return this.#quotaProbePending
   }
 
   async nextChunk(): Promise<StreamChunk | undefined> {
@@ -571,7 +540,7 @@ export class PromptTurn {
     if (this.#parkTimer) clearTimeout(this.#parkTimer)
     this.#parkTimer = setTimeout(() => {
       this.#parkTimer = undefined
-      this.finishRound(this.#usage.emitIntermediateStep())
+      this.finishRound(this.#usage.takeStep())
     }, this.#parkSettleMs)
   }
 
@@ -724,71 +693,12 @@ export class PromptTurn {
           !this.#stepPermissionActivity &&
           notice.code !== AGY_TURN_ERROR.QUOTA &&
           isRetryableUpstreamErrorNotice(stepText)
-        this.#failNotice(notice, stepText)
+        this.#fail(notice, true)
         return
       }
     }
     this.#flushPendingNoticeText()
-    this.finishRound(this.#usage.reconcileFinalStep(response.usage ?? undefined))
-  }
-
-  /**
-   * 上游错误通告收尾。`agy` 对上游 429 会自行连试多次后才把通告写成正文（docs/changelog.md 1.3.x），
-   * 而 gRPC `RESOURCE_EXHAUSTED` 同时覆盖套餐额度与按分钟的速率限制，单凭文案分不清。
-   * 这里用一次强制额度探测交叉校验：所选模型所属额度组每个窗口都有余量，就不是额度耗尽，
-   * 改按 `RATE_LIMIT` 结束，交给 DSH 重试策略（默认 5 次、指数退避）吸收；
-   * 探测结论为 `exhausted` / `unknown`，或没有配置探测时，保持文案分类不变。
-   *
-   * 仅在本轮尚未交付工具、当前步没有权限或待结算工具活动，且还没向宿主交付输出时改判。
-   * 否则重发整次请求可能让宿主历史与 ACP 会话历史分叉，须维持原判定。
-   */
-  #failNotice(notice: LlmFailure, stepText: string): void {
-    const probe = this.#callbacks.probeQuotaAllowance
-    const quotaCandidate = isQuotaCrossCheckCandidate(stepText, notice)
-    if (
-      !probe ||
-      !quotaCandidate ||
-      this.#turnToolCallDelivered ||
-      this.stepHadToolActivity ||
-      this.#hasEmittedChunks
-    ) {
-      this.#fail(notice, true)
-      return
-    }
-    // prompt 结算时 `dispose()` 已摘掉调用方的中止监听；探测期间（最长 `QUOTA_PROBE_TIMEOUT_MS`）
-    // 用户仍可能点停止，重新挂上，让「已取消」压过探测结论。
-    if (this.#abortSignal) this.#attachAbort(this.#abortSignal)
-    // 重新挂载时信号可能已中止：`#attachAbort` 会同步收尾本回合，此后不再启动探测。
-    if (this.terminated) return
-    const probeAbort = new AbortController()
-    this.#quotaProbeAbort = probeAbort
-    this.#quotaProbePending = true
-    const probeSignal = this.#abortSignal ? AbortSignal.any([this.#abortSignal, probeAbort.signal]) : probeAbort.signal
-    // 显式额度耗尽文案只接受 exact / specific 精确组匹配推翻，禁止仅靠宽泛 family-fallback 误改判。
-    const probeOptions: QuotaProbeOptions = {
-      allowFamilyFallback: notice.code !== AGY_TURN_ERROR.QUOTA,
-    }
-    // 经微任务调用：注入的探测同步抛错时也走同一条兜底，而不是逃进 `#drive` 的 catch 丢失原分类。
-    void Promise.resolve()
-      .then(() => (this.terminated ? 'unknown' : probe(probeSignal, probeOptions)))
-      .then(
-        (allowance) => {
-          if (this.terminated) return
-          if (allowance !== 'remaining') {
-            this.#fail(notice, true)
-            return
-          }
-          // ACP emitted text, not a structured provider failure. Route this banner
-          // using probe evidence while keeping its raw text and status intact.
-          this.#fail({ ...notice, code: 'RATE_LIMIT', message: stepText.trim() }, true)
-        },
-        () => {
-          if (!this.terminated) this.#fail(notice, true)
-        },
-      )
-      .finally(() => {
-        this.#quotaProbePending = false
-      })
+    this.finishRound(this.#usage.finish(response.usage))
   }
 
   #mapStopReason(stopReason: StopReason): LlmFailure | undefined {
@@ -819,10 +729,6 @@ export class PromptTurn {
     this.#failure = failure
     this.#pendingNoticeText = []
     this.#bufferingPotentialNotice = false
-    // Cancel the original read-only probe; a late result cannot settle a failed/aborted turn.
-    this.#quotaProbePending = false
-    this.#quotaProbeAbort?.abort()
-    this.#quotaProbeAbort = undefined
     this.#terminated = true
     this.finishRound()
     this.dispose()
@@ -865,11 +771,7 @@ export class PromptTurn {
           'toolCallId' in update && typeof update.toolCallId === 'string' ? update.toolCallId : undefined
         if (update.sessionUpdate === 'tool_call') {
           const autoReview = extractAutoReviewMeta((update as { _meta?: unknown })._meta)
-          if (
-            autoReview &&
-            !isBridgeMcpToolCallUpdate(update, BRIDGE_MCP_SERVER_NAME) &&
-            !/(escalat|ask|deny|reject)/i.test(autoReview.decision ?? '')
-          ) {
+          if (autoReview?.decision === 'approved' && !isBridgeMcpToolCallUpdate(update, BRIDGE_MCP_SERVER_NAME)) {
             const toolName =
               'name' in update && typeof update.name === 'string'
                 ? update.name
@@ -963,7 +865,6 @@ export class PromptTurn {
 
   #emitToolCallBlock(call: BridgeParkedCall): void {
     this.#stepHasOutput = true
-    this.#turnToolCallDelivered = true
     this.#stepToolCallSeen = true
     this.#flushPendingNoticeText()
     this.closeOpenBlock()
@@ -996,7 +897,6 @@ export class PromptTurn {
   }
 
   #attachAbort(signal: AbortSignal): void {
-    this.#abortSignal = signal
     if (signal.aborted) {
       this.abort(String(signal.reason ?? 'aborted'))
       return

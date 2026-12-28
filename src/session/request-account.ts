@@ -6,7 +6,7 @@
  * 本插件只读取这一次请求的账号字段，不新增任何登录、token 或凭据通道。
  */
 import { homedir } from 'node:os'
-import { isAbsolute } from 'node:path'
+import { isAbsolute, resolve } from 'node:path'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import { hasVerifiedIsolatedSignIn } from '../accounts/isolation.js'
 import type { ResolvedAccount } from '../accounts/types.js'
@@ -115,11 +115,10 @@ export function resolveRequestedAccount(requested: RequestedAccount, systemHome 
  * 取链路之前同步判定，`LlmError` 带中文原因与 `AUTH` 码。验证：`tests/account-routing.test.ts`。
  */
 export function assertRequestedAccountReady(account: ResolvedAccount, systemHome = homedir()): void {
-  if (!account.dir || account.dir === systemHome) return
-  if (hasVerifiedIsolatedSignIn(account.dir)) return
+  if (account.dir && resolve(account.dir) !== resolve(systemHome) && hasVerifiedIsolatedSignIn(account.dir)) return
   throw new LlmError(
     `Google 账号「${account.alias}」的隔离目录尚未完成官方登录或隔离校验未通过，` +
-      `请先在「模型账号」页重新登录该账号后再试（目录：${account.dir}）`,
+      `请先在「模型账号」页重新登录该账号后再试（目录：${account.dir ?? '未指定'}）`,
     REQUEST_ACCOUNT_ERROR.AUTH,
   )
 }

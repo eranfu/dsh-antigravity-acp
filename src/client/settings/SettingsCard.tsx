@@ -1,6 +1,6 @@
 /**
  * Antigravity ACP 设置卡片只保留模型与高级设置，账号由统一「模型账号」页管理。
- * 沿用 `dsh-provider-ui@1.5.0` 的嵌入式与侧栏布局和只读保护；本插件入口不注册这两个设置槽位。
+ * 沿用 `dsh-provider-ui` 的嵌入式与侧栏布局和只读保护；本插件入口不注册这两个设置槽位。
  */
 
 import { type DshConfigPageForm, Notice, SettingsPage, SettingsTabs, Stack, UiProvider, useUi } from 'dsh-provider-ui'
@@ -13,7 +13,7 @@ import {
   useClientLocaleTag,
   useClientTranslator,
 } from '../i18n.js'
-import type { AntigravityClientApi, ClientContextLike } from '../remote.js'
+import type { AntigravityClientApi, SettingsRemote } from '../remote.js'
 import { AdvancedTab } from './AdvancedTab.js'
 import { ModelsTab } from './ModelsTab.js'
 
@@ -23,7 +23,7 @@ export function AntigravitySettingsCard({
   api,
   locale,
 }: {
-  remote: ClientContextLike['remote']
+  remote: SettingsRemote | undefined
   form?: DshConfigPageForm<Record<string, unknown>>
   api: AntigravityClientApi
   locale?: ClientLocaleServiceLike

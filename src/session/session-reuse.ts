@@ -13,9 +13,9 @@ import { createHash } from 'node:crypto'
 import type { ContentBlock, GenerateOptions as LlmGenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
 import {
   isCompactionCheckpointMessage,
-  isDirectUserRequest,
   isTurnDriverRequest,
   lastAssistantFromOtherProvider,
+  messageContextForm,
 } from './transcript.js'
 
 type GenerateOptions = LlmGenerateOptions<string>
@@ -25,8 +25,7 @@ export const ROUTE_FINGERPRINT_VERSION = 3
 export const DSH_TOOL_RESULT_PRUNE_MARKER = '\n\n[... tool result middle pruned ...]\n\n'
 
 export function messageId(message: RequestMessage): string {
-  const id = (message as { readonly id?: unknown }).id
-  return typeof id === 'string' ? id : ''
+  return message.id ?? ''
 }
 
 export function messageSourceKind(message: RequestMessage): string | undefined {
@@ -53,7 +52,7 @@ export function isRetirableInjectedMessage(message: RequestMessage): boolean {
   if (message.role === 'developer') return true
   if (message.role !== 'user') return false
   if (isTurnDriverRequest(message)) return false
-  const form = messageSourceForm(message)
+  const form = messageContextForm(message)
   return form !== undefined && RETIRABLE_USER_CONTEXT_FORMS.has(form)
 }
 
@@ -285,9 +284,7 @@ export function hasCompactionCheckpoint(messages: readonly RequestMessage[]): bo
 // 验证：临时回归套件覆盖步间续轮、内存/跨进程复用、无标记篡改拒绝及头尾篡改拒绝。
 function stripImageOffloadedBlock(block: ContentBlock): unknown {
   if (block.type !== 'image') return block
-  const record = block as unknown as Record<string, unknown>
-  if (!('offloaded' in record)) return block
-  const { offloaded: _ignored, ...rest } = record
+  const { offloaded: _ignored, ...rest } = block
   return rest
 }
 
@@ -298,9 +295,7 @@ function stripImageOffloadedContent(content: readonly ContentBlock[]): unknown[]
 function contentBlockMatchesWithOffload(original: ContentBlock, candidate: ContentBlock): boolean {
   if (stableJson(original) === stableJson(candidate)) return true
   if (original.type !== 'image' || candidate.type !== 'image') return false
-  const origOffloaded = (original as { readonly offloaded?: unknown }).offloaded === true
-  const candOffloaded = (candidate as { readonly offloaded?: unknown }).offloaded === true
-  if (!candOffloaded || origOffloaded) return false
+  if (!candidate.offloaded || original.offloaded) return false
   return stableJson(stripImageOffloadedBlock(original)) === stableJson(stripImageOffloadedBlock(candidate))
 }
 
@@ -309,9 +304,7 @@ function hasPrunedToolText(content: readonly ContentBlock[]): boolean {
 }
 
 function hasOffloadedImageBlock(content: readonly ContentBlock[]): boolean {
-  return content.some(
-    (block) => block.type === 'image' && (block as { readonly offloaded?: unknown }).offloaded === true,
-  )
+  return content.some((block) => block.type === 'image' && block.offloaded === true)
 }
 
 /**
@@ -429,6 +422,10 @@ export function prefixHash(messages: readonly RequestMessage[], count: number = 
   const hash = createHash('sha256')
   for (const message of messages.slice(0, count)) hash.update(messageFingerprint(message)).update('\0')
   return hash.digest('hex')
+}
+
+export function turnAnchorKey(sentHash: string, replyHash: string): string {
+  return createHash('sha256').update(`turn:v2:${sentHash}:${replyHash}`).digest('hex')
 }
 
 export function prefixMatches(messages: readonly RequestMessage[], sentCount: number, sentHash: string): boolean {

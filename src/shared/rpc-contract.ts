@@ -1,23 +1,24 @@
+import type { SettingsNamespaceView } from '@deepseek-ai/dsh-settings/types'
 /**
  * Host 与 Web Client 共享的单一声明式 Typert RPC 契约（零 Node 依赖）。
  *
- * - 全部 12 个一元方法 + 1 个实时事件流方法（`watchEvents`）从同一张方法表派生；
+ * - 全部 15 个一元方法 + 1 个实时事件流方法（`watchEvents`）从同一张方法表派生；
  * - 所有请求与响应均做深层运行时校验（包括嵌套数组元素与联合枚举），杜绝浅校验强转；
  * - Host 与 Client 共享命名空间匹配辅助与类型推导，消除 4 处手工同步。
  */
-import type { InvocationDescriptor, TypertCodec, TypertSchema } from '@deepseek-ai/dsh-typert-protocol'
+import type {
+  InvocationDescriptor,
+  RemoteResult,
+  RemoteStreamHandle,
+  TypertCodec,
+  TypertSchema,
+} from '@deepseek-ai/dsh-typert-protocol'
 import { isRecord } from './guards.js'
 
 export const PACKAGE_NAME = 'dsh-bundle-antigravity-acp'
 export const REMOTE_SERVICE_NAME = 'antigravity'
 export const PROVIDER_ID = 'antigravity-acp'
 export const SETTINGS_ENTRY_ID = 'llm-antigravity-acp'
-
-export interface SettingsNamespaceLike {
-  ns?: string
-  revision?: number
-  value?: Record<string, unknown>
-}
 
 /** 兼容精确 `llm-antigravity-acp` 与带前缀 `include:llm-antigravity-acp`。 */
 export function isMatchingSettingsNamespaceId(ns: string | undefined, activeNs?: string | null): boolean {
@@ -27,7 +28,7 @@ export function isMatchingSettingsNamespaceId(ns: string | undefined, activeNs?:
 }
 
 /** 从设置文档命名空间列表中定位本插件的条目。 */
-export function matchSettingsNamespace<T extends SettingsNamespaceLike>(
+export function matchSettingsNamespace<T extends Pick<SettingsNamespaceView, 'ns'>>(
   namespaces: readonly T[] | undefined,
 ): T | undefined {
   if (!namespaces?.length) return undefined
@@ -852,24 +853,22 @@ export const ANTIGRAVITY_RPC_SPEC = {
 
 export type AntigravityRpcMethodName = keyof typeof ANTIGRAVITY_RPC_SPEC
 
-/** 从唯一方法表派生的客户端远程代理接口（兼容 Gateway 直接返回或信封包装）。 */
-export interface AntigravityRawRemoteFace {
-  readQuota?(req?: ReadQuotaRequest): Promise<unknown>
-  listModels?(req?: ListModelsRequest): Promise<unknown>
-  listAccounts?(): Promise<unknown>
-  startAccountLogin?(req: StartLoginRequest): Promise<unknown>
-  importAccountRefreshToken?(req: ImportRefreshTokenRequest): Promise<unknown>
-  importAccountGateway?(req: ImportGatewayConfigRequest): Promise<unknown>
-  syncAccountHostGateway?(req: AccountIdRequest): Promise<unknown>
-  setAccountAutoSync?(req: SetAccountAutoSyncRequest): Promise<unknown>
-  submitAccountCallback?(req: SubmitCallbackRequest): Promise<unknown>
-  cancelAccountLogin?(): Promise<unknown>
-  activateAccount?(req: AccountIdRequest): Promise<unknown>
-  removeAccount?(req: AccountIdRequest): Promise<unknown>
-  installCli?(): Promise<unknown>
-  getStorageStats?(): Promise<unknown>
-  maintainStorage?(req: MaintainStorageRequest): Promise<unknown>
-  watchEvents?(signal?: AbortSignal): AsyncIterable<unknown> | Promise<AsyncIterable<unknown>>
+type RemoteMethod<S extends AnyMethodSpec> =
+  S['res'] extends TypertCodec<infer Output>
+    ? S extends StreamMethodSpec
+      ? (signal?: AbortSignal) => RemoteStreamHandle<Output, never>
+      : (
+          ...args: S extends { req: { parse: (value: unknown) => infer R } }
+            ? S extends { req: { optional: true } }
+              ? [req?: R]
+              : [req: R]
+            : []
+        ) => Promise<RemoteResult<Output>>
+    : never
+
+/** 命名空间注入后方法全部可用；只有声明 optional 的请求参数可省略。 */
+export type AntigravityRawRemoteFace = {
+  [K in AntigravityRpcMethodName]: RemoteMethod<(typeof ANTIGRAVITY_RPC_SPEC)[K]>
 }
 
 function buildInvocationDescriptor(method: string, spec: AnyMethodSpec): InvocationDescriptor {

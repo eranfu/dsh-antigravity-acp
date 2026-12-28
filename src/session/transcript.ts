@@ -10,7 +10,7 @@ import type { McpCallToolResult } from '../bridge/mcp-types.js'
 // [dsh-bundle-antigravity-acp 2026-12-20 -06:00] The 2.4.6 merge moved tool-args
 // to the bridge; the relative-import probe exposed the stale cold-replay path.
 // Reuse the moved renderer rather than duplicating it; runtime replay is checked separately.
-import { renderToolSignatures } from '../bridge/tool-args.js'
+import { type ExposedToolsPlan, renderToolSignatures } from '../bridge/tool-args.js'
 import { createAgyLlmError, withAbort } from '../core/abort.js'
 import { imageCoordinateResizeNotice } from './prompt-blocks.js'
 import { type ImageOrigin, type ImageReader, imageAccess, imageCallIds, localHostFailure } from './replay-access.js'
@@ -541,14 +541,14 @@ export function currentRequestBlock(messages: readonly RequestMessage[]): Conten
 function buildHeaderBlocks(
   system: string | undefined,
   tools: readonly ToolSchema[],
-  enableNativeImageGeneration?: boolean,
+  options: FullPromptOptions & { readonly enableNativeImageGeneration?: boolean },
 ): ContentBlock[] {
   const blocks: ContentBlock[] = []
   if (system !== undefined && system !== '') {
     blocks.push(textBlock(`${SYSTEM_OPEN}${system}${SYSTEM_CLOSE}`))
   }
-  blocks.push(textBlock(`${POLICY_OPEN}${buildToolPolicyText({ enableNativeImageGeneration })}${POLICY_CLOSE}`))
-  const signatures = renderToolSignatures(tools)
+  blocks.push(textBlock(`${POLICY_OPEN}${buildToolPolicyText(options)}${POLICY_CLOSE}`))
+  const signatures = renderToolSignatures(tools, options.toolPlan)
   if (signatures) blocks.push(textBlock(`${SIGNATURES_OPEN}${signatures}${SIGNATURES_CLOSE}`))
   return blocks
 }
@@ -631,7 +631,7 @@ export const FULL_PROMPT_BYTE_BUDGET = 140_000
 
 const SDK_JSDOC_LINE_RE = /^([ \t]*)\/\*\*([\s\S]*?)\*\/[ \t]*\r?\n?/gm
 const STANDALONE_FENCE_CLOSE_RE = /^```[ \t]*$/m
-const V04_PTC_TOOL_HEADING_RE = /^Available `run_code` tool `[^\n]+`:[ \t]*$/gm
+const PTC_TOOL_HEADING_RE = /^Available `run_code` tool `[^\n]+`:[ \t]*$/gm
 
 function clipSingleLineSummary(raw: string, maxChars = 100): string {
   const clean = raw
@@ -650,46 +650,16 @@ function findStandaloneClosingFence(text: string, fromIndex: number): number {
 }
 
 /**
- * 压缩 DSH 0.3.x PTC 模式注入在 `system` 消息里的 `ToolArgsMap` / `ToolOutputMap` 独立行 JSDoc 注释：
- * - `summary`：保留 `ToolArgsMap` 顶层工具注释的单行摘要（≤100 字符），移除参数注释与 `ToolOutputMap` 注释；
- * - `strip`：移除两段 SDK 接口内的全部独立行 JSDoc 注释。
- */
-function compactLegacyPtcSdkInterfaces(text: string, mode: 'summary' | 'strip'): string {
-  const argsStart = text.indexOf('interface ToolArgsMap {')
-  if (argsStart < 0) return text
-  const outStart = text.indexOf('interface ToolOutputMap {', argsStart)
-  const searchFrom = outStart >= 0 ? outStart : argsStart
-  const end = findStandaloneClosingFence(text, searchFrom)
-  const rewriteSection = (section: string, keepTopLevel: boolean): string =>
-    section.replace(SDK_JSDOC_LINE_RE, (_match, indent: string, body: string) => {
-      if (mode !== 'summary' || !keepTopLevel || indent.length > 2) return ''
-      const clipped = clipSingleLineSummary(body)
-      return clipped ? `${indent}/** ${clipped} */\n` : ''
-    })
-  const head = text.slice(0, argsStart)
-  const tail = text.slice(end)
-  if (outStart >= 0 && outStart < end) {
-    return (
-      head +
-      rewriteSection(text.slice(argsStart, outStart), true) +
-      rewriteSection(text.slice(outStart, end), false) +
-      tail
-    )
-  }
-  return head + rewriteSection(text.slice(argsStart, end), true) + tail
-}
-
-/**
- * 压缩 DSH 0.4.x PTC 模式逐工具渲染的 `Available \`run_code\` tool \`<name>\`:` 分节：
+ * 压缩 DSH PTC 模式逐工具渲染的 `Available \`run_code\` tool \`<name>\`:` 分节：
  * - `summary`：保留标题行、工具描述的单行摘要（≤100 字符）与完整 TS 签名，移除代码块内全部独立行 JSDoc；
  * - `strip`：移除标题与代码块之间的描述段以及代码块内全部独立行 JSDoc，完整保留标题与 TS 签名。
  */
-function compactV04PtcToolSections(text: string, mode: 'summary' | 'strip'): string {
+function compactPtcToolSections(text: string, mode: 'summary' | 'strip'): string {
   if (!text.includes('Available `run_code` tool `')) return text
-  V04_PTC_TOOL_HEADING_RE.lastIndex = 0
+  PTC_TOOL_HEADING_RE.lastIndex = 0
   const chunks: string[] = []
   let cursor = 0
-  for (let match = V04_PTC_TOOL_HEADING_RE.exec(text); match !== null; match = V04_PTC_TOOL_HEADING_RE.exec(text)) {
+  for (let match = PTC_TOOL_HEADING_RE.exec(text); match !== null; match = PTC_TOOL_HEADING_RE.exec(text)) {
     const headingStart = match.index
     if (headingStart < cursor) continue
     const headingEnd = headingStart + match[0].length
@@ -715,20 +685,11 @@ function compactV04PtcToolSections(text: string, mode: 'summary' | 'strip'): str
 
     chunks.push(text.slice(cursor, headingEnd), descPart, '\n```ts\n', compactedCode)
     cursor = codeEnd
-    V04_PTC_TOOL_HEADING_RE.lastIndex = codeEnd
+    PTC_TOOL_HEADING_RE.lastIndex = codeEnd
   }
   if (chunks.length === 0) return text
   chunks.push(text.slice(cursor))
   return chunks.join('')
-}
-
-/**
- * 仅压缩 PTC 模式注入在 `system` 消息里的 SDK 注释/描述（同时兼容 DSH 0.3.x 与 0.4.x 渲染格式）。
- * 不改动任何工具名、参数名、类型、枚举、可选标记或非 SDK 指令正文。
- */
-function compactSdkJsDocs(text: string, mode: 'summary' | 'strip'): string {
-  const afterLegacy = compactLegacyPtcSdkInterfaces(text, mode)
-  return compactV04PtcToolSections(afterLegacy, mode)
 }
 
 export type SystemBudgetCompactionMode = 'summary' | 'strip'
@@ -762,7 +723,7 @@ function compactSystemMessagesForBudget(
       let changed = false
       const content = message.content.map((block) => {
         if (block.type !== 'text') return block
-        const compacted = compactSdkJsDocs(block.text, mode)
+        const compacted = compactPtcToolSections(block.text, mode)
         if (compacted !== block.text) {
           changed = true
           return { ...block, text: compacted }
@@ -1364,6 +1325,7 @@ export async function resolveSpillImageLocators(
 }
 
 export interface FullPromptOptions extends ImageContentOptions {
+  toolPlan?: ExposedToolsPlan
   /** 覆盖默认字节预算（测试用）；`Infinity` 关闭裁剪。 */
   byteBudget?: number
   /** 当前 DSH 会话 ID（供 `spillText` 写入会话私有 `0700` 目录）。 */
@@ -1386,6 +1348,13 @@ function utf8Bytes(text: string): number {
 export interface SpillLineRange {
   readonly startLine: number
   readonly endLine: number
+}
+
+export function messageContextForm(message: RequestMessage): string | undefined {
+  const src = (message as { readonly source?: unknown }).source
+  if (!src || typeof src !== 'object') return undefined
+  const form = (src as { readonly form?: unknown }).form
+  return typeof form === 'string' && form.trim() !== '' ? form.trim() : undefined
 }
 
 interface ColdReplaySpillContext {
@@ -3534,7 +3503,7 @@ export async function buildFullPrompt(
   tools: readonly ToolSchema[],
   options: FullPromptOptions & { readonly enableNativeImageGeneration?: boolean },
 ): Promise<ContentBlock[]> {
-  const content = buildHeaderBlocks(system, tools, options.enableNativeImageGeneration)
+  const content = buildHeaderBlocks(system, tools, options)
   const latestTaskIdx = messages.findLastIndex(isUserTaskInput)
   const latestCompactionIdx = messages.findLastIndex(isCompactionSummary)
   const compactedMidTurn =
@@ -3627,10 +3596,8 @@ function compactionAnchorPreview(message: RequestMessage): string {
 }
 
 export interface CompactionDeltaOptions extends ImageContentOptions {
-  /** 源 ACP 会话已发送的消息数，用于判断宿主是否排除了近期保留尾巴。 */
-  sourceSentCount?: number
-  /** 显式标明被压缩区间是否严格短于源会话已发送历史（优先于 `sourceSentCount` 长度推断）。 */
-  truncatedPrefix?: boolean
+  /** 已由会话协调器核验，且没有原生 messageId 精确截断时才附带范围提示。 */
+  truncatedPrefix: boolean
   /** 步间 `context-overflow` 压缩包含刚执行但尚未交付给 ACP 的工具结果时，随增量一并补发。 */
   extraUndeliveredMessages?: readonly RequestMessage[]
   sessionId?: string
@@ -3655,12 +3622,7 @@ export async function buildCompactionDeltaPrompt(
   const shadowedPrefix = messages.slice(0, -1)
   const content: ContentBlock[] = []
 
-  const isTruncated =
-    options.truncatedPrefix !== undefined
-      ? options.truncatedPrefix
-      : options.sourceSentCount !== undefined && shadowedPrefix.length < options.sourceSentCount
-
-  if (isTruncated) {
+  if (options.truncatedPrefix) {
     let lastShadowed: RequestMessage | undefined
     for (let i = shadowedPrefix.length - 1; i >= 0; i -= 1) {
       const candidate = shadowedPrefix[i]

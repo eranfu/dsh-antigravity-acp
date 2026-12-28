@@ -10,11 +10,14 @@
 import { existsSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/cordis-plugin-loader'
 import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type {} from '@deepseek-ai/dsh-llm'
 import { HarnessError, isAgentLoopRequest, LlmError } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-subprocess'
+import type {} from '@deepseek-ai/dsh-working-directory'
 import { createAgyAuthDriver } from './accounts/agy-auth-driver.js'
 import { AccountsManager } from './accounts/manager.js'
 import { resolveAccountsDir } from './accounts/paths.js'
@@ -27,7 +30,6 @@ import {
   fetchAgyModels,
 } from './runtime/agy-cli.js'
 import { installAgyCli, resolveDefaultAgyCliInstallDir } from './runtime/agy-cli-install.js'
-import { probeQuotaAllowance } from './runtime/agy-usage.js'
 import { resolveCacheDir } from './runtime/binary.js'
 import type { ProxySettings } from './runtime/proxy.js'
 import { createLiveProxiedFetch, resolveHttpsProxy } from './runtime/proxy.js'
@@ -57,12 +59,6 @@ import type { InstallCliResult } from './shared/rpc-contract.js'
 export { AGY_PROVIDER_ID } from './session/adapter.js'
 export type { AntigravityHostConfig } from './settings.js'
 export { Config } from './settings.js'
-
-declare module '@deepseek-ai/cordis' {
-  interface Events {
-    'loader/volatile-update'(paths: string[][]): void
-  }
-}
 
 export const name = 'llm-antigravity-acp'
 export const inject = ['llm', 'subprocess']
@@ -353,7 +349,6 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     resolveAccount: () => accounts.active(),
     cacheDir,
     isLinkBusy: (link) => adapterRef?.isLinkBusy(link) ?? false,
-    resolveOtelConfig: () => adapterRef?.ensureOtelConfig() ?? Promise.resolve(undefined),
     log,
   })
   runtimeRef = runtime
@@ -376,51 +371,14 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       if (acc?.id) accountTierNames.set(acc.id, tierName)
     },
     hasAccountProviders,
-    // 429 / 额度耗尽通告的交叉校验：绕开 Host 侧 2 分钟额度缓存，现场强制读一次 `agy usage --json`。
-    probeQuotaAllowance: (model, account, signal, probeOptions) => {
-      if (account?.authKind === 'gateway') return Promise.resolve('unknown')
-      const cliPath = findCli()
-      if (!cliPath) return Promise.resolve('unknown')
-      return probeQuotaAllowance(cliRun, cliPath, model, account?.dir, signal, probeOptions)
-    },
-    isSeededSession: (dshSessionId) => {
-      const sessions = ctx.get('sessions') as
-        | { get?(id: string): { header?: { isSeeded?: boolean } } | undefined }
-        | undefined
-      return sessions?.get?.(dshSessionId)?.header?.isSeeded === true
-    },
-    resolveParentSessionId: (dshSessionId) => {
-      // DSH 0.3.0 中普通 fork 省略 parentSession（仍保留 isSeeded: true 以走平滑 reset-fresh），
-      // subagent / 侧边会话保留 parentSession，可触发 ACP session/fork 免冷重放。
-      const sessions = ctx.get('sessions') as
-        | { get?(id: string): { header?: { isSeeded?: boolean; parentSession?: string } } | undefined }
-        | undefined
-      const header = sessions?.get?.(dshSessionId)?.header
-      if (header?.isSeeded !== true || !header.parentSession) return undefined
-      return String(header.parentSession)
-    },
+    resolveSessionHeader: (id) => ctx.get('sessions')?.get(id)?.header,
     resolveSessionCwd: (dshSessionId) => {
       // 优先读取 DSH 工作目录服务（涵盖 session.header.cwd 初始值及 enter_worktree 等 workspace-root/change 动态切换），
       // 其次降级读取 session.header.cwd，最后回退 defaultDirectory；不依赖宿主进程 process.cwd()（Issue #29）。
-      try {
-        const sessions = ctx.get('sessions') as
-          | { get?(id: string): { header?: { cwd?: string } } | undefined }
-          | undefined
-        const workingDirectory = ctx.get('workingDirectory') as
-          | { get?(session: unknown): string | undefined; defaultDirectory?: string }
-          | undefined
-        const session = dshSessionId ? sessions?.get?.(dshSessionId) : undefined
-        if (session) {
-          const current = workingDirectory?.get?.(session)
-          if (typeof current === 'string' && current.trim().length > 0) return current.trim()
-          const headerCwd = session.header?.cwd
-          if (typeof headerCwd === 'string' && headerCwd.trim().length > 0) return headerCwd.trim()
-        }
-        const fallback = workingDirectory?.defaultDirectory
-        return typeof fallback === 'string' && fallback.trim().length > 0 ? fallback.trim() : undefined
-      } catch {
-        return undefined
-      }
+      const session = dshSessionId ? ctx.get('sessions')?.get(dshSessionId) : undefined
+      const workingDirectory = ctx.get('workingDirectory')
+      if (session) return workingDirectory?.get(session) ?? session.header.cwd ?? workingDirectory?.defaultDirectory
+      return workingDirectory?.defaultDirectory
     },
     onEphemeralSessionClosed: (ephemeralSessionId, acc) => {
       ephemeralCleaner.enqueue(ephemeralSessionId, acc?.dir)
@@ -663,11 +621,8 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
 
   // [dsh-bundle-antigravity-acp 2026-12-07 -06:00] 保持 auto: false 抑制宿主自动生成 Schema 设置标签页；客户端亦不再注册 settings.section，避免在设置侧栏出现冗余的「Antigravity ACP」标签位（验证：dist/index.js 保留 configure({ auto: false }) 且 dist/client.js 零 settings.section 注册）。
   ctx.inject(['settings'], (settingsCtx) => {
-    const settings = settingsCtx.get('settings') as {
-      configure: (opts: { auto: boolean }, fiber: unknown) => () => void
-    }
     settingsCtx.effect(
-      () => settings.configure({ auto: false }, ctx.fiber),
+      () => settingsCtx.settings.configure({ auto: false }, ctx.fiber),
       'antigravity-acp: disable automatic settings card',
     )
   })
