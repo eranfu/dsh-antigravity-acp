@@ -14,6 +14,7 @@ import type { ResolvedAccount } from '../accounts/types.js'
 /** `GenerateOptions` 上的扩展字段名（不属于上游 `@deepseek-ai/dsh-llm` 契约）。 */
 export const REQUEST_ACCOUNT_FIELD = 'antigravityAccount'
 export const REQUEST_ROUTE_FIELD = 'antigravityRoute'
+export const REQUEST_EFFORT_FIELD = 'antigravityEffort'
 
 /**
  * [antigravity-acp team 2026-12-07 -06:00] 失败码必须是 `AUTH`。
@@ -78,6 +79,12 @@ export function readRequestedAccount(options: unknown): RequestedAccount | undef
 export function readRequestedRoute(options: unknown): string | undefined {
   if (!options || typeof options !== 'object') return undefined
   return readString((options as Record<string, unknown>)[REQUEST_ROUTE_FIELD])
+}
+
+/** 读取账号插件在冷目录首轮（桥接尚未落盘 `thought_level` 元数据时）透传的请求推理档位。 */
+export function readRequestedEffort(options: unknown): string | undefined {
+  if (!options || typeof options !== 'object') return undefined
+  return readString((options as Record<string, unknown>)[REQUEST_EFFORT_FIELD])
 }
 
 /**

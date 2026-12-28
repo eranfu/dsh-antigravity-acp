@@ -16,6 +16,7 @@ import type { AgentLinkHandlers } from '../protocol/agent-link.js'
 import { AGY_LINK_ERROR, AgentLink, AgentLinkError, isResourceNotFoundError } from '../protocol/agent-link.js'
 import type { CatalogStore } from './catalog-store.js'
 import { applySessionSelection, enforceDefaultAgentMode, findModelSelector } from './model-router.js'
+import { readRequestedEffort } from './request-account.js'
 import type { EvaluatedRecord, LiveSession, SessionCoordinator } from './session-coordinator.js'
 import {
   routeBaseFingerprint,
@@ -1111,7 +1112,7 @@ export class SessionLifecycleService {
       sessionId,
       configOptions: response.configOptions,
       model: options.model,
-      effort: options.reasoningEffort,
+      effort: options.reasoningEffort ?? readRequestedEffort(options),
       signal: options.signal,
       log: this.#options.log,
     })

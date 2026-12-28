@@ -227,7 +227,10 @@ export class CatalogStore {
     this.#catalogShrinkDetected = false
     this.#hasDiskCache = false
     this.#cacheLoading = undefined
-    this.#cacheLoaded = !account || relogin
+    // Keep scope-checked disk loading active even when `account` is undefined (`scope === "none"`),
+    // so external `agy-*` account providers retain observed `thought_level` metadata across restarts
+    // while `#ensureCacheLoaded` (`parsed.scope !== this.#scope`) still rejects any deleted standalone account's cache.
+    this.#cacheLoaded = relogin
     this.#cliRefreshRequested = relogin
   }
 

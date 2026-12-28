@@ -368,12 +368,22 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
   }
 
   override async prepareCall(provider: string, model: string, signal?: AbortSignal): Promise<PreparedAdapterCall> {
-    if ((this.#options.canReadImages?.() ?? false) && this.#catalog.imageSupported === undefined) {
+    // [dsh-bundle-antigravity-acp 2026-12-28 +08:00] When @local/dsh-codex-accounts owns Google
+    // account routes (`agy-*`) or no standalone account is active yet, per-request `antigravityAccount`
+    // arrives in `stream(options)`, not `prepareCall(provider, model)`. Probing `getLink()` without
+    // an explicit account here threw `AGY_LAUNCH_FAILED` before `stream()` could supply the account.
+    if (
+      (this.#options.canReadImages?.() ?? false) &&
+      this.#catalog.imageSupported === undefined &&
+      !this.#options.hasAccountProviders?.()
+    ) {
       if (this.#options.beforeResolveAccount) await this.#syncAccount(signal)
-      const link = await this.#options.getLink(this.#handlers, signal)
-      this.#observeLink(link)
-      this.#registry.notifyIdleIfUnused(link)
-      this.#scheduleIdleTimer()
+      if (!this.#options.resolveAccount || this.#options.resolveAccount() !== undefined) {
+        const link = await this.#options.getLink(this.#handlers, signal)
+        this.#observeLink(link)
+        this.#registry.notifyIdleIfUnused(link)
+        this.#scheduleIdleTimer()
+      }
     }
     const resolved = await this.resolveModel(provider, model)
     return {

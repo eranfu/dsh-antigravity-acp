@@ -9,6 +9,7 @@
  *   旧链路空闲后自动回收；同时为新账号立即冷启动独立进程；
  * - 负责 Windows Low 完整性诊断、凭据自动导入、进程异常回收与卸载清理闭环。
  */
+import { homedir } from 'node:os'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { hasVerifiedIsolatedSignIn, isolationArgsForAccount } from '../accounts/isolation.js'
@@ -616,7 +617,8 @@ export class AcpRuntimeManager implements AsyncDisposable {
       }
       launchSignal.throwIfAborted()
 
-      if (!hasVerifiedIsolatedSignIn(account.dir)) {
+      const isExplicitSystemHome = origin === 'explicit' && account.dir === homedir()
+      if (!isExplicitSystemHome && !hasVerifiedIsolatedSignIn(account.dir)) {
         throw LlmError.fromFailure({
           message: `账号「${account.alias}」尚未完成有效登录或隔离校验未通过，请先在设置页重新登录`,
           code: AGY_LINK_ERROR.LAUNCH_FAILED,
@@ -646,7 +648,8 @@ export class AcpRuntimeManager implements AsyncDisposable {
 
       // 屏蔽用户 settings.json 的 permissions / toolPermission 权限旁路（docs/claims.md #64）。
       // 写失败即阻断启动：否则 agy 可能读到缺失的隔离设置并静默回落到用户原设置。
-      const isolationArgs = isolationArgsForAccount(account.dir)
+      const isolatedAccountDir = isExplicitSystemHome ? undefined : account.dir
+      const isolationArgs = isolationArgsForAccount(isolatedAccountDir)
       let isolatedCliDir: { readonly dirName: string } | undefined
       if (!this.#options.disableIsolatedCliSettings) {
         try {
@@ -689,7 +692,7 @@ export class AcpRuntimeManager implements AsyncDisposable {
         tmpDir: tx.directory.tmpDir,
         proxy,
         ...(otel ? { otel } : {}),
-        ...(account.dir ? { homeDir: account.dir } : {}),
+        ...(isolatedAccountDir ? { homeDir: isolatedAccountDir } : {}),
       })
 
       tx.link = new AgentLink({
