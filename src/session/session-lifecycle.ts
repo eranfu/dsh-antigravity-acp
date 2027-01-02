@@ -19,13 +19,14 @@ import { applySessionSelection, enforceDefaultAgentMode, findModelSelector } fro
 import { readRequestedEffort } from './request-account.js'
 import type { EvaluatedRecord, LiveSession, SessionCoordinator } from './session-coordinator.js'
 import {
+  reusableSessionKey,
   routeBaseFingerprint,
   routeFingerprint,
   routeSystemFingerprint,
   systemMessagesDigest,
 } from './session-reuse.js'
 import type { SessionMapEntry } from './session-store.js'
-import { isModelNotFoundErrorText } from './turn-runner.js'
+import { isModelNotFoundErrorText } from './upstream-errors.js'
 
 type GenerateOptions = LlmGenerateOptions<string>
 
@@ -463,7 +464,8 @@ export class SessionLifecycleService {
     avoidLink?: AgentLink,
     onLinkAcquired?: (link: AgentLink) => void,
   ): Promise<NewSessionResult> {
-    const tools = options.tools ?? []
+    const oneShot = reusableSessionKey(options) === undefined
+    const tools = oneShot ? [] : (options.tools ?? [])
     const ephemeral = options.purpose !== undefined
     let mcpPreloadFailures = 0
     return await this.#withModelRecovery<NewSessionResult>({
@@ -484,8 +486,8 @@ export class SessionLifecycleService {
           void this.#closeSessionAndNotifyIfEphemeral(link, sessionId, ephemeral, account)
         })
 
-        const mcpServers = await this.#prepareBridgeRegistration(tools, bridgeOwner, options.signal)
-        bridgeBegun = tools.length > 0
+        const mcpServers = oneShot ? [] : await this.#prepareBridgeRegistration(tools, bridgeOwner, options.signal)
+        bridgeBegun = !oneShot && tools.length > 0
 
         // 仅显式 one-shot `options.system` 走 `_meta.antigravity.systemPrompt.append`。
         // 严禁将 DSH 主循环的前导 `role === 'system'` 提升进 `systemPrompt.append`（见 claims.md #39）。

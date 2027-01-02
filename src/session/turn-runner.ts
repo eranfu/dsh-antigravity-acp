@@ -22,13 +22,13 @@ import { inspectToolArguments, safeKeyNames } from '../bridge/tool-args.js'
 import { isRecord } from '../core/guards.js'
 import type { AgentLink, RequestTimerControl } from '../protocol/agent-link.js'
 import { isResourceNotFoundError } from '../protocol/agent-link.js'
-import type { AutoReviewDiagnostic, NativeImageGenerationMatch, PermissionDiagnostic } from './permission.js'
+import type { NativeImageGenerationMatch } from './media-path-guard.js'
+import { matchNativeImageGeneration, matchOffloadedMediaRead } from './media-path-guard.js'
+import type { AutoReviewDiagnostic, PermissionDiagnostic } from './permission.js'
 import {
   describePermissionRequest,
   extractAutoReviewMeta,
   isBridgeMcpToolCallUpdate,
-  matchNativeImageGeneration,
-  matchOffloadedMediaRead,
   parsePermissionHandoff,
 } from './permission.js'
 import {
@@ -51,6 +51,7 @@ export {
   mayStillBecomeUpstreamErrorNotice,
 }
 
+/** 显式回合阶段状态机，取代散落的布尔标志组合。 */
 export type TurnPhase = 'idle' | 'streaming' | 'awaiting-tools' | 'settled' | 'terminated'
 
 /**
@@ -305,11 +306,13 @@ export class PromptTurn {
     const rejection =
       request.options.find((option) => option.kind === 'reject_once') ??
       request.options.find((option) => option.kind === 'reject_always')
-    const handoff = parsePermissionHandoff(request, {
-      sessionId: this.sessionId,
-      serverName: BRIDGE_MCP_SERVER_NAME,
-      tools: this.#bridge.exposedToolSchemas(this.bridgeOwner),
-    })
+    const handoff = !this.#oneShot
+      ? parsePermissionHandoff(request, {
+          sessionId: this.sessionId,
+          serverName: BRIDGE_MCP_SERVER_NAME,
+          tools: this.#bridge.exposedToolSchemas(this.bridgeOwner),
+        })
+      : undefined
     const allowance = request.options.find((option) => option.kind === 'allow_once')
     // [antigravity-acp team 2026-12-09 -06:00] 恢复步骤的桥权限请求同样不派发（见 `#refuseRecoveryDispatch`）。
     // REF 原本放行仅本地的 `dsh_discover_tools`；1.3.14 重构后该入口已不存在，`dsh_call_tool` 自身就是宿主派发，
@@ -698,7 +701,8 @@ export class PromptTurn {
       }
     }
     this.#flushPendingNoticeText()
-    this.finishRound(this.#usage.finish(response.usage))
+    // agy 的末帧总账不属于 SDK 2.x PromptResponse；与 turnUsage 同样按原生六桶校验。
+    this.finishRound(this.#usage.finish('usage' in response ? response.usage : undefined))
   }
 
   #mapStopReason(stopReason: StopReason): LlmFailure | undefined {
@@ -932,7 +936,7 @@ export function isRetryableUpstreamErrorNotice(text: string): boolean {
 }
 
 /**
- * 可以原样写进报错的名称，各自只收程序化标识符的字符：原生工具名是 snake_case（`read_file`、`view_file`），
+ * 可以原样写进报错的名称，各自只收程序化标识符的字符：原生工具名是 snake_case（`read_file`、`write_file`），
  * ACP 方法名是 `fs/read_text_file` 这种带斜杠的两段式。title、参数、路径一律进不来。
  */
 const NATIVE_TOOL_NAME_RE = /^[A-Za-z0-9_]{1,64}$/

@@ -10,7 +10,8 @@ import type { McpCallToolResult } from '../bridge/mcp-types.js'
 // [dsh-bundle-antigravity-acp 2026-12-20 -06:00] The 2.4.6 merge moved tool-args
 // to the bridge; the relative-import probe exposed the stale cold-replay path.
 // Reuse the moved renderer rather than duplicating it; runtime replay is checked separately.
-import { type ExposedToolsPlan, renderToolSignatures } from '../bridge/tool-args.js'
+import { renderToolSignatures } from '../bridge/tool-args.js'
+import type { ExposedToolsPlan } from '../bridge/tool-router-plan.js'
 import { createAgyLlmError, withAbort } from '../core/abort.js'
 import { imageCoordinateResizeNotice } from './prompt-blocks.js'
 import { type ImageOrigin, type ImageReader, imageAccess, imageCallIds, localHostFailure } from './replay-access.js'
@@ -50,7 +51,7 @@ export const TOOL_POLICY_TEXT = [
   'You are a helpful AI assistant operating inside DeepSeek Harness (DSH). Follow the session instructions and use only the tools declared in this session.',
   '本会话运行在 DSH（DeepSeek Harness）集成中，工具与 DSH 对齐：',
   '- 随本会话提供的工具列表就是你的工具入口；读写文件、执行命令、搜索代码请一律使用它们，它们与 DSH 的权限与审计一致。',
-  '- agy 的原生工具（read_file / write_file / edit_file / run_command / view_file / list_dir / grep_search / find_by_name / search_web / ask_question / schedule / invoke_subagent / define_subagent / send_message / manage_task / run_workflow 等）在本集成中不可用：会话已关闭内置工具与客户端 fs/terminal 能力。唯一例外：当随会话 MCP 工具返回的图片未直接可见且被 agy 卸载为 `[Resource offloaded to file://.../.system_generated/steps/.../media_*]` 时，允许调用原生 `read_file` 只读查看该落盘图片路径以获取像素。',
+  '- agy 的原生工具（read_file / write_file / edit_file / run_command / list_dir / grep_search / find_by_name / search_web / ask_question / schedule / invoke_subagent / define_subagent / send_message / manage_task / run_workflow 等）在本集成中不可用：会话已关闭内置工具与客户端 fs/terminal 能力。唯一例外：当随会话 MCP 工具返回的图片未直接可见且被 agy 卸载为 `[Resource offloaded to file://.../.system_generated/steps/.../media_*]` 时，允许调用原生 `read_file` 只读查看该落盘图片路径以获取像素。',
   '- 不要反复索要原生能力；除上述落盘图片只读例外外，一律改用等价的随会话工具完成。',
   '- 随会话 MCP 工具由 DSH 审批和执行，结果会在当前 ACP prompt 内返回；isError=true 的拒绝/失败是权威结果，不要绕过审批或重复执行。',
   '- ACP 权限拒绝可能发生在插件转交 DSH 之前。仅凭 Denied by user 或 pre-tool hook 文本，不能断言 DSH 全局禁用了工具，也不能建议关闭沙箱或审批。请明确报告拒绝来源尚未核实。',
@@ -59,7 +60,18 @@ export const TOOL_POLICY_TEXT = [
 export const NATIVE_IMAGE_GEN_POLICY_LINE =
   '- 已开启 Antigravity 原生生图能力：需要生成或编辑图片时，允许直接调用原生 `generate_image`（Nano Banana），入参为 `Prompt`、`ImageName`（安全短文件名，不含路径分隔符）、可选 `AspectRatio`（1:1/2:3/3:2/3:4/4:3/9:16/16:9）与可选 `ImagePaths`（最多 3 张参考图，仅允许当前工作区或本会话媒体目录内的图片绝对路径）。生成结果会落盘到本会话媒体目录；若需保存到工作区或展示给用户，可继续使用随会话工具复制到工作区并通过 `present` 或 Markdown 图片链接呈现。'
 
-export function buildToolPolicyText(options?: { readonly enableNativeImageGeneration?: boolean }): string {
+export const ONE_SHOT_TOOL_POLICY_TEXT = [
+  'You are a helpful AI assistant operating inside DeepSeek Harness (DSH).',
+  '这是一次性只读辅助请求（例如上下文压缩、摘要或标题生成）：',
+  '- 本会话不提供任何可用工具，严禁调用任何工具（包括 agy 原生 read_file / generate_image 等一切内置工具）。',
+  '- 请仅基于本次请求中已提供的上下文与指令，直接输出文本结果。',
+].join('\n')
+
+export function buildToolPolicyText(options?: {
+  readonly enableNativeImageGeneration?: boolean
+  readonly oneShot?: boolean
+}): string {
+  if (options?.oneShot === true) return ONE_SHOT_TOOL_POLICY_TEXT
   if (options?.enableNativeImageGeneration !== true) return TOOL_POLICY_TEXT
   return `${TOOL_POLICY_TEXT}\n${NATIVE_IMAGE_GEN_POLICY_LINE}`
 }
@@ -121,6 +133,11 @@ export const MID_TURN_HISTORY_NOTICE_TEXT = [
 export const CURRENT_REQUEST_NOTICE_TEXT = [
   '当前需要回应的最新用户消息如下（以此为准，优先级高于上面的历史）。',
   '请直接回应它；只有它明确要求继续时，才续做历史里未完成的工作。',
+].join('\n')
+
+export const ONE_SHOT_REQUEST_NOTICE_TEXT = [
+  '当前需要执行的一次性辅助指令如下（以此为准，优先级高于上面的历史）。',
+  '请直接按此指令输出文本结果，不要继续历史中未完成的对话或调用任何工具。',
 ].join('\n')
 
 // [antigravity-acp team 2026-12-09 -06:00] 现象：冷重放历史里最新用户请求之后已有本轮前序工具调用与结果时，
@@ -455,7 +472,20 @@ function excerptPlainTextByUtf8(text: string, maxBytes: number, marker: string):
   return `${head.text}${marker}${tail}`
 }
 
-export function currentRequestBlock(messages: readonly RequestMessage[]): ContentBlock | undefined {
+export function currentRequestBlock(
+  messages: readonly RequestMessage[],
+  options?: { readonly oneShot?: boolean },
+): ContentBlock | undefined {
+  if (options?.oneShot === true) {
+    const trailing = messages[messages.length - 1]
+    if (trailing?.role !== 'user') return undefined
+    const rendered = excerptPlainTextByUtf8(
+      renderMessageBody(trailing),
+      MAX_CURRENT_REQUEST_BODY_BYTES,
+      CURRENT_REQUEST_EXCERPT_MARKER,
+    )
+    return textBlock([CURRENT_REQUEST_OPEN, ONE_SHOT_REQUEST_NOTICE_TEXT, rendered, CURRENT_REQUEST_CLOSE].join('\n'))
+  }
   const latestTaskIdx = messages.findLastIndex(isUserTaskInput)
   const lastAssistantIdx = messages.findLastIndex((message) => message.role === 'assistant')
   if (latestTaskIdx >= 0 && latestTaskIdx > lastAssistantIdx) {
@@ -548,7 +578,7 @@ function buildHeaderBlocks(
     blocks.push(textBlock(`${SYSTEM_OPEN}${system}${SYSTEM_CLOSE}`))
   }
   blocks.push(textBlock(`${POLICY_OPEN}${buildToolPolicyText(options)}${POLICY_CLOSE}`))
-  const signatures = renderToolSignatures(tools, options.toolPlan)
+  const signatures = options.oneShot === true ? undefined : renderToolSignatures(tools, options.toolPlan)
   if (signatures) blocks.push(textBlock(`${SIGNATURES_OPEN}${signatures}${SIGNATURES_CLOSE}`))
   return blocks
 }
@@ -628,6 +658,67 @@ async function appendMessageContent(
  * 按 UTF-8 字节计（≥ 字符数）并留出余量，保证当前请求必定送达。
  */
 export const FULL_PROMPT_BYTE_BUDGET = 140_000
+
+export type PromptBudgetPath = 'full' | 'delta' | 'compaction-delta'
+
+export interface PromptOversizeDiagnostic {
+  readonly path: PromptBudgetPath
+  readonly budget?: number
+  readonly headerBytes?: number
+  readonly messages?: readonly RequestMessage[]
+  readonly report?: FullPromptBudgetReport
+  readonly onOversize?: (summary: string) => void
+}
+
+function promptTextBytes(content: readonly ContentBlock[]): number {
+  return content.reduce((sum, block) => (block.type === 'text' ? sum + utf8Bytes(block.text) : sum), 0)
+}
+
+function summarizeRoleBytes(messages: readonly RequestMessage[]): string {
+  const byRole = new Map<string, { count: number; bytes: number }>()
+  for (const message of messages) {
+    const entry = byRole.get(message.role) ?? { count: 0, bytes: 0 }
+    entry.count += 1
+    entry.bytes += utf8Bytes(encodeMessage(message))
+    byRole.set(message.role, entry)
+  }
+  return [...byRole.entries()].map(([role, s]) => `${role}:${s.count}/${s.bytes}`).join(',')
+}
+
+function formatOversizeDiagnostic(bytes: number, budget: number, diag: PromptOversizeDiagnostic): string {
+  const parts = [`path=${diag.path}`, `final=${bytes}B`, `budget=${budget}B`]
+  if (diag.report) parts.push(`original=${diag.report.originalBytes}B`)
+  if (diag.headerBytes !== undefined && diag.headerBytes > 0) parts.push(`header=${diag.headerBytes}B`)
+  if (diag.messages && diag.messages.length > 0) {
+    parts.push(`msgs=${diag.messages.length}`, `roles={${summarizeRoleBytes(diag.messages)}}`)
+  }
+  if (diag.report) {
+    if (diag.report.compactedSystemMode) {
+      parts.push(`compactedSystem=${diag.report.compactedSystemMode}(-${diag.report.compactedSystemSavedBytes ?? 0}B)`)
+    }
+    parts.push(
+      `elidedTools=${diag.report.elidedToolResults}`,
+      `elidedAssistant=${diag.report.elidedAssistantMessages}`,
+      `dropped=${diag.report.droppedMessages}`,
+      `droppedNotices=${diag.report.droppedNotices}`,
+    )
+  }
+  return parts.join(' ')
+}
+
+/** 所有 session/prompt 路径共用；包含最终生成的图片说明和省略标记。 */
+export function assertPromptBudget(content: readonly ContentBlock[], diagnostic?: PromptOversizeDiagnostic): void {
+  const budget = diagnostic?.budget ?? FULL_PROMPT_BYTE_BUDGET
+  const bytes = promptTextBytes(content)
+  if (bytes > budget) {
+    if (diagnostic) diagnostic.onOversize?.(formatOversizeDiagnostic(bytes, budget, diagnostic))
+    const pathNote = diagnostic ? `（path=${diagnostic.path}）` : ''
+    throw createAgyLlmError(
+      `本轮请求未发送${pathNote}：文本共 ${bytes} 字节，超过 ${budget} 字节安全预算。请缩短输入、将大段内容改为文件，或减少工具目录和上下文。`,
+      'AGY_PROMPT_TOO_LARGE',
+    )
+  }
+}
 
 const SDK_JSDOC_LINE_RE = /^([ \t]*)\/\*\*([\s\S]*?)\*\/[ \t]*\r?\n?/gm
 const STANDALONE_FENCE_CLOSE_RE = /^```[ \t]*$/m
@@ -1328,6 +1419,10 @@ export interface FullPromptOptions extends ImageContentOptions {
   toolPlan?: ExposedToolsPlan
   /** 覆盖默认字节预算（测试用）；`Infinity` 关闭裁剪。 */
   byteBudget?: number
+  /** 是否为一次性只读辅助请求（标题/压缩等）：不附带工具目录，仅锚定末尾指令，避免误调工具或回指历史旧消息（#59）。 */
+  oneShot?: boolean
+  /** 是否已开启 `agy` 原生 Nano Banana（`generate_image`）生图能力。 */
+  enableNativeImageGeneration?: boolean
   /** 当前 DSH 会话 ID（供 `spillText` 写入会话私有 `0700` 目录）。 */
   sessionId?: string
   /** 可选会话私有落盘写入器；缺席或抛错时平滑降级为内联防重放台账。 */
@@ -1363,6 +1458,7 @@ interface ColdReplaySpillContext {
   readonly directoryEndLine?: number
   readonly estimateAllSpillable?: boolean
   readonly imageLocators?: ReadonlyMap<string, SpillImageLocatorEntry>
+  readonly oneShot?: boolean
 }
 
 interface ToolCallMeta {
@@ -1817,7 +1913,9 @@ function elidedToolMessage(
   const imagePart = imageHints.length > 0 ? `同会话图片可通过 ${imageHints.join(', ')} 按需查看；` : ''
 
   let locationGuidance: string
-  if (range) {
+  if (spillCtx?.oneShot === true) {
+    locationGuidance = '这是一次性只读辅助请求，请勿调用任何工具。'
+  } else if (range) {
     locationGuidance = `历史记录段 #M${index} L${range.startLine}-L${range.endLine}。${imagePart}严禁重放该工具调用。`
   } else {
     locationGuidance = `${imagePart}切勿重放已完成或带副作用的操作；如仅需核对历史输出，请使用只读会话历史或只读查看工具确认。`
@@ -1967,8 +2065,12 @@ function isTimeContext(message: RequestMessage): boolean {
 function encodedMessageTextBytes(message: RequestMessage): number {
   let bytes = utf8Bytes(encodeMessage(message))
   for (const block of message.content) {
-    if (block.type === 'image' && block.offloaded) {
-      bytes += utf8Bytes(OFFLOADED_IMAGE_PLACEHOLDER_TEXT)
+    if (block.type === 'image') {
+      if (block.offloaded) {
+        bytes += utf8Bytes(OFFLOADED_IMAGE_PLACEHOLDER_TEXT)
+      } else if (block.attachment?.coordinateSpace) {
+        bytes += 180
+      }
     }
   }
   return bytes
@@ -2575,7 +2677,9 @@ function fitMessagesToBudgetCore(
   const wakeupStart = findPostAssistantWakeupStart(messages)
   const finalAssistantIndex = messages.findLastIndex((message) => message.role === 'assistant')
   let latestIndex = -1
-  if (wakeupStart >= 0) {
+  if (spillCtx?.oneShot === true) {
+    latestIndex = messages[messages.length - 1]?.role === 'user' ? messages.length - 1 : messages.length
+  } else if (wakeupStart >= 0) {
     latestIndex = wakeupStart
   } else if (
     latestCompactionIdx >= 0 &&
@@ -3258,8 +3362,10 @@ export function fitMessagesToBudget(
   messages: readonly RequestMessage[],
   fixedBytes: number,
   budget: number,
+  options?: { readonly oneShot?: boolean },
 ): { messages: RequestMessage[]; report: FullPromptBudgetReport } {
-  return fitMessagesToBudgetCore(stripMixedImageSpillNotices(messages), fixedBytes, budget, undefined).fitted
+  const ctx = options?.oneShot === true ? { oneShot: true } : undefined
+  return fitMessagesToBudgetCore(stripMixedImageSpillNotices(messages), fixedBytes, budget, ctx).fitted
 }
 
 function materializeOutcomeWithSpill(
@@ -3343,16 +3449,17 @@ async function fitMessagesWithOptionalSpill(
   budget: number,
   options: Pick<
     FullPromptOptions,
-    'sessionId' | 'spillText' | 'onSpillError' | 'canReadSessionImage' | 'resolveImageLocators' | 'signal'
+    'sessionId' | 'spillText' | 'onSpillError' | 'canReadSessionImage' | 'resolveImageLocators' | 'signal' | 'oneShot'
   >,
 ): Promise<{ messages: RequestMessage[]; report: FullPromptBudgetReport }> {
   messages = stripMixedImageSpillNotices(messages)
+  const baseCtx: ColdReplaySpillContext | undefined = options.oneShot === true ? { oneShot: true } : undefined
   const canSpill = Boolean(options.spillText && options.sessionId)
   const canResolveImages = Boolean(
     options.resolveImageLocators && options.sessionId && options.canReadSessionImage === true,
   )
   if ((!canSpill && !canResolveImages) || !Number.isFinite(budget)) {
-    return fitMessagesToBudgetCore(messages, fixedBytes, budget, undefined).fitted
+    return fitMessagesToBudgetCore(messages, fixedBytes, budget, baseCtx).fitted
   }
 
   const sizes = messages.map((message) => encodedMessageTextBytes(message))
@@ -3397,7 +3504,8 @@ async function fitMessagesWithOptionalSpill(
     }
   }
 
-  const inline = imageLocators ? { imageLocators } : undefined
+  const inline: ColdReplaySpillContext | undefined =
+    imageLocators || baseCtx ? { ...baseCtx, ...(imageLocators ? { imageLocators } : {}) } : undefined
   if (!options.spillText || !options.sessionId) {
     return fitMessagesToBudgetCore(messages, fixedBytes, budget, inline).fitted
   }
@@ -3504,11 +3612,15 @@ export async function buildFullPrompt(
   options: FullPromptOptions & { readonly enableNativeImageGeneration?: boolean },
 ): Promise<ContentBlock[]> {
   const content = buildHeaderBlocks(system, tools, options)
-  const latestTaskIdx = messages.findLastIndex(isUserTaskInput)
-  const latestCompactionIdx = messages.findLastIndex(isCompactionSummary)
+  const oneShot = options.oneShot === true
+  const latestTaskIdx = oneShot ? -1 : messages.findLastIndex(isUserTaskInput)
+  const latestCompactionIdx = oneShot ? -1 : messages.findLastIndex(isCompactionSummary)
   const compactedMidTurn =
-    latestCompactionIdx >= 0 && latestCompactionIdx > latestTaskIdx && isCompactionMidTurnContinuation(messages)
-  const taskMidTurn = !compactedMidTurn && isMidTurnColdReplay(messages)
+    !oneShot &&
+    latestCompactionIdx >= 0 &&
+    latestCompactionIdx > latestTaskIdx &&
+    isCompactionMidTurnContinuation(messages)
+  const taskMidTurn = !oneShot && !compactedMidTurn && isMidTurnColdReplay(messages)
   if (hasPriorConversation(messages)) {
     const historyNotice = compactedMidTurn
       ? COMPACTION_MID_TURN_HISTORY_NOTICE_TEXT
@@ -3517,7 +3629,7 @@ export async function buildFullPrompt(
         : HISTORY_NOTICE_TEXT
     content.push(textBlock(`${HISTORY_OPEN}${historyNotice}${HISTORY_CLOSE}`))
   }
-  const current = currentRequestBlock(messages)
+  const current = currentRequestBlock(messages, oneShot ? { oneShot: true } : undefined)
   const fixedBytes = [...content, ...(current ? [current] : [])].reduce(
     (sum, block) => sum + (block.type === 'text' ? utf8Bytes(block.text) : 0),
     0,

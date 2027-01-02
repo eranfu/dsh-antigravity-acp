@@ -4,6 +4,38 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 3.0.6 · 2027-01-01
+
+- 修复一次性辅助请求（`purpose === 'compaction'` / `session-title` 等 `oneShot`）在无法走 `session/fork` 而回退 `openNew` + `buildFullPrompt` 冷重放时，仍挂载 MCP 桥、`eagerMcpServers` 并附带 `<dsh-tool-signatures>` 导致模型尝试调工具触发 `oneShot` 拒绝的问题（#59）。现在 `oneShot` 源头禁挂工具与预载，并在权限回调增加 `!oneShot` 双重守卫，提示词头部改用极简无工具声明（同时显式禁止调用进程级 `dsh-bridge` 残留的原生 `read_file` / `generate_image`）。
+- 修复 `oneShot` 冷重放时 `<dsh-current-request>` 与预算裁剪锚点误捞取数小时前历史旧用户消息、且超 140 KB 预算时误将自定义压缩器末尾指令（如自定义 `source.kind`）当作瞬态通知省略的问题（#59）。现在 `oneShot` 仅将末尾 `role === 'user'` 指令作为锚点（末尾非用户指令时不回捞旧消息），并移除 `oneShot` 工具结果省略占位符中的「重新调用工具」诱导文案。
+
+## 3.0.5 · 2026-12-31
+
+- 同步 `agy 1.6.7` 真实契约基线快照，并清理契约基础设施中已退役的 OTLP 属性采集与历史对照测试（保留进程环境的 `ANTIGRAVITY_OTEL_*` 墓碑清洗）。
+- 适配 `agy 1.6.6` 工具名统一变更：将原生只读工具名与路径字段下沉至 `src/shared/media-patterns.ts` 单一真源，彻底移除旧名 `view_file` 兼容与契约门禁 `knownL5Aliases` 豁免表，`hooks.json` 门控 matcher 收口为 `read_file|generate_image`。
+- 适配 `agy 1.6.6` / `1.6.7` 上游行为：拦截 `⚠ This feature is not available in your location.` 地区不支持伪正文通告并在账号拒绝分类中识别 `location-unsupported`；补充匹配 `1.6.6` 非交互未登录提示；系统目录旧会话清理默认附带 `agy 1.6.7` `--agent dsh-bridge` 以保护原生对话。
+- 精简内部薄转发层：删除纯转发桶 `src/runtime/agy-cli.ts`，移除 `tool-args` / `permission` / `turn-runner` / `transcript` 的冗余内部重导出，全部引用直连实际定义模块。
+
+## 3.0.4 · 2026-12-30
+
+- 修复长会话中历史 Strata `compact-checkpoint` 卡片永久保活导致冷重放 `path=full` 锁死超限、以及新到达的 `subagent-settled` 通知先被压成 160 B 空壳的问题（#58）。在普通历史消息、旧通知与 `lastAssistant` 内部推理/长参数压缩后仍超预算时，按从旧到新渐进合并淘汰历史检查点（含单轮长任务中途插入的轮内卡片，优先保留最新 `spine-fold` 与末张 ≤ 4 KiB 锚点卡片，并附 `compactionId` 回查提示）。
+- 依据 DSH `SubagentSettledMessageSource` 与 `ContextForm` 正式契约重构裁剪优先级：未消费的尾部 `subagent-settled` 优先于旧检查点保留；多条或单条超大汇报在冷重放（`path=full`）与热复用增量（`path=delta`）路径下均按剩余预算均分窗口，保留 `summary`、`senderSessionId`、`stopReason` 与头尾正文片段，不再静默抽空。
+- 依据 DSH `ContextForm` 与 `SystemPromptSectionState` 契约，零损失折叠被较晚同源消息覆盖的旧 `snapshot` / `catalog`、`elideNotice` 保留 `source.summary`、超预算时剥离已 `retired` 的系统段过渡通知，并在超限诊断中输出不含正文的 `sysSections` Top-5 字节分布。
+- 同步 `agy 1.6.5` 真实契约基线快照。
+
+## 3.0.3 · 2026-12-29
+
+- 修复 PTC 动态发现工具并触发 `system/message` replacement 后，第 2 步携带新旧两版 `tools:sdk` / `ops:catalog` 撑爆 140 KB 安全预算触发 `AGY_PROMPT_TOO_LARGE` 的问题（#56）。依据 DSH `SystemPromptMessageSource`（`sections` / `reset` / `retired`）契约精确折叠已失效的旧系统段，完整保留最新版目录、工具结果语义、工具签名与权限策略。
+- 将旧系统段折叠与系统工具描述压缩同时覆盖 `buildFullPrompt` 与 `buildDeltaPrompt` 路径（未超预算时零开销原样返回），不提高 `140,000 B` 上限也不静默截尾。
+- 补充不含正文的脱敏诊断日志：超限拒发时记录路径（`full` / `delta` / `compaction-delta`）、各角色字节分布与裁剪前后统计；活跃回合未命中热工具续轮时记录简短原因。
+
+## 3.0.2 · 2026-12-29
+
+- 修复 DSH `0.4.0-rc.1` 压缩检查点内嵌超大 `<recent-messages>` 撑爆 `agy` 单次输入上限并截断末尾用户请求的问题（#55）。冷重放超预算时优先省略检查点引用段并完整保留 `<compacted-summary>` 摘要，不再无故剥光系统工具描述。
+- 压缩 DSH `on-demand` MCP 工具目录的冗长描述，兼容含 `/`、`@` 等字符的合法工具名，完整保留加载指令与工具名。
+- 所有 `session/prompt` 路径统一在发送前执行 140 KB UTF-8 预算校验，不可约简的超限请求主动以 `AGY_PROMPT_TOO_LARGE` 拒绝，绝不放行给 `agy` 静默截尾；复用会话上的本地拒发保留原 ACP 会话不误杀。
+- 升级开发依赖 `@agentclientprotocol/sdk` 至 `2.16.1`，使用 ACP v1 `unstable` 分叉声明并保持 `agy` 原生末帧六桶用量校验（#54）。
+
 ## 3.0.1 · 2026-12-28
 
 - 修复网关配置读取时的文件竞态（CodeQL #6、#7）。隔离账号和宿主配置均在同一文件描述符上校验并限长读取，丢弃读取期间发生变化的快照。宿主仍支持符号链接，隔离账号继续拒绝配置文件链接。

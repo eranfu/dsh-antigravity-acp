@@ -70,11 +70,14 @@ import type { SessionStore } from './session-store.js'
 import type {
   ColdReplaySpillCache,
   ColdReplaySpillWriter,
+  FullPromptBudgetReport,
   ImageContentOptions,
   ImageReader,
+  PromptBudgetPath,
   SpillImageLocatorResolver,
 } from './transcript.js'
 import {
+  assertPromptBudget,
   buildCompactionDeltaPrompt,
   buildDeltaPrompt,
   buildFullPrompt,
@@ -91,7 +94,8 @@ import {
 import type { ActiveConversation } from './turn-registry.js'
 import { TurnRegistry } from './turn-registry.js'
 import type { PromptContent } from './turn-runner.js'
-import { AGY_TURN_ERROR, isModelNotFoundErrorText, PromptTurn } from './turn-runner.js'
+import { PromptTurn } from './turn-runner.js'
+import { AGY_TURN_ERROR, isModelNotFoundErrorText } from './upstream-errors.js'
 
 registerHostLlmError(LlmError)
 
@@ -1042,8 +1046,10 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     const settings = this.#options.readSettings()
     const account = round.account
     const chatKey = reusableSessionKey(options)
+    const oneShot = chatKey === undefined
     const bridgeOwner = chatKey ?? lockKey
-    const tools = options.tools ?? []
+    // 一次性辅助请求（标题/压缩等）禁止调用工具：源头置空工具目录，避免挂载 MCP 桥或向模型暴露工具签名（#59）。
+    const tools = oneShot ? [] : (options.tools ?? [])
     const priorHistory = options.purpose === undefined && hasPriorConversation(options.messages)
     const forceFresh = (options as GenerateOptions & { antigravityForceFresh?: boolean }).antigravityForceFresh === true
     const requestedRoute = readRequestedRoute(options)
@@ -1726,9 +1732,13 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     const { turn, link } = active
     const sessionId = turn.sessionId
     const chatKey = reusableSessionKey(options)
+    const oneShot = chatKey === undefined
     const bridgeOwner = turn.bridgeOwner
-    const tools = options.tools ?? []
+    const tools = oneShot ? [] : (options.tools ?? [])
     let promptContent: PromptContent
+    let promptPath: PromptBudgetPath = 'full'
+    let promptMessages: readonly RequestMessage[] = options.messages
+    let budgetReport: FullPromptBudgetReport | undefined
     const checks = new Set<() => void>()
     try {
       const imageOpts = {
@@ -1768,6 +1778,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
             }
           : {}
       if (reused && live) {
+        promptPath = 'delta'
         // [antigravity-acp team 2026-12-09 -06:00] 现象：编排器同账号半路切模型时挂起工具被取消、记录置
         // cancelled，复用增量一刀切 `skipToolResults: true`，向原 ACP 会话发出空 prompt（`[]`），真实工具结果被静默丢弃。
         // 证据：临时探针 p-parked-same-adapter「mid-turn model switch」在 80c79f9 通过、在 1.3.14-team.1（fcb2ef9 快照整合
@@ -1783,10 +1794,12 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
           live.outputHash,
         )
         const delta = incrementalMessages(projected, baseOffset, { skipToolResults })
+        promptMessages = delta
         promptContent = await buildDeltaPrompt(delta, {
           ...imageOpts,
           ...spillOpts,
           onBudget: (report) => {
+            budgetReport = report
             this.#options.log?.warn(
               `antigravity-acp: 增量续轮超出字节预算 ${report.originalBytes}B → ${report.finalBytes}B，` +
                 `省略工具结果 ${report.elidedToolResults} 条、冗余消息 ${report.droppedMessages} 条`,
@@ -1794,6 +1807,11 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
           },
         })
       } else if (ephemeralForked) {
+        promptPath = 'compaction-delta'
+        promptMessages = [
+          ...(compactionExtraUndeliveredMessages ?? []),
+          ...(projected.length > 0 ? [projected[projected.length - 1]!] : []),
+        ]
         promptContent = await buildCompactionDeltaPrompt(projected, {
           ...imageOpts,
           ...spillOpts,
@@ -1803,13 +1821,16 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
             : {}),
         })
       } else {
+        promptPath = 'full'
+        promptMessages = projected
         const systemBlock = systemViaMeta ? undefined : options.system
         promptContent = await buildFullPrompt(systemBlock, projected, tools, {
           ...imageOpts,
           ...spillOpts,
-          toolPlan: this.#bridge.exposedToolsPlan(bridgeOwner),
+          ...(oneShot ? { oneShot: true } : { toolPlan: this.#bridge.exposedToolsPlan(bridgeOwner) }),
           enableNativeImageGeneration: settings.enableNativeImageGeneration === true,
           onBudget: (report) => {
+            budgetReport = report
             this.#options.log?.warn(
               `antigravity-acp: 冷重放超出字节预算 ${report.originalBytes}B → ${report.finalBytes}B，` +
                 `省略工具结果 ${report.elidedToolResults} 条、较早消息 ${report.droppedMessages} 条`,
@@ -1817,20 +1838,28 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
           },
         })
       }
+      assertPromptBudget(promptContent, {
+        path: promptPath,
+        messages: promptMessages,
+        ...(budgetReport ? { report: budgetReport } : {}),
+        onOversize: (summary) => {
+          this.#options.log?.warn(`antigravity-acp: 请求超预算拒发（不含正文） ${summary}`)
+        },
+      })
     } catch (error) {
       this.#registry.cleanupActive(lockKey, active)
       this.#registry.releaseLinkStream(link)
       if (chatKey === undefined) {
         this.#cleanupEphemeralSession(link, sessionId, bridgeOwner, account)
-      } else {
+      } else if (!reused) {
         this.#bridge.invalidateScope(bridgeOwner, 'prompt 构造失败')
         void this.#lifecycle.closeSessionQuietly(link, sessionId)
         if (live) {
-          if (!reused && priorProviderHistory) {
+          if (priorProviderHistory) {
             this.#coordinator.markResetPending(chatKey, { allowFreshRetry: true })
             await this.#coordinator.flushStore()
           } else {
-            this.#coordinator.drop(chatKey, false, !reused ? { allowFreshRetry: true } : undefined)
+            this.#coordinator.drop(chatKey, false, { allowFreshRetry: true })
           }
         }
       }

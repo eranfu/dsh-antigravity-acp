@@ -1,31 +1,9 @@
 /**
  * 工具参数签名渲染、参数预检与缺失提示生成（纯函数，无 IO）。
- *
- * 暴露预算规划与溢出路由合成已拆分至 `./tool-router-plan.ts`，此处统一重导出以保持调用方兼容。
  */
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import { isRecord } from '../core/guards.js'
 import { type ExposedToolsPlan, planExposedTools } from './tool-router-plan.js'
-
-export {
-  agyTokens,
-  BRIDGE_ROUTER_TOOL_NAME,
-  buildRouterToolSchema,
-  cutUtf8Text,
-  type ExposedToolsPlan,
-  MCP_BRIDGE_MAX_PREFIX_LEN,
-  MCP_TOOL_ALWAYS_LOAD_META,
-  MCP_TOOL_MAX_FULL_NAME_LEN,
-  MCP_TOOL_MAX_SHORT_NAME_LEN,
-  MCP_TOOL_OVERHEAD_BYTES,
-  MCP_TOOLS_HARD_BUDGET_BYTES,
-  MCP_TOOLS_MIN_BUDGET_BYTES,
-  MCP_TOOLS_SAFE_BUDGET_BYTES,
-  MIN_TEXT_BYTES,
-  planExposedTools,
-  requiresRouterForNameSafety,
-  type ToolBudgetOptions,
-} from './tool-router-plan.js'
 
 export interface ToolArgumentIssues {
   missing: string[]
@@ -35,6 +13,7 @@ export interface ToolArgumentIssues {
 const MAX_ENUM_VALUES = 6
 const MAX_UNION_PARTS = 4
 const MAX_PATTERN_CHARS = 48
+const MAX_OBJECT_KEYS = 8
 const MAX_FULL_SCHEMA_CHARS = 12_000
 
 function requiredKeys(parameters: unknown): string[] {
@@ -94,6 +73,23 @@ function formatStringConstraints(node: Record<string, unknown>): string | undefi
   return parts.length > 0 ? parts.join(', ') : undefined
 }
 
+function renderBoundedTopLevelObject(schema: Record<string, unknown>, depth: number): string | undefined {
+  if (depth !== 0) return undefined
+  const properties = isRecord(schema.properties) ? schema.properties : undefined
+  if (!properties) return undefined
+  const names = Object.keys(properties)
+  if (names.length === 0) return undefined
+  const rawRequired = requiredKeys(schema)
+  const isClosed = schema.additionalProperties === false
+  if (rawRequired.length === 0 && !isClosed) return undefined
+  const uniqueReq = rawRequired.filter((name, index, all) => all.indexOf(name) === index)
+  const required = new Set(uniqueReq)
+  const ordered = [...uniqueReq, ...names.filter((name) => !required.has(name))]
+  const shown = ordered.slice(0, MAX_OBJECT_KEYS)
+  const fields = shown.map((name) => `${name}${required.has(name) ? '' : '?'}: ${renderType(properties[name], depth + 1)}`)
+  return `{ ${fields.join(', ')}${ordered.length > shown.length ? ', …' : ''} }`
+}
+
 function renderType(schema: unknown, depth = 0): string {
   if (!isRecord(schema)) return 'any'
   if (Array.isArray(schema.enum) && schema.enum.length > 0) {
@@ -111,7 +107,21 @@ function renderType(schema: unknown, depth = 0): string {
     }
   }
   const type = schema.type
-  if (Array.isArray(type)) return type.filter((item): item is string => typeof item === 'string').join('|') || 'any'
+  if (Array.isArray(type)) {
+    const types = type.filter((item): item is string => typeof item === 'string')
+    if (types.includes('object')) {
+      const expanded = renderBoundedTopLevelObject(schema, depth)
+      if (expanded) {
+        return types.map((item) => (item === 'object' ? expanded : item)).join('|')
+      }
+    }
+    return types.join('|') || 'any'
+  }
+  if (type === 'object' || (type === undefined && isRecord(schema.properties))) {
+    const expanded = renderBoundedTopLevelObject(schema, depth)
+    if (expanded) return expanded
+    if (type === undefined) return 'object'
+  }
   if (type === 'array') {
     const base = depth < 2 ? `${renderType(schema.items, depth + 1)}[]` : 'array'
     const range = formatCountRange(finiteNumber(schema.minItems), finiteNumber(schema.maxItems))
